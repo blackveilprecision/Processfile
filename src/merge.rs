@@ -312,7 +312,7 @@ fn worktrees(user: &Git) -> Result<Vec<Git>, Failure> {
         if lines.any(|line| line == "bare" || line.starts_with("prunable")) || !path.exists() {
             continue;
         }
-        worktrees.push(Git::at(path));
+        worktrees.push(user.beside(path));
     }
     Ok(worktrees)
 }

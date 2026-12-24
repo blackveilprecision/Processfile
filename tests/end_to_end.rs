@@ -728,7 +728,7 @@ fn started_attempt_is_never_launched_again() {
     project.replace(
         "Processfile.yaml",
         "sh test.sh",
-        "'touch ran-$PPID; sleep 1; exit 0'",
+        "'touch ran-$PPID; sleep 5; exit 0'",
     );
     project.write(".gitignore", "ran-*\n");
     project.commit("Slow check");

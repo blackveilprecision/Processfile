@@ -121,6 +121,7 @@ pub struct Mirror {
     pub run: String,
     open: fn(&Path) -> Result<Store, Error>,
     sent: u32,
+    epoch: u32,
 }
 
 impl Mirror {
@@ -141,6 +142,7 @@ impl Mirror {
             run: run.into(),
             open,
             sent: 0,
+            epoch: 0,
         };
         (mirror, created)
     }
@@ -185,6 +187,7 @@ impl Mirror {
         Delivery {
             run: self.run.clone(),
             id: format!("event {}", self.sent),
+            epoch: Some(self.epoch),
             event: event.clone(),
             output,
         }
@@ -197,6 +200,12 @@ impl Mirror {
         result: Result<(), Refused>,
         after: &Run,
     ) {
+        // Another process takes over. Its predecessor cannot do anything any more.
+        if self.sent % 7 == 3 {
+            let late = self.delivery(before, event);
+            self.epoch = self.store.take_over(&self.run).unwrap();
+            assert!(matches!(self.store.apply(&late), Err(Error::NotOwner)));
+        }
         let delivery = self.delivery(before, event);
         let stored = self.store.apply(&delivery);
         match (stored, result) {

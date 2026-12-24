@@ -77,7 +77,7 @@ impl Workspace {
         if !clone.exists() {
             create_clone(user, clone)?;
         }
-        let clone = Git::at(clone);
+        let clone = user.beside(clone);
         let kept = format!("refs/processfile/{run}/base");
         if clone.commit(&kept)?.is_none() {
             clone.fetch(user.directory(), base, &kept)?;
@@ -99,9 +99,9 @@ impl Workspace {
         add(&work, &["-b", &name])?;
         add(&check, &["--detach"])?;
         Ok(Workspace {
+            work: clone.beside(work),
+            check: clone.beside(check),
             clone,
-            work: Git::at(work),
-            check: Git::at(check),
             run: run.into(),
             branch: git::branch(&name),
             base: base.into(),

@@ -23,10 +23,12 @@ const APPLICATION: i32 = 0x5072_4669;
 /// The version of the stored form of `Run`. Raise it with every change that older state cannot be read with.
 const STATE_VERSION: u32 = 4;
 /// The schema, one step per version. Steps are only ever added.
-const MIGRATIONS: [&str; 2] = [
+const MIGRATIONS: [&str; 3] = [
     include_str!("schema.sql"),
     // The Git repository that the run works for. Simulated runs have none.
     "ALTER TABLE runs ADD COLUMN repository TEXT;",
+    // Rises whenever a process takes over the run.
+    "ALTER TABLE runs ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0;",
 ];
 
 pub struct Store {
@@ -42,6 +44,8 @@ pub struct Delivery {
     pub run: String,
     /// Chosen by the sender, and never used for anything else. Repeating a delivery with the same identifier is safe.
     pub id: String,
+    /// The epoch in which the sender took over the run (§12). Only a person's decision needs none.
+    pub epoch: Option<u32>,
     pub event: Event,
     /// The complete result. Every completed attempt has one, whether an agent, a check or a merge. An attempt that did not
     /// complete can have one without a result, which shows what it did. Nothing else has any: what the engine or a person
@@ -95,6 +99,8 @@ pub struct ArtifactReport {
 pub enum Error {
     /// The engine did not accept the event.
     Refused(Refused),
+    /// The sender does not own the run, or no longer.
+    NotOwner,
     /// Another event has this identifier.
     IdReused(String),
     RunExists(String),
@@ -135,6 +141,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             Self::Refused(why) => write!(f, "the event was refused: {why:?}"),
+            Self::NotOwner => write!(f, "another process has taken over the run"),
             Self::IdReused(id) => write!(f, "another event has the identifier `{id}`"),
             Self::RunExists(id) => write!(f, "run `{id}` exists already"),
             Self::NoSuchRun(id) => write!(f, "there is no run `{id}`"),
@@ -295,6 +302,21 @@ impl Store {
         Ok(read_run(&self.db, run)?.0)
     }
 
+    /// Makes the caller the owner of the run, which nobody else must be at work on. Whatever an earlier owner still sends
+    /// is refused from now on.
+    pub fn take_over(&mut self, run: &str) -> Result<u32, Error> {
+        let raise = "UPDATE runs SET epoch = epoch + 1 WHERE id = ?1 RETURNING epoch";
+        let epoch = self
+            .db
+            .query_row(raise, [run], |row| row.get(0))
+            .optional()?;
+        epoch.ok_or_else(|| Error::NoSuchRun(run.into()))
+    }
+
+    pub fn epoch(&self, run: &str) -> Result<u32, Error> {
+        read_epoch(&self.db, run)
+    }
+
     /// Applies an event to the stored run, whatever the caller remembers of it.
     pub fn apply(&mut self, delivery: &Delivery) -> Result<Applied, Error> {
         let run = delivery.run.as_str();
@@ -309,6 +331,12 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let decision = matches!(delivery.event, Event::Decided { .. });
+        match delivery.epoch {
+            Some(epoch) if epoch != read_epoch(&tx, run)? => return Err(Error::NotOwner),
+            None if !decision => return Err(Error::NotOwner),
+            _ => {}
+        }
         let entry = Entry::Event(delivery.event.clone());
         let digest = artifact.as_ref().map(|(digest, _)| digest.as_str());
         let earlier = tx
@@ -543,6 +571,12 @@ fn read_run(db: &Connection, run: &str) -> Result<(Run, u32), Error> {
         return Err(Error::Unsupported(format!("state version {version}")));
     }
     Ok((parse("state", &state)?, sequence))
+}
+
+fn read_epoch(db: &Connection, run: &str) -> Result<u32, Error> {
+    let epoch = "SELECT epoch FROM runs WHERE id = ?1";
+    let epoch = db.query_row(epoch, [run], |row| row.get(0)).optional()?;
+    epoch.ok_or_else(|| Error::NoSuchRun(run.into()))
 }
 
 fn read_snapshot(db: &Connection, id: &Digest) -> Result<Snapshot, Error> {

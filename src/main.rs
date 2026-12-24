@@ -392,13 +392,17 @@ fn resume(id: &str) -> Result<u8, Trouble> {
     outside_of_stages()?;
     let home = home()?;
     let mut store = Store::open(&home)?;
-    let run = store.load(id)?;
+    store.load(id)?;
     let hold = executor::hold(&home, id)?.ok_or_else(|| busy(id))?;
+    // Another process may have brought it further until just now.
+    let run = store.load(id)?;
     if matches!(run.status(), Status::Paused { .. }) {
         let at = run.decision_point();
+        let epoch = store.take_over(id)?;
         store.apply(&Delivery {
             run: id.into(),
             id: format!("{id}/{}/resume", at.id()),
+            epoch: Some(epoch),
             event: Event::Resumed { at },
             output: None,
         })?;
@@ -449,6 +453,7 @@ fn decide(id: &str, action: Action, point: &str) -> Result<u8, Trouble> {
     let delivery = Delivery {
         run: id.into(),
         id: format!("{id}/{}/{}", at.id(), &Digest::of(&action).as_str()[..12]),
+        epoch: None,
         event: Event::Decided { at, action },
         output: None,
     };

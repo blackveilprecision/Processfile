@@ -19,24 +19,34 @@ use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, TryLockError};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
 
 /// Tells every process that a run started which run and attempt it belongs to.
 pub const RUN: &str = "PROCESSFILE_RUN";
 pub const ATTEMPT: &str = "PROCESSFILE_ATTEMPT";
 
-/// Keeps other processes from working on the same run while it exists.
-pub struct Hold(#[allow(dead_code)] File);
+/// Keeps other processes from working on the same run (§12). It is given up when this program ends, however that happens,
+/// and when the last command of Git that this program started has ended as well. So whoever holds a run knows that nothing
+/// of an earlier owner is still at work on its files, except what a supervisor watches.
+#[derive(Clone)]
+pub struct Hold(Arc<File>);
 
 /// Returns `None` if another process works on the run.
 pub fn hold(home: &Path, run: &str) -> Result<Option<Hold>, Failure> {
     let directory = run_directory(home, run);
     fs::create_dir_all(&directory)?;
     let lock = File::create(directory.join("lock"))?;
-    match lock.try_lock() {
-        Ok(()) => Ok(Some(Hold(lock))),
-        Err(TryLockError::WouldBlock) => Ok(None),
-        Err(TryLockError::Error(e)) => Err(e.into()),
+    // Whoever only looks holds it for a moment, and Git may have to finish something.
+    for _ in 0..20 {
+        match lock.try_lock() {
+            Ok(()) => return Ok(Some(Hold(Arc::new(lock)))),
+            Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(50)),
+            Err(TryLockError::Error(e)) => return Err(e.into()),
+        }
     }
+    Ok(None)
 }
 
 /// Whether some process works on the run now.
@@ -119,6 +129,7 @@ struct Executor<'a> {
     snapshot: Snapshot,
     config: Config,
     run: Run,
+    epoch: u32,
     /// The last event of the run that this process knows of, to give its own events new identifiers.
     sequence: u32,
 }
@@ -129,8 +140,9 @@ pub fn work(
     home: &Path,
     run: &str,
     report: &mut dyn FnMut(&str),
-    _hold: &Hold,
+    hold: &Hold,
 ) -> Result<(Run, Stop), Failure> {
+    let epoch = store.take_over(run)?;
     let (state, repository, sequence) = store.open_run(run)?;
     if state.next() == Next::Wait {
         return Ok((state, Stop::Waiting));
@@ -139,7 +151,7 @@ pub fn work(
         return Ok((state, stop));
     }
     let repository = repository.ok_or("the run belongs to no repository")?;
-    let user = Git::at(&repository);
+    let user = Git::at(&repository).held_by(hold.0.clone());
     let snapshot = store.snapshot(&state.process().snapshot)?;
     let config = snapshot.config()?;
     let workspace = Workspace::prepare(
@@ -157,6 +169,7 @@ pub fn work(
         snapshot,
         config,
         run: state,
+        epoch,
         sequence,
     };
     let stop = executor.drive(report)?;
@@ -234,6 +247,7 @@ impl Executor<'_> {
         let applied = self.store.apply(&Delivery {
             run: self.run.id().into(),
             id,
+            epoch: Some(self.epoch),
             event,
             output,
         })?;

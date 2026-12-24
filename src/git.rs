@@ -5,9 +5,11 @@
 
 use crate::config::{self, Config, Problem, Snapshot, Source, WorkingCopy};
 use std::ffi::OsStr;
+use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::Arc;
 
 pub type Failure = Box<dyn std::error::Error + Send + Sync>;
 
@@ -50,6 +52,8 @@ pub fn without_redirections(command: &mut Command) -> &mut Command {
 pub struct Git {
     directory: PathBuf,
     index: Option<PathBuf>,
+    /// Every command inherits this file, which is locked. The lock is only gone when all of them have ended.
+    lock: Option<Arc<File>>,
 }
 
 /// Gives up what it holds when it is dropped, or when this program ends.
@@ -93,14 +97,32 @@ impl Git {
         Git {
             directory: directory.into(),
             index: None,
+            lock: None,
+        }
+    }
+
+    /// The same repository. Its commands keep the lock of this file, even if they outlive this program.
+    pub fn held_by(self, lock: Arc<File>) -> Self {
+        Git {
+            lock: Some(lock),
+            ..self
+        }
+    }
+
+    /// Another repository or worktree, whose commands keep the same lock.
+    pub fn beside(&self, directory: impl Into<PathBuf>) -> Self {
+        Git {
+            directory: directory.into(),
+            index: None,
+            lock: self.lock.clone(),
         }
     }
 
     /// The same repository with another index, which need not exist yet.
     pub fn with_index(&self, index: PathBuf) -> Self {
         Git {
-            directory: self.directory.clone(),
             index: Some(index),
+            ..self.clone()
         }
     }
 
@@ -110,11 +132,13 @@ impl Git {
 
     fn command<S: AsRef<OsStr>>(&self, arguments: &[S]) -> Command {
         let mut command = Command::new("git");
+        // None of these commands reads its input, unless it gets another one. The file is empty.
+        let lock = self.lock.as_ref().and_then(|lock| lock.try_clone().ok());
         without_redirections(&mut command)
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_NO_REPLACE_OBJECTS", "1")
             .env("LC_ALL", "C")
-            .stdin(Stdio::null())
+            .stdin(lock.map_or_else(Stdio::null, Stdio::from))
             .arg("-C")
             .arg(&self.directory)
             .arg("--literal-pathspecs");

@@ -52,6 +52,7 @@ fn send_to(sim: &mut Sim, run: &str, id: &str, event: Event) -> Result<Applied, 
     let delivery = Delivery {
         run: run.into(),
         id: id.into(),
+        epoch: sim.store().epoch(run).ok(),
         event,
         output: None,
     };
@@ -175,6 +176,7 @@ fn program_that_dies_leaves_the_recorded_attempt() {
         let delivery = Delivery {
             run: "run".into(),
             id: "last words".into(),
+            epoch: store.epoch("run").ok(),
             event: Event::Started(work),
             output: None,
         };
@@ -338,9 +340,11 @@ fn completed_attempt_needs_its_output_and_nothing_else_has_one() {
     let end = done(plan("p"));
     let completed = finished(1, end);
     let output = mirror(&mut sim).delivery(&before, &completed).output;
+    let epoch = sim.store().epoch("run").ok();
     let interrupted = |output| Delivery {
         run: "run".into(),
         id: "interrupted".into(),
+        epoch,
         event: finished(1, End::Interrupted),
         output,
     };
@@ -468,11 +472,58 @@ fn two_programs_cannot_start_the_same_work() {
     let delivery = Delivery {
         run: "run".into(),
         id: "two".into(),
+        epoch: second.epoch("run").ok(),
         event,
         output: None,
     };
     let result = second.apply(&delivery);
     assert!(matches!(result, Err(Error::Refused(Refused::Stale))));
+}
+
+#[test]
+fn only_the_last_owner_can_continue_a_run() {
+    let mut sim = stored();
+    let started = Event::Started(sim.until(Plan));
+    let mut second = Store::open(mirror(&mut sim).directory.path()).unwrap();
+    let old = second.take_over("run").unwrap();
+    let new = sim.store().take_over("run").unwrap();
+    assert!(new > old);
+    let delivery = |id: &str, epoch, event| Delivery {
+        run: "run".into(),
+        id: id.into(),
+        epoch,
+        event,
+        output: None,
+    };
+    let refused = |store: &mut Store, delivery: &Delivery| {
+        let result = store.apply(delivery);
+        assert!(matches!(result, Err(Error::NotOwner)), "{result:?}");
+    };
+    // Neither the owner before, nor one that never was, nor somebody without a claim.
+    for epoch in [Some(old), Some(new + 1), None] {
+        refused(&mut second, &delivery("late", epoch, started.clone()));
+    }
+    let start = delivery("start", Some(new), started);
+    assert!(!sim.store().apply(&start).unwrap().repeated);
+    // Even what is already recorded is no answer for an earlier owner, who must not go on.
+    let late = Delivery {
+        epoch: Some(old),
+        ..start
+    };
+    refused(&mut second, &late);
+    let end = delivery("end", Some(old), finished(1, End::Interrupted));
+    refused(&mut second, &end);
+    assert_eq!(second.history("run").unwrap().len(), 2);
+    // A person owns no run and can decide at any time.
+    let at = second.load("run").unwrap().decision_point();
+    let action = Action::Cancel;
+    let cancel = delivery("cancel", None, Event::Decided { at, action });
+    second.apply(&cancel).unwrap();
+    // Who owns a run survives a restart.
+    mirror(&mut sim).reopen();
+    assert_eq!(sim.store().epoch("run").unwrap(), new);
+    let missing = sim.store().take_over("other");
+    assert!(matches!(missing, Err(Error::NoSuchRun(_))));
 }
 
 #[test]
