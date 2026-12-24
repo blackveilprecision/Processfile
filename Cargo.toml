@@ -1,0 +1,22 @@
+[package]
+name = "processfile"
+version = "0.1.0"
+edition = "2024"
+description = "Development Process as Code"
+repository = "https://github.com/blackveilprecision/Processfile"
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+# The random walk digests a lot; unoptimized, it takes over a minute.
+[profile.test]
+opt-level = 1
+
+[profile.test.package."*"]
+opt-level = 3
