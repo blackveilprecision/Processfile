@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The version of the format below. Raise it with every change that older files or programs would not understand.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -55,6 +55,8 @@ pub struct Execution {
     pub code: Option<i32>,
     pub timed_out: bool,
     pub milliseconds: u64,
+    /// The commit in the engine's clone that keeps files it should not have left behind.
+    pub kept: Option<String>,
     /// The logs stay outside the engine and the database, and can be large.
     pub stdout: Log,
     pub stderr: Log,

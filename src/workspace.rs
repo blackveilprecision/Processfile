@@ -9,9 +9,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Commits that the engine or an agent makes carry this name, not the user's.
+/// Commits that the engine or an agent makes carry this name, not the user's. An agent can still name another author, for
+/// example when it applies somebody's patch.
 const NAME: &str = "Processfile";
 const EMAIL: &str = "processfile@localhost";
+
+/// How a worktree differs from what it should be.
+#[derive(Debug)]
+pub struct Disturbance {
+    pub reason: String,
+    /// The commit in the clone that keeps what was found.
+    pub kept: String,
+}
 
 #[derive(Debug)]
 pub struct Workspace {
@@ -20,6 +29,7 @@ pub struct Workspace {
     pub work: Git,
     /// Where everything is examined, detached at one commit.
     pub check: Git,
+    run: String,
     /// The full reference of the branch in the clone.
     branch: String,
     base: String,
@@ -82,16 +92,47 @@ impl Workspace {
             clone,
             work: Git::at(work),
             check: Git::at(check),
+            run: run.into(),
             branch: git::branch(&name),
             base: base.into(),
         })
     }
 
-    /// Puts exactly this commit into `check`, without anything that an earlier stage left there.
+    /// Puts exactly this commit into `check`, without anything that an earlier stage or check left there. Fails if that
+    /// cannot be shown to be the case.
     pub fn show(&self, commit: &str) -> Result<(), Failure> {
-        self.check
-            .run(&["checkout", "--quiet", "--force", "--detach", commit])?;
-        self.check.run(&["clean", "-ffdxq"]).map(|_| ())
+        let clean = || -> Result<(), Failure> {
+            self.check
+                .run(&["checkout", "--quiet", "--force", "--detach", commit])?;
+            self.check.run(&["clean", "-ffdxq"])?;
+            self.require_clean(commit)
+        };
+        if clean().is_ok() {
+            return Ok(());
+        }
+        // Something may have damaged the worktree itself, or left a lock of Git behind.
+        let path = self.check.directory();
+        if path.exists() {
+            fs::remove_dir_all(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        self.clone.run(&["worktree", "prune"])?;
+        let path = path.to_str().ok_or("the state directory is not UTF-8")?;
+        self.clone.run(&[
+            "worktree", "add", "--quiet", "--force", "--detach", "--", path, commit,
+        ])?;
+        self.require_clean(commit)
+    }
+
+    /// Here ignored files count as well.
+    fn require_clean(&self, commit: &str) -> Result<(), Failure> {
+        let tree = self.clone.tree(commit)?;
+        let found = files(&self.check, &tree, &["add", "--all", "--force"])?;
+        match differences(&self.check, &tree, &found)? {
+            None => Ok(()),
+            Some(reason) => {
+                Err(format!("a fresh checkout is not what was committed: {reason}").into())
+            }
+        }
     }
 
     /// Replaces files in `check` by their version in the base, or removes them if the base has none, and returns the tree
@@ -115,12 +156,35 @@ impl Workspace {
         Ok(tree)
     }
 
-    /// Why `check` is no longer what it was, apart from ignored files.
-    pub fn disturbed(&self, commit: &str, tree: &str) -> Result<Option<String>, Failure> {
-        if self.check.run(&["rev-parse", "HEAD"])? != commit {
-            return Ok(Some("another commit was checked out".into()));
-        }
-        uncommitted(&self.check, tree)
+    /// Whether `check` is no longer what it was, apart from ignored files. What is there instead is kept under a name.
+    pub fn disturbed(
+        &self,
+        commit: &str,
+        tree: &str,
+        name: &str,
+    ) -> Result<Option<Disturbance>, Failure> {
+        let head = self.check.run(&["rev-parse", "HEAD"])?;
+        let found = files(&self.check, tree, &["add", "--all"])?;
+        let reason = if head != commit {
+            "checked out another commit".into()
+        } else if let Some(reason) = differences(&self.check, tree, &found)? {
+            reason
+        } else {
+            return Ok(None);
+        };
+        let kept = self.keep(&found, &head, name)?;
+        Ok(Some(Disturbance { reason, kept }))
+    }
+
+    /// Keeps files that no candidate contains, so that a person can look at them later.
+    fn keep(&self, tree: &str, parent: &str, name: &str) -> Result<String, Failure> {
+        let message = format!("Left behind by {name}");
+        let commit = self
+            .clone
+            .run(&["commit-tree", tree, "-p", parent, "-m", &message])?;
+        let reference = format!("refs/processfile/{}/kept/{name}", self.run);
+        self.clone.run(&["update-ref", &reference, &commit])?;
+        Ok(commit)
     }
 
     /// The result of the implementer: a commit, never a dirty tree. The inner error says why there is none.
@@ -139,7 +203,9 @@ impl Workspace {
         let Some(commit) = self.clone.commit(&self.branch)? else {
             return refuse("the branch of the run is gone");
         };
-        if let Some(reason) = uncommitted(&self.work, &self.clone.tree(&commit)?)? {
+        let tree = self.clone.tree(&commit)?;
+        let found = files(&self.work, &tree, &["add", "--all"])?;
+        if let Some(reason) = differences(&self.work, &tree, &found)? {
             return Ok(Err(format!("not everything was committed: {reason}")));
         }
         let ancestor = ["merge-base", "--is-ancestor", &self.base, &commit];
@@ -173,6 +239,11 @@ fn create_clone(user: &Git, clone: &Path) -> Result<(), Failure> {
     for (name, value) in [
         ("user.name", NAME),
         ("user.email", EMAIL),
+        // These would win over the two above if the user has set them for all repositories.
+        ("author.name", NAME),
+        ("author.email", EMAIL),
+        ("committer.name", NAME),
+        ("committer.email", EMAIL),
         ("commit.gpgSign", "false"),
         ("core.hooksPath", "/dev/null"),
         ("gc.auto", "0"),
@@ -184,13 +255,18 @@ fn create_clone(user: &Git, clone: &Path) -> Result<(), Failure> {
     Ok(())
 }
 
-/// How the files in a worktree differ from a tree. The worktree's own index is not trusted, because it can hide changes.
-fn uncommitted(worktree: &Git, tree: &str) -> Result<Option<String>, Failure> {
+/// The tree of the files in a worktree that has this tree as its origin. The worktree's own index is not trusted, because
+/// it can hide changes.
+fn files(worktree: &Git, tree: &str, add: &[&str]) -> Result<String, Failure> {
     let directory = tempfile::tempdir()?;
     let scratch = worktree.with_index(directory.path().join("index"));
     scratch.run(&["read-tree", tree])?;
-    scratch.run(&["add", "--all"])?;
-    let changes = worktree.changes(tree, &scratch.run(&["write-tree"])?)?;
+    scratch.run(add)?;
+    scratch.run(&["write-tree"])
+}
+
+fn differences(git: &Git, tree: &str, found: &str) -> Result<Option<String>, Failure> {
+    let changes = git.changes(tree, found)?;
     if changes.is_empty() {
         return Ok(None);
     }

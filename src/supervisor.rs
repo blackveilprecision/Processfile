@@ -105,6 +105,7 @@ pub fn run(directory: &Path, request: &Request) -> Result<Result<Execution, Stri
             code,
             timed_out,
             milliseconds,
+            kept: None,
             stdout: log(directory, "stdout")?,
             stderr: log(directory, "stderr")?,
         })),

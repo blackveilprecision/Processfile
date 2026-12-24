@@ -4,6 +4,7 @@
 mod cli;
 use cli::{APPROVAL, AUTOMATIC, Project};
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -328,6 +329,180 @@ fn checks_without_a_result_never_pass() {
     project.run(0);
 }
 
+/// The example with other checks after the implementation, each with its command, whether it is required, and its time
+/// limit. They run in alphabetical order.
+fn with_checks(checks: &[(&str, &str, bool, &str)]) -> Project {
+    let project = Project::new(AUTOMATIC);
+    let text = project.read("Processfile.yaml");
+    let (before, after) = text.split_once("  behavior:").unwrap();
+    let (_, after) = after.split_once("  syntax:").unwrap();
+    let checks = checks.iter().map(|(name, command, required, timeout)| {
+        let command = command.replace('\'', "''");
+        format!(
+            "  {name}: {{ command: '{command}', run_on: [post_implementation], required: {required}, \
+             timeout: {timeout} }}\n"
+        )
+    });
+    let checks: String = checks.collect();
+    project.write(
+        "Processfile.yaml",
+        &format!("{before}{checks}  syntax:{after}"),
+    );
+    project.commit("Other checks");
+    project
+}
+
+/// What the engine's clone keeps of the files that an execution left behind.
+fn kept(project: &Project, run: &str, name: &str) -> Option<String> {
+    let inspected = project.inspect(run);
+    let mut executions = inspected["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|event| {
+            let executions = event["content"]["Output"]["executions"].as_array();
+            executions.cloned().unwrap_or_default()
+        });
+    let execution = executions.find(|e| e["name"] == name).unwrap();
+    let commit = execution["kept"].as_str()?;
+    let clones = fs::read_dir(project.home().join("repositories")).unwrap();
+    let clone = clones.last().unwrap().unwrap().path();
+    Some(project.git_in(&clone, &["show", "--format=", commit]))
+}
+
+#[test]
+fn what_an_unreliable_check_left_behind_does_not_help_the_next_one() {
+    // The first check has no result, because it changed files. Its file must not make the second one pass.
+    let project = with_checks(&[
+        ("a_advisory", "echo generated > report.tmp", false, "1m"),
+        (
+            "b_required",
+            "test -s report.tmp && rm report.tmp",
+            true,
+            "1m",
+        ),
+    ]);
+    let old = project.main();
+    let run = project.run(10);
+    let results = checks(&project, &run, "Test");
+    let reason = results["a_advisory"]["NoResult"].to_string();
+    assert!(reason.contains("changed files: report.tmp"), "{results}");
+    assert_eq!(results["b_required"], "Failed");
+    assert_eq!(project.main(), old);
+    // The file is still there for whoever looks into it, but not as a part of any candidate.
+    let kept = kept(&project, &run, "a_advisory").unwrap();
+    assert!(kept.contains("+generated"), "{kept}");
+}
+
+#[test]
+fn checks_only_find_what_successful_ones_left_behind() {
+    let clean = "test ! -e report.tmp && test ! -e build/failed && test ! -e build/late && \
+                 test ! -e build/shared && sh test.sh && git diff --quiet HEAD && \
+                 test -z \"$(git status --porcelain --ignored)\"";
+    let build = |file: &str| format!("mkdir -p build && echo x > build/{file}");
+    let (failed, late) = (build("failed"), build("late"));
+    let project = with_checks(&[
+        // Even ignored output of a check that failed or was cut off may be half finished.
+        ("a1", &format!("{failed}; exit 1"), false, "1m"),
+        ("a2", clean, true, "1m"),
+        ("b1", &format!("{late}; sleep 30"), false, "1s"),
+        ("b2", clean, true, "1m"),
+        // Changes that the worktree's own index hides, and other commits.
+        (
+            "c1",
+            "git update-index --assume-unchanged test.sh; echo exit > test.sh",
+            false,
+            "1m",
+        ),
+        ("c2", clean, true, "1m"),
+        ("d1", "echo exit > test.sh; git commit -qam x", false, "1m"),
+        ("d2", clean, true, "1m"),
+        // What a killed command of Git leaves behind, and a worktree that is none any more.
+        (
+            "e1",
+            "touch \"$(git rev-parse --git-path index.lock)\"; exit 1",
+            false,
+            "1m",
+        ),
+        ("e2", clean, true, "1m"),
+        ("f1", "rm .git; git init -q; rm greet.sh", false, "1m"),
+        ("f2", clean, true, "1m"),
+        // Ordinary build output of a check that passed is what later ones may build on.
+        ("g1", &build("shared"), true, "1m"),
+        ("g2", "test -s build/shared && rm build/shared", true, "1m"),
+        ("g3", clean, true, "1m"),
+    ]);
+    let run = project.run(0);
+    let results = checks(&project, &run, "Test");
+    for offender in ["b1", "c1", "d1", "f1"] {
+        assert!(!results[offender]["NoResult"].is_null(), "{results}");
+    }
+    for offender in ["a1", "e1"] {
+        assert_eq!(results[offender], "Failed", "{results}");
+    }
+}
+
+#[test]
+fn nothing_is_examined_in_a_workspace_that_cannot_be_restored() {
+    // A directory from which nothing can be deleted.
+    let locked = "test -e \"$PROCESSFILE_HOME/again\" || \
+                  { touch \"$PROCESSFILE_HOME/again\"; mkdir d; touch d/f; chmod 500 d; exit 1; }";
+    let project = with_checks(&[
+        ("a_locks", locked, false, "1m"),
+        ("b_passes", "true", true, "1m"),
+        ("c_passes", "true", true, "1m"),
+    ]);
+    let old = project.main();
+    let run = project.run(10);
+    let results = checks(&project, &run, "Test");
+    for name in ["b_passes", "c_passes"] {
+        let reason = results[name]["NoResult"].to_string();
+        assert!(reason.contains("restored after `a_locks`"), "{results}");
+    }
+    assert_eq!(project.main(), old);
+    // As soon as it can be, the checks are repeated.
+    let locked = project.home().join("runs").join(&run).join("check/d");
+    fs::set_permissions(locked, fs::Permissions::from_mode(0o700)).unwrap();
+    let result = project.cli(&["resume", &run]);
+    assert_eq!(result.code, 0, "{}", result.text);
+    assert_eq!(checks(&project, &run, "Test")["b_passes"], "Passed");
+}
+
+#[test]
+fn commits_do_not_take_their_names_from_the_environment() {
+    let script = AUTOMATIC.replace(
+        "    - commit: Greet everyone\n",
+        "    - commit: Greet everyone\n    - run: git commit --quiet --allow-empty --author='Ada <ada@localhost>' --message=Patch\n",
+    );
+    let project = Project::new(&script);
+    let config = project.path("../gitconfig");
+    let names = "[user]\nname=Global\nemail=g@localhost\n[author]\nname=Global\nemail=g@localhost\n\
+                 [committer]\nname=Global\nemail=g@localhost\n";
+    fs::write(&config, names).unwrap();
+    let environment = [
+        ("GIT_CONFIG_GLOBAL", config.to_str().unwrap()),
+        ("GIT_AUTHOR_NAME", "Ambient"),
+        ("GIT_AUTHOR_EMAIL", "a@localhost"),
+        ("GIT_AUTHOR_DATE", "2001-01-01T00:00:00Z"),
+        ("GIT_COMMITTER_NAME", "Ambient"),
+        ("GIT_COMMITTER_EMAIL", "a@localhost"),
+        ("GIT_COMMITTER_DATE", "2001-01-01T00:00:00Z"),
+        ("EMAIL", "a@localhost"),
+    ];
+    let result = project.cli_with(&["run", "--input", "../task.md"], &environment);
+    assert_eq!(result.code, 0, "{}", result.text);
+    let format = "--format=%s: %an <%ae>, %cn <%ce>, %ad";
+    let log = project.git(&["log", "--date=format:%Y", format, "-3", "--topo-order"]);
+    let ours = "Processfile <processfile@localhost>";
+    assert_eq!(log.matches(&format!("{ours}, {ours}")).count(), 2, "{log}");
+    // An author that was named on purpose stays.
+    assert!(
+        log.contains(&format!("Patch: Ada <ada@localhost>, {ours}")),
+        "{log}"
+    );
+    assert!(!log.contains("2001"), "{log}");
+}
+
 #[test]
 fn nothing_that_a_check_started_survives_it() {
     let project = Project::new(AUTOMATIC);
@@ -369,7 +544,7 @@ fn incomplete_turns_are_not_accepted() {
             review(&format!(
                 "  - - delete: greet.sh\n    - commit: x\n    - {good}\n"
             )),
-            "another commit was checked out",
+            "checked out another commit",
         ),
         (
             AUTOMATIC

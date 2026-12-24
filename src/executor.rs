@@ -13,7 +13,7 @@ use crate::model::{CheckStatus, Stage};
 use crate::runtime;
 use crate::store::{Delivery, Entry, Store};
 use crate::supervisor::{self, Progress};
-use crate::workspace::{Workspace, clone_directory};
+use crate::workspace::{Disturbance, Workspace, clone_directory};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, TryLockError};
@@ -324,7 +324,7 @@ impl Executor<'_> {
             environment: self.environment(work),
             seconds: role.timeout.seconds,
         };
-        let execution = match supervisor::run(&directory.join(name), &request)? {
+        let mut execution = match supervisor::run(&directory.join(name), &request)? {
             Ok(execution) => execution,
             Err(reason) => return Ok((End::FailedToStart(reason), None)),
         };
@@ -338,8 +338,9 @@ impl Executor<'_> {
         };
         let result = match answer.result {
             Some(result) => {
-                if let Some(reason) = self.disturbed(commit, &tree) {
-                    let message = format!("the {name} must not change the workspace, but {reason}");
+                if let Some(reason) = self.disturbed(work, commit, &tree, &mut execution) {
+                    let message =
+                        format!("the {name} must not change the workspace, but it {reason}");
                     return Ok(incomplete(message));
                 }
                 result
@@ -373,10 +374,23 @@ impl Executor<'_> {
         self.workspace.clone.tree(commit)
     }
 
-    /// Why the result of a stage does not count, although its processes ended well.
-    fn disturbed(&self, commit: &str, tree: &str) -> Option<String> {
-        let disturbed = self.workspace.disturbed(commit, tree);
-        disturbed.unwrap_or_else(|e| Some(e.to_string()))
+    /// Why the result of an execution does not count, although its processes ended well.
+    fn disturbed(
+        &self,
+        work: &Work,
+        commit: &str,
+        tree: &str,
+        execution: &mut Execution,
+    ) -> Option<String> {
+        let name = format!("{}-{}", work.attempt, execution.name);
+        match self.workspace.disturbed(commit, tree, &name) {
+            Ok(None) => None,
+            Ok(Some(Disturbance { reason, kept })) => {
+                execution.kept = Some(kept);
+                Some(reason)
+            }
+            Err(e) => Some(format!("left a workspace that cannot be examined: {e}")),
+        }
     }
 
     /// How often this stage was started, including now.
@@ -401,8 +415,21 @@ impl Executor<'_> {
             return Ok(not_started(e));
         }
         let (mut results, mut executions) = (BTreeMap::new(), Vec::new());
+        // The check that may have left something behind, and why nothing can be examined after it.
+        let (mut suspect, mut unusable) = (None::<&String>, None::<String>);
         for (name, check) in &self.config.checks {
             if !check.run_on.contains(&trigger) {
+                continue;
+            }
+            if let Some(suspect) = suspect.take().filter(|_| unusable.is_none())
+                && let Err(e) = self.workspace.show(commit)
+            {
+                unusable = Some(format!(
+                    "not run, because the workspace could not be restored after `{suspect}`: {e}"
+                ));
+            }
+            if let Some(reason) = &unusable {
+                results.insert(name.clone(), CheckStatus::NoResult(reason.clone()));
                 continue;
             }
             let tree = match self.workspace.overlay(commit, &check.trusted_files) {
@@ -421,9 +448,9 @@ impl Executor<'_> {
             };
             let status = match supervisor::run(&directory.join(name), &request)? {
                 Err(reason) => CheckStatus::NoResult(reason),
-                Ok(execution) => {
+                Ok(mut execution) => {
                     // A check that changes what it examines has examined something else.
-                    let status = match self.disturbed(commit, &tree) {
+                    let status = match self.disturbed(work, commit, &tree, &mut execution) {
                         Some(reason) => CheckStatus::NoResult(format!("it {reason}")),
                         None => check_status(&execution),
                     };
@@ -431,6 +458,9 @@ impl Executor<'_> {
                     status
                 }
             };
+            // What a check left behind must not help the next one to pass. Only a check that passed and changed no file
+            // may leave something: ordinary build output, which Git ignores.
+            suspect = (status != CheckStatus::Passed).then_some(name);
             results.insert(name.clone(), status);
         }
         let result = match trigger {

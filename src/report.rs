@@ -214,7 +214,8 @@ pub fn status(store: &Store, home: &Path, run: &Run) -> Result<(), Failure> {
             Checkout::Pending(reason) => {
                 println!("  Checkout:  NOT UPDATED: {reason}");
                 println!(
-                    "             when that is resolved: git read-tree -m -u {} {}",
+                    "             when that is resolved, and if the target is still checked out there: \
+                     git read-tree -m -u {} {}",
                     merge.old, merge.new
                 );
             }

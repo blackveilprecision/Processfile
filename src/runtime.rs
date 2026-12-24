@@ -13,6 +13,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
+use std::process::Command;
 
 /// The hidden command of this program that plays an agent.
 pub const COMMAND: &str = "__mock";
@@ -112,6 +113,8 @@ enum Action {
     Delete(String),
     /// Commits everything with this message.
     Commit(String),
+    /// Runs this in a shell, which must succeed.
+    Run(String),
     /// Hands in this output.
     Return(Value),
     /// Hands in this text, whatever it is.
@@ -138,6 +141,12 @@ pub fn mock(script: &Path, output: &Path, stage: &str, turn: usize) -> Result<i3
                 let git = Git::at(".");
                 git.run(&["add", "--all"])?;
                 git.run(&["commit", "--quiet", "--message", message])?;
+            }
+            Action::Run(command) => {
+                let status = Command::new("sh").args(["-c", command]).status()?;
+                if !status.success() {
+                    return Err(format!("`{command}` failed: {status}").into());
+                }
             }
             Action::Return(value) => fs::write(output, value.to_string())?,
             Action::ReturnText(text) => fs::write(output, text)?,

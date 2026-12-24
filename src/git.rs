@@ -5,14 +5,15 @@
 
 use crate::config::{self, Config, Problem, Snapshot, Source, WorkingCopy};
 use std::ffi::OsStr;
-use std::io::{Seek, Write};
+use std::io::{BufRead, BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 
 pub type Failure = Box<dyn std::error::Error + Send + Sync>;
 
-/// These would redirect a command to another repository, index or configuration (`git rev-parse --local-env-vars`).
-const REDIRECTIONS: [&str; 16] = [
+/// These would redirect a command to another repository, index or configuration (`git rev-parse --local-env-vars`), or
+/// put another name on its commits than the configuration does.
+const REDIRECTIONS: [&str; 22] = [
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_COMMON_DIR",
     "GIT_CONFIG",
@@ -29,6 +30,12 @@ const REDIRECTIONS: [&str; 16] = [
     "GIT_REPLACE_REF_BASE",
     "GIT_SHALLOW_FILE",
     "GIT_WORK_TREE",
+    "GIT_AUTHOR_DATE",
+    "GIT_AUTHOR_EMAIL",
+    "GIT_AUTHOR_NAME",
+    "GIT_COMMITTER_DATE",
+    "GIT_COMMITTER_EMAIL",
+    "GIT_COMMITTER_NAME",
 ];
 
 pub fn without_redirections(command: &mut Command) -> &mut Command {
@@ -43,6 +50,17 @@ pub fn without_redirections(command: &mut Command) -> &mut Command {
 pub struct Git {
     directory: PathBuf,
     index: Option<PathBuf>,
+}
+
+/// Gives up what it holds when it is dropped, or when this program ends.
+pub struct Hold(Child);
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        // Without input the transaction is aborted.
+        drop(self.0.stdin.take());
+        let _ = self.0.wait();
+    }
 }
 
 /// One changed file. Renames are a deletion and an addition.
@@ -103,6 +121,8 @@ impl Git {
         for setting in [
             "core.hooksPath=/dev/null",
             "core.fsmonitor=false",
+            // An index is copied as one file.
+            "core.splitIndex=false",
             "gc.auto=0",
             "maintenance.auto=false",
         ] {
@@ -137,6 +157,33 @@ impl Git {
         let commit = format!("{reference}^{{commit}}");
         self.run(&["rev-parse", "--verify", "--end-of-options", &commit])
             .map(Some)
+    }
+
+    /// Fixes `HEAD` and the branch that it names, if they are at this commit. Nobody can change either as long as the
+    /// result exists: it is a transaction of Git that is prepared and never committed.
+    pub fn hold_head(&self, commit: &str) -> Result<Hold, Failure> {
+        let mut child = self
+            .command(&["update-ref", "--stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let request = format!("start\nverify HEAD {commit}\nprepare\n");
+        let input = child.stdin.as_mut().ok_or("no input")?;
+        input.write_all(request.as_bytes())?;
+        let output = child.stdout.take().ok_or("no output")?;
+        let mut answers = BufReader::new(output).lines();
+        let mut hold = Hold(child);
+        for expected in ["start: ok", "prepare: ok"] {
+            if answers.next().transpose()?.as_deref() != Some(expected) {
+                let mut message = String::new();
+                if let Some(mut errors) = hold.0.stderr.take() {
+                    errors.read_to_string(&mut message)?;
+                }
+                return Err(message.trim().to_string().into());
+            }
+        }
+        Ok(hold)
     }
 
     pub fn tree(&self, commit: &str) -> Result<String, Failure> {
