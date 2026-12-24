@@ -619,5 +619,16 @@ mod tests {
         // None of this is seen in the user's repository.
         assert_eq!(user.commit("refs/heads/main").unwrap(), Some(base));
         assert!(user.run(&["cat-file", "-e", &good]).is_err());
+        // Without its own link to the clone, commands in `work` would reach any repository around it.
+        let around = Git::at(directory.path());
+        around.run(&["init", "--quiet"]).unwrap();
+        let lock = path(".git/index.lock");
+        fs::write(&lock, "").unwrap();
+        fs::remove_file(work.directory().join(".git")).unwrap();
+        let repaired = workspace.repair_work(&good, "4-work", &mut Vec::new());
+        for error in [repaired.unwrap_err(), workspace.clean_up().unwrap_err()] {
+            assert!(error.to_string().contains("none any more"), "{error}");
+        }
+        assert!(lock.exists() && work.directory().join("new").exists());
     }
 }

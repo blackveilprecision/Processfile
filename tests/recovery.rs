@@ -9,8 +9,10 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::thread;
+use std::time::Duration;
 
 const RUN: [&str; 3] = ["run", "--input", "../task.md"];
 
@@ -279,6 +281,40 @@ fn owner_that_was_replaced_cannot_do_anything_any_more() {
 }
 
 #[test]
+fn run_stays_occupied_until_the_last_git_command_of_its_owner_has_ended() {
+    let project = counted(AUTOMATIC);
+    let old = project.main();
+    // A `git` that is slow at one place.
+    let find = Command::new("sh").args(["-c", "command -v git"]).output();
+    let git = String::from_utf8(find.unwrap().stdout).unwrap();
+    let place = project.path("../bin");
+    fs::create_dir(&place).unwrap();
+    let slow = format!(
+        "#!/bin/sh\ncase \"$*\" in *'worktree add'*)\n\
+         touch '{0}/waits'; until [ -e '{0}/go' ]; do sleep 0.05; done;;\nesac\nexec {1} \"$@\"\n",
+        project.path("..").display(),
+        git.trim()
+    );
+    fs::write(place.join("git"), slow).unwrap();
+    fs::set_permissions(place.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::var("PATH").unwrap();
+    let mut engine = project.command(&RUN);
+    engine.env("PATH", format!("{}:{path}", place.display()));
+    let engine = engine.stdout(Stdio::null()).spawn().unwrap();
+    until("git", || project.path("../waits").exists());
+    kill(engine);
+    let run = project.latest().unwrap();
+    let result = project.cli(&["resume", &run]);
+    assert_eq!(result.code, 2, "{}", result.text);
+    let_go(&project);
+    until("the end of git", || {
+        project.status(&run)["process_works_on_it"] == false
+    });
+    assert_eq!(project.cli(&["resume", &run]).code, 0);
+    assert_merged_once(&project, &old);
+}
+
+#[test]
 fn cancelling_stops_what_is_running() {
     for engine_dies in [false, true] {
         let project = waiting(counted);
@@ -309,6 +345,102 @@ fn cancelling_stops_what_is_running() {
         let subject = project.clone(&["log", "-1", "--format=%s", &branch]);
         assert_eq!(subject, "Greet everyone");
     }
+}
+
+/// Adds a second check after the implementation, which runs a script.
+fn with_later_check(project: &Project, script: &str) {
+    project.write("later.sh", script);
+    let later =
+        "  later: { command: sh later.sh, run_on: [post_implementation], required: true }\ntests: ";
+    project.replace("Processfile.yaml", "tests: ", later);
+    project.commit("Later check");
+}
+
+#[test]
+fn cancelled_run_launches_nothing_more() {
+    for (point, expected) in [
+        ("attempt-started", ""),
+        (
+            "check-judged",
+            "1 plan\n2 check_plan\n3 implement\n4 behavior\n",
+        ),
+    ] {
+        let project = counted(AUTOMATIC);
+        with_later_check(&project, "sh note.sh later");
+        project.crash(&RUN, point);
+        let run = project.latest().unwrap();
+        project.decide(&run, "cancel", 12);
+        let launches = fs::read_to_string(project.path("../launches")).unwrap_or_default();
+        assert_eq!(launches, expected, "{point}");
+    }
+}
+
+#[test]
+fn check_is_not_judged_by_what_ran_after_it() {
+    let project = counted(AUTOMATIC);
+    // The first check ends well, but has changed a file, so it has no result. The workspace of the next one is clean.
+    let changes = "sh test.sh && echo >> greet.sh";
+    project.replace("Processfile.yaml", "sh test.sh", changes);
+    // Nobody may touch it while that check still needs it, so its output has to stay.
+    let waits = "mkdir build && touch build/output \"$PROCESSFILE_HOME/../waits\"
+        until [ -e \"$PROCESSFILE_HOME/../go\" ]; do test -e build/output || exit 1; sleep 0.05; done";
+    project.write(".gitignore", "build/\n");
+    with_later_check(&project, waits);
+    let (engine, run) = until_waiting(&project);
+    kill(engine);
+    let engine = project.start(&["resume", &run]);
+    thread::sleep(Duration::from_secs(1));
+    let_go(&project);
+    let (code, text) = finish(engine);
+    assert_eq!(code, Some(10), "{text}");
+    let output = &ends(&project, &run, 4)[0]["content"]["Output"];
+    let results = &output["result"]["Test"];
+    assert!(results["behavior"]["NoResult"].is_string(), "{results}");
+    assert_eq!(results["later"], "Passed");
+    assert_eq!(output["executions"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn files_that_were_kept_before_a_crash_are_still_reported() {
+    let first =
+        "review:\n  - - write: { path: junk.txt, content: mine }\n    - return: { result: null }";
+    let project = counted(&AUTOMATIC.replace("review:", first));
+    let old = project.main();
+    project.crash(&RUN, "files-kept");
+    let run = project.latest().unwrap();
+    assert_eq!(project.cli(&["resume", &run]).code, 0);
+    let kept = &ends(&project, &run, 5)[0]["content"]["Output"]["kept"]["5-reviewer"];
+    let file = format!("{}:junk.txt", kept.as_str().unwrap());
+    assert_eq!(project.clone(&["show", &file]), "mine");
+    assert_launched_once(&project);
+    assert_merged_once(&project, &old);
+}
+
+#[test]
+fn follow_up_that_ends_without_the_engine_counts() {
+    let project = waiting(|script| {
+        let (implement, rest) = script.split_once("    - commit: Greet everyone\n").unwrap();
+        let ends = "    - return: { summary: Forgot something. }\nimplement_follow_up:\n  - ";
+        let rest = rest.replace(
+            "- return: { summary",
+            "- return: { flags: [Security], summary",
+        );
+        counted(&format!(
+            "{implement}{ends}- commit: Greet everyone\n{rest}"
+        ))
+    });
+    let (engine, run) = until_waiting(&project);
+    kill(engine);
+    let_go(&project);
+    // What it warned of is only in its own answer.
+    let result = project.cli(&["resume", &run]);
+    assert_eq!(result.code, 11, "{}", result.text);
+    let end = &ends(&project, &run, 3)[0];
+    let executions = &end["content"]["Output"]["executions"];
+    assert_eq!(executions[1]["name"], "implementer-follow-up");
+    let reason = project.status(&run)["reason"].to_string();
+    assert!(reason.contains("flagged Security"), "{reason}");
+    assert_launched_once(&project);
 }
 
 #[test]
@@ -412,7 +544,9 @@ fn long_log_is_shortened_and_the_check_still_counts() {
     let long = "echo first; head -c 12000000 /dev/zero | tr '\\0' x; echo last; echo fine >&2";
     project.write("long.sh", long);
     // This one leaves its process group, and keeps writing to the log.
-    let escapes = "perl -e 'setpgrp; exit if fork; print \"x\" for 1; sleep 20' &";
+    let escapes = "left=\"$PROCESSFILE_HOME/../left\"\n\
+         perl -e 'setpgrp; open F, q(>), shift; close F; sleep 20' \"$left\" &\n\
+         until [ -e \"$left\" ]; do sleep 0.05; done";
     project.write("escapes.sh", escapes);
     project.replace("Processfile.yaml", "sh test.sh", "sh long.sh");
     project.replace("Processfile.yaml", "sh -n greet.sh", "sh escapes.sh");
@@ -655,17 +789,23 @@ fn target_that_moved_on_its_own_is_left_alone() {
     assert_eq!(project.main(), newer);
     assert!(!lock(&project).exists());
 
-    // It went on after our merge.
-    let (project, _, run) = cut_off("merge-moved");
-    let merged = project.main();
-    let newer = commit_on(&project, &merged);
-    project.git(&["update-ref", main, &newer]);
-    assert_eq!(project.cli(&["resume", &run]).code, 0);
-    assert_eq!(project.main(), newer);
-    let output = merge(&project, &run);
-    assert_eq!(output["merge"]["new"], merged);
-    let pending = output["merge"]["checkout"]["Pending"].to_string();
-    assert!(pending.contains("no longer at the merge"), "{pending}");
+    // It went on after our merge. Without a log, the merge is still part of its history.
+    for logged in [true, false] {
+        let (project, _, run) = cut_off("merge-moved");
+        let merged = project.main();
+        let newer = commit_on(&project, &merged);
+        if !logged {
+            project.git(&["config", "core.logAllRefUpdates", "false"]);
+            fs::remove_file(project.path(".git/logs/refs/heads/main")).unwrap();
+        }
+        project.git(&["update-ref", main, &newer]);
+        assert_eq!(project.cli(&["resume", &run]).code, 0);
+        assert_eq!(project.main(), newer);
+        let output = merge(&project, &run);
+        assert_eq!(output["merge"]["new"], merged);
+        let pending = output["merge"]["checkout"]["Pending"].to_string();
+        assert!(pending.contains("no longer at the merge"), "{pending}");
+    }
 
     // Somebody has undone our merge. It happened nevertheless, and is not repeated.
     let (project, old, run) = cut_off("merge-moved");
