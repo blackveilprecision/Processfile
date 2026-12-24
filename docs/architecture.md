@@ -20,13 +20,13 @@ A run is an ordered list of **obligations**. Each is satisfied by **evidence**: 
 | `merge` | merge commit | everything above, and the target still equals the base |
 
 - **Requests.** A rejection, or a person repeating a valid stage, adds a numbered request that names its cause and supersedes older evidence.
-- **Content, not identity.** Inputs are compared by a digest of their content, without run, attempt or time. An unchanged plan keeps the implementation; a changed review makes what is based on it stale, with the cause.
+- **Content, not identity.** Inputs are compared by a digest of their content, without run, attempt or time. An unchanged plan keeps the implementation; a changed review outdates what is based on it.
 
 A stage *definition* is the digest of its role, prompt, runtime and output schema. New planner and implementer definitions apply from the next turn and discard nothing.
 
 ## 2. Components
 
-One Rust crate, one executable, no daemon. `engine` and `policy` make every decision and perform no I/O. `store` owns SQLite and artifact files. `executor` carries out what the engine asks for, with `workspace` and `merge` (Git), `runtime` (agents), `supervisor` (processes) and `evidence`. State lives in `~/.local/state/processfile`, or `PROCESSFILE_HOME`: one database, artifacts, logs, and an engine-owned clone per project.
+One Rust crate, one executable, no daemon. `engine` and `policy` make every decision and perform no I/O. `store` owns SQLite and artifact files. `executor` carries out what the engine asks for, with `workspace` and `merge` (Git), `runtime` (agents), `supervisor` (processes) and `evidence`. State lives in `~/.local/state/processfile`, or `PROCESSFILE_HOME`: a database, artifacts, logs and project clones.
 
 ## 3. Configuration
 
@@ -69,10 +69,10 @@ A paused or waiting run holds no process or lock. **Disagreement alone never wai
 
 | Result | Effect |
 |---|---|
-| Plan rejected | Plan request; at the correction limit, arbitration |
+| Plan rejected | Plan request; at the limit, arbitration |
 | Verdict `replan` | Plan request |
 | Required check failed, or verdict `fix` | Fix request; at the configured limit, a plan request |
-| Another limit exhausted; a merge whose outcome cannot be established (§11); missing information prevents any reasonable plan, as checker or arbiter agrees | `awaiting_human` |
+| Another limit exhausted; an unclear merge (§11); missing information prevents any reasonable plan, as checker or arbiter agrees | `awaiting_human` |
 | Attempt interrupted, usage-limited, incomplete or not started (no evidence) | At most two retries, then `paused` |
 
 If a replan returns the same plan, the candidate stays and open problems become a fix request. **Limits:** plan corrections (2) and reconciliations (2) reset on a new base, validation repairs (3) when the checks pass, and review rejections (2) on a passing verdict; a replan resets all four. Refreshes (2) count until a person is asked to approve. Replans (2) and stage attempts (40) never reset. A person's `retry` allows 5 more stage attempts, or 1 more of anything else, beyond what was used. A grant ends with its count.
@@ -81,13 +81,15 @@ If a replan returns the same plan, the candidate stays and open problems become 
 
 ## 5. Runtimes and supervision
 
-An adapter reports what a runtime can do, prepares the command for a turn and interprets its output. For each agent or check the engine starts a **supervisor**, a hidden mode of the same executable. It outlives the engine, holds a file lock, runs the child with output to files, enforces the timeout, stops what is left running, and writes the exit record last. After a restart, an exit record means "collect the result", a held lock "wait", and neither "interrupted": survivors are stopped, and a new attempt continues from what is in `work`.
+An adapter reports what a runtime can do, prepares its command and interprets its output. Each agent and check gets a **supervisor**, a hidden mode of the executable. It outlives the engine, holds a file lock, records the process group before the command may begin, enforces the timeout or a cancellation, stops what is left running, and writes the exit record last. After a restart, an exit record means "collect the result", a held lock "wait", and neither "interrupted": survivors that are shown to be the command's are stopped, and a new attempt continues from what is in `work`. Logs keep their beginning and end. Shortening does not affect a result, but a command whose end nobody saw has none.
 
 ## 6. Workspaces
 
 The engine works in its own bare clone, because a process in a linked worktree can move the user's `main`. Each run has two worktrees. The implementer writes in **`work`**, on a run branch. All other stages use **`check`**, detached at the examined commit. It is emptied and compared with the commit before every stage, and again after every check that did not pass, so that no leftover can make a check pass. If that is impossible, nothing more is examined.
 
-After a read-only stage, a changed `HEAD` or non-ignored file makes the result incomplete; a check that did this has no result. Only the arbiter may edit files in `check`, to reproduce a problem. All such changes are kept as a commit in the clone, and removed. A candidate is a commit, never a dirty tree. An implementer that leaves uncommitted files gets one follow-up turn, then the attempt is incomplete, and the next one continues from there. Commits carry the engine's name, unless an agent names an author.
+After a read-only stage, a changed `HEAD` or non-ignored file makes the result incomplete; a check that did this has no result. Only the arbiter may edit files in `check`, to reproduce a problem. All such changes are kept as a commit in the clone, and removed. A candidate is a commit. An implementer that leaves uncommitted files gets one follow-up turn, then the attempt is incomplete, and the next one continues from there. Commits carry the engine's name, unless an agent names an author.
+
+After a run, uncommitted files and unreferenced commits in `work` are kept in the clone, and both worktrees are removed. Logs and records stay.
 
 ## 7. Review, tests and verdict
 
@@ -99,7 +101,7 @@ After a read-only stage, a changed `HEAD` or non-ignored file makes the result i
 
 **Evidence** refers to a file and lines, commit, check result, attempt or artifact. The engine marks what it does not find for the examined candidate. An explanation alone supports nothing. Whether evidence proves the point is for the next participant to judge.
 
-**Challenge.** Findings at or above `blocking_severity` go to a challenger in a separate session: confirmed, refuted, pre-existing, nonblocking or uncertain. A conclusion with evidence settles the finding. Uncertainty, or no evidence that can be found, makes it **disputed**. An omission makes it incomplete.
+**Challenge.** Findings at or above `blocking_severity` go to a challenger in a separate session: confirmed, refuted, pre-existing, nonblocking or uncertain. A conclusion with evidence settles the finding. Uncertainty or missing evidence makes it **disputed**. An omission makes it incomplete.
 
 **Verdict.** `replan` if a decision calls for it, else `fix` if any blocking finding is confirmed or decided that way, else `pass`. Other findings become follow-ups.
 
@@ -110,7 +112,7 @@ After a read-only stage, a changed `HEAD` or non-ignored file makes the result i
 - **Plan disputes** start at the correction limit. The arbiter refutes an objection with evidence, asks for a specific reconciliation, which is checked again, or provisionally overrules a mere preference, but never a wrong fact, missing requirement or invalid assumption. At the reconciliation limit a new session, which gets the requirements, the verified facts and why the earlier approach failed, makes one alternative plan. This counts as a replan. If it fails, or none is left, a person is asked.
 - **Findings** get the conclusions of §7. A confirmed one means `fix` or `replan`, whatever the arbiter prefers. For an uncertain one, it provisionally chooses `fix`, `proceed` or `replan`.
 
-One fix request covers all findings. A settled finding is open again unless each later review shows that the reasons still apply.
+One fix request covers all findings. A settled finding is open again if a later review does not show that its reasons hold.
 
 **Provisional decisions** let work continue under uncertainty, preferably with the option that is easiest to reverse. The record holds the question, alternatives, choice, evidence, confidence, consequences and correction. Planners record assumptions alike.
 
@@ -120,11 +122,11 @@ A decision cannot replace evidence, pass a failed check or grant approval. A val
 
 ## 9. Validation
 
-Only exit 0 passes a required check. A missing command, timeout or skipped check is *no result*, with its reason. Failures create a fix request that names only them. Checks without a result stay open and, once no failure is left, pause the run, which repeats them when resumed. Advisory checks never block.
+Only exit 0 passes a required check. A missing command, timeout or skipped check is *no result*, with its reason. Failures create a fix request that names only them. Once none is left, checks without a result pause the run, which repeats them when resumed. Advisory checks never block.
 
-`post_implementation` checks run at `test`. `pre_merge` checks run between verdict and approval, so the approver sees them. Within a stage, checks see the ignored output of those that passed; nothing else is reused.
+`post_implementation` checks run at `test`. `pre_merge` checks run between verdict and approval, so the approver sees them. Within a stage, checks see only the ignored output of those that passed.
 
-**Shared files.** If a candidate changes a check's `shared_files`, exit 0 completes `test` but does not prove that the check still means the same. They are assessed like tests, and a person must approve.
+**Shared files.** If a candidate changes a check's `shared_files`, exit 0 does not prove that the check still means the same. They are assessed like tests, and a person must approve.
 
 ## 10. Approval
 
@@ -139,25 +141,25 @@ Approval is automatic only if **every** changed path matches `automatic_paths` a
 
 **Invariant:** the target commit is an ancestor of the candidate, so the merged tree is the validated tree.
 
-**Refreshes are lazy.** The engine reads the target only before the final checks, before approval and in the merge, so many base changes lead to one refresh: resolve the new snapshot, then merge the target into the candidate, with the implementer resolving any conflict. Plan check, checks, a full review and approval repeat. The implementation is kept unless the plan is rejected. The **merge** then:
+**Refreshes are lazy.** The engine reads the target only before the final checks, before approval and in the merge, so many base changes lead to one refresh: resolve the new snapshot, then merge the target into the candidate, with the implementer resolving any conflict. All but plan and implementation repeats, and these only if the plan is rejected. The **merge** then:
 
 1. In the clone, create the merge commit (parents: target, candidate; tree: the candidate's) and fetch it into the user's repository under a private ref.
-2. Lock the index of every checkout of the target, and test whether it can be updated without touching local changes or existing untracked or ignored files. If not, pause with nothing changed.
+2. Lock the index of every checkout of the target, with a mark that only this merge has, and test whether it can be updated without touching local changes or existing untracked or ignored files. If not, pause with nothing changed.
 3. Record the old and new commits, then move the branch with `git update-ref <ref> <new> <old>`, which fails if the branch moved. This is the merge.
-4. Make sure that it is the same worktree, on the target, and at the merge, and hold both references. Repeat the test of step 2, then update the files with a two-tree `git read-tree -m -u`. If anything differs, leave them alone and report the update as pending. The merge stands.
+4. Make sure that it is the same worktree, on the target, and at the merge, and hold both references. Repeat the test of step 2, then update the files with a two-tree `git read-tree -m -u`. If anything differs, touch nothing and report the update as pending. The merge stands.
 
-**Unknown outcome.** After a merge without a clear report, the target is inspected first. Only if nothing was merged may the merge be repeated. If it stays unclear, a person is asked, whose `retry` inspects again. A run cancelled during a merge stops only if nothing was merged.
+**Interrupted merge.** The target and its reflog are inspected first. If nothing was merged, the merge is repeated; otherwise the checkouts are completed as in step 4, and files with the new content are done. A leftover lock is removed only if it has this merge's mark; otherwise a person is told what to do. If it stays unclear, a person is asked, whose `retry` inspects again. Cancelling stops the run only if nothing was merged.
 
 ## 12. Persistence and recovery
 
-The database holds the state of each run, an append-only history of events and decisions, the snapshots, and a record of every artifact. All formats have versions; unknown ones are refused.
+The database holds the state of each run, an append-only history of events and decisions, snapshots, and a record of every artifact. Unknown versions of any format are refused.
 
-**One event, one transaction.** An accepted event is recorded with its decisions, its artifact and the new state, or not at all. Its identifier makes repeated delivery harmless. An attempt is recorded before it is launched, one at a time per run, and never launched again. Its outcome is accepted once. If a newer request has overtaken it, it is kept but decides nothing, except that a completed merge always counts.
+**One event, one transaction.** An accepted event is recorded with its decisions, its artifact and the new state, or not at all. Its identifier makes repeated delivery harmless. An attempt is recorded before it is launched, one at a time per run. A later owner continues it, but launches none of its commands again. Its outcome is accepted once. If a newer request has overtaken it, only a completed merge still counts.
 
-**Artifacts** are JSON files with the complete result, its inputs, what was executed, and optional notes (feedback, judgments that software could check, research) that never reach the engine. Every completed agent turn, check stage and merge must have one. A failed attempt has one without a result, and the reason is recorded. A file is named by its digest and complete before a record refers to it. Missing or damaged files are reported; no decision depends on them.
+**Artifacts** are JSON files with the complete result, its inputs, what was executed, and optional notes (feedback, judgments that software could check, research) that never reach the engine. Every completed agent turn, check stage and merge must have one. A failed attempt has one without a result. A file is named by its digest and complete before a record refers to it. Missing or damaged files are reported; no decision depends on them.
 
-**Decision provenance.** Decisions are stored with their evidence, outcome and reason, and events with their snapshot and the version of the engine's rules. Under other rules it can only be inspected.
+**Decision provenance.** Decisions are stored with their evidence, outcome and reason, and events with their snapshot and the version of the engine's rules. Under other rules a run can only be inspected.
 
-**Recovery.** Moves of the run branch and target are conditional updates whose old and new values are recorded first. If the ref is at the new one or a descendant, the move is done; at the old one, it can be repeated; anything else is a stale base or a human decision. A run is owned through a lock and an **epoch** that rises with every acquisition; older writes are refused.
+**Recovery.** Branches are moved by conditional updates whose old and new commits are recorded first, so each shows whether its move is done, can be repeated or needs a decision. A run is owned through a lock, which the engine's Git commands share, and an **epoch** that rises with every acquisition. What an older owner sends is refused. A person's decision names what it is for instead.
 
-**Limitations.** Isolation prevents accidents, not tampering, because agents run as the user (1b). Locks do not stop editors: what they save during a checkout update can be lost. Unusual test layouts go unnoticed. Submodules and LFS are refused.
+**Limitations.** Isolation prevents accidents, not tampering, because agents run as the user (1b). Processes that leave their group are not found. What an editor saves during a checkout update can be lost. Unusual test layouts go unnoticed. Submodules and LFS are refused.

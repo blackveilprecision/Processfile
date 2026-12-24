@@ -31,9 +31,9 @@ The full obligation loop with every stage of §1, trusted snapshots, isolated wo
 - **Crates:** `clap`, `serde`, `serde_json`, `schemars`, `jsonschema`, `rusqlite` with bundled SQLite, `sha2`, and `serde-saphyr`, which rejects duplicate YAML keys. Schemas (`schemars`, `jsonschema`) come with the first real agent.
 - **No async runtime** or Git library. Use threads and the `git` command, without hooks or prompts.
 - **SQLite:** WAL mode, one short transaction per outcome, numbered migrations from the first commit.
-- **State directory:** the same on every platform (§2), as macOS paths with a space break build tools.
+- **State directory:** the same on every platform (§2). Spaces in macOS paths break build tools.
 - **Diagnostics:** apart from all run data, the CLI notes which commands and option names were used or guessed, the kind of error, exit code, run and attempt, never values.
-- **Fault injection:** a Cargo feature aborts the engine at a named point.
+- **Fault injection:** a Cargo feature ends the engine or a supervisor at a named point, without cleanup. One test does so at every point of a run, and again during recovery.
 
 ## Interfaces
 
@@ -44,7 +44,7 @@ The full obligation loop with every stage of §1, trusted snapshots, isolated wo
 
 A `plan` holds the problem, acceptance criteria, cited facts with source paths, proposed changes, reuse considered, project rules, risks, test strategy, and assumptions. A `plan_check` reports on **facts** (where each is stored, owned, read and written, and whether the plan is right), **reach** (dependents, interfaces, invalidated assumptions) and **rules** (examples tried, observed and expected results, or why one could not be run).
 
-**Mock runtime.** A hidden mode of the executable, started through the supervisor like any agent. A script maps a stage and turn to actions: write, delete, commit, leave files uncommitted, return a given or malformed artifact, run a command, or exit with a code; later also report a usage limit, or wait for a file.
+**Mock runtime.** A hidden mode of the executable, started through the supervisor like any agent. A script maps a stage and turn to actions: write, delete, commit, leave files uncommitted, return a given or malformed artifact, run a command, exit with a code, report a usage limit, or wait for a file.
 
 ## Increments
 
@@ -105,11 +105,11 @@ Kill the engine at each point, then `resume`:
 | Agent still running; agent finished meanwhile | The same attempt is awaited; its result is collected once |
 | Agent and supervisor killed after a commit | Survivors stopped; new attempt continues from that commit |
 | Before or after an outcome is committed, including arbitration | Processed once from its files; a decision is kept and not made again |
-| After the refresh commit is created, before the branch moves | Repeated safely |
+| After the refresh commit is created, before the branch moves (1a.6) | Repeated safely |
 | After a merge is intended, before or after the branch moves | Target inspected before any repetition; merged exactly once; checkout updated, or left pending on a collision |
 | Branch at an unexpected commit | No action; stale base or human decision |
 
-Also: no two roles share a session; of two `resume` commands at once, one is refused; a write from an old epoch is refused; and a usage limit pauses with and without a reset time.
+Also: no two roles share a session; of two `resume` commands at once, one is refused; an old epoch's write is refused; a usage limit pauses with or without a reset time; cancelling stops what runs; cleanup loses nothing.
 
 ## Demonstration
 

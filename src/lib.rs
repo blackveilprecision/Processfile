@@ -3,9 +3,9 @@
 //! `engine`, `model` and `policy` make every decision and perform no I/O. `config` turns the files of a trusted revision
 //! into a process definition, `artifact` describes stored results, `provenance` explains decisions, and `store` keeps
 //! all of it. `executor` carries out what the engine asks for: in a `workspace`, with agents (`runtime`) and checks that a
-//! `supervisor` runs, and at the end with a `merge`. `evidence` follows the
-//! references that agents name. `git` is the way to all repositories. `docs/architecture.md` describes the behavior, and
-//! §N in comments refers to its sections.
+//! `supervisor` runs, and at the end with a `merge`. `evidence` follows the references that agents name. `git` is the way
+//! to all repositories. `fault` lets tests end the program at any of these steps. `docs/architecture.md` describes the
+//! behavior, and §N in comments refers to its sections.
 
 pub mod artifact;
 pub mod config;
