@@ -3,10 +3,13 @@
 #[path = "common/cli.rs"]
 mod cli;
 use cli::{AUTOMATIC, Project, until};
+use processfile::store::Store;
 use serde_json::Value;
 use std::fs;
+use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::{Child, Command};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 const RUN: [&str; 3] = ["run", "--input", "../task.md"];
 
@@ -15,8 +18,13 @@ fn counted(script: &str) -> Project {
     let project = Project::new("{}");
     let note = "echo \"$PROCESSFILE_ATTEMPT $1\" >> \"$PROCESSFILE_HOME/../launches\"";
     project.write("note.sh", note);
-    let script = script.replace("  - - ", "  - - run: sh note.sh agent\n    - ");
-    project.write(".processfile/mock.yaml", &script);
+    let (mut noted, mut stage) = (String::new(), "");
+    for line in script.lines() {
+        stage = line.strip_suffix(':').unwrap_or(stage);
+        let note = format!("  - - run: sh note.sh {stage}\n    - ");
+        noted += &(line.replace("  - - ", &note) + "\n");
+    }
+    project.write(".processfile/mock.yaml", &noted);
     project.replace(
         "Processfile.yaml",
         "sh test.sh",
@@ -128,7 +136,8 @@ fn assert_merged_once(project: &Project, old: &str) {
     let merges = ["rev-list", "--count", "--merges", &format!("{old}..main")];
     assert_eq!(project.git(&merges), "1");
     assert_eq!(project.git(&["rev-parse", "main^1"]), old);
-    assert_eq!(project.changes(), "");
+    let status = || project.cli(&["status"]).text;
+    assert_eq!(project.changes(), "", "{}", status());
     let references = project.git(&["for-each-ref", "--format=%(refname)"]);
     assert_eq!(references, "refs/heads/main");
     for file in fs::read_dir(project.path(".git")).unwrap().flatten() {
@@ -316,4 +325,335 @@ fn flag_of_an_interrupted_attempt_still_needs_a_person() {
     assert_eq!(result.code, 11, "{}", result.text);
     let reason = project.status(&run)["reason"].to_string();
     assert!(reason.contains("flagged Security"), "{reason}");
+}
+
+// The merge
+
+fn lock(project: &Project) -> PathBuf {
+    project.path(".git/index.lock")
+}
+
+/// Runs until the program is killed at this point of the merge.
+fn cut_off(point: &str) -> (Project, String, String) {
+    let project = counted(AUTOMATIC);
+    let old = project.main();
+    project.crash(&RUN, point);
+    let run = project.latest().unwrap();
+    (project, old, run)
+}
+
+fn merge(project: &Project, run: &str) -> Value {
+    let inspected = project.inspect(run);
+    let mut events = inspected["events"].as_array().unwrap().iter().rev();
+    let merge = events.find(|event| !event["content"]["Output"]["merge"].is_null());
+    merge.unwrap()["content"]["Output"].clone()
+}
+
+#[test]
+fn merge_that_was_cut_off_happens_exactly_once() {
+    let before = [
+        "merge-fetched",
+        "lock-written",
+        "lock-linked",
+        "lock-taken",
+        "merge-intended",
+        "merge-moved",
+        "files-updated",
+        "index-written",
+        "index-installed",
+        "merge-ended",
+    ];
+    each(before.into_iter().enumerate(), |(n, point)| {
+        let (project, old, run) = cut_off(point);
+        let moved = project.main();
+        assert_eq!(moved != old, n >= 5, "{point}");
+        // Neither does it matter if the recovery is cut off as well.
+        let again = ["lock-released", "files-updated", "attempt-ended"][n % 3];
+        let mut command = project.command(&["resume", &run]);
+        command.env("PROCESSFILE_FAULT", again).output().unwrap();
+        let result = project.cli(&["resume", &run]);
+        assert_eq!(result.code, 0, "{point}: {}", result.text);
+        assert_merged_once(&project, &old);
+        assert!(moved == old || project.main() == moved, "{point}");
+        assert_launched_once(&project);
+        let merge = merge(&project, &run);
+        assert_eq!(merge["merge"]["checkout"], "Updated", "{point}: {merge}");
+    });
+}
+
+#[test]
+fn lock_is_only_removed_if_it_is_shown_to_be_ours() {
+    // This one was marked, so the next process recognizes it, and says that it removed it.
+    let (project, old, run) = cut_off("merge-intended");
+    assert!(lock(&project).exists());
+    assert_eq!(project.cli(&["resume", &run]).code, 0);
+    let removed = merge(&project, &run)["recovered"].to_string();
+    assert!(removed.contains("index.lock"), "{removed}");
+    assert_merged_once(&project, &old);
+
+    // One without a mark, one of somebody else at the same place, and one that only looks like ours.
+    let foreign = |project: &Project, run: &str, content: &str| {
+        fs::remove_file(lock(project)).unwrap();
+        fs::write(
+            lock(project),
+            content.replace("RUN", &format!("processfile run {run} 0")),
+        )
+        .unwrap();
+    };
+    for (point, content) in [
+        ("lock-linked", ""),
+        ("merge-intended", "theirs"),
+        ("merge-intended", "RUN"),
+    ] {
+        let (project, old, run) = cut_off(point);
+        foreign(&project, &run, content);
+        let expected = fs::read(lock(&project)).unwrap();
+        for _ in 0..2 {
+            let result = project.cli(&["resume", &run]);
+            assert_eq!(result.code, 10, "{}", result.text);
+            let reason = project.status(&run)["reason"].to_string();
+            assert!(reason.contains("make sure of that, and then remove"));
+            assert!(reason.contains("index.lock"), "{reason}");
+            assert_eq!(fs::read(lock(&project)).unwrap(), expected);
+            assert_eq!(project.main(), old);
+        }
+        fs::remove_file(lock(&project)).unwrap();
+        assert_eq!(project.cli(&["resume", &run]).code, 0);
+        assert_merged_once(&project, &old);
+    }
+
+    // After the merge, such a lock only keeps the files from being updated.
+    let (project, old, run) = cut_off("merge-moved");
+    foreign(&project, &run, "theirs");
+    assert_eq!(project.cli(&["resume", &run]).code, 0);
+    assert_eq!(fs::read_to_string(lock(&project)).unwrap(), "theirs");
+    assert_ne!(project.main(), old);
+    let pending = merge(&project, &run)["merge"]["checkout"]["Pending"].to_string();
+    assert!(pending.contains("index.lock"), "{pending}");
+    assert_eq!(project.read("messages/greeting.txt"), "Hello\n");
+}
+
+#[test]
+fn files_that_the_user_changed_meanwhile_stay_as_they_are() {
+    // Before any file was updated, or after all of them were.
+    for point in ["merge-moved", "files-updated"] {
+        let (project, old, run) = cut_off(point);
+        project.write("messages/greeting.txt", "mine\n");
+        project.write("notes.txt", "also mine\n");
+        let result = project.cli(&["resume", &run]);
+        assert_eq!(result.code, 0, "{}", result.text);
+        assert!(result.text.contains("NOT UPDATED"), "{}", result.text);
+        assert_eq!(project.read("messages/greeting.txt"), "mine\n");
+        assert_eq!(project.read("notes.txt"), "also mine\n");
+        assert_eq!(project.git(&["rev-parse", "main^1"]), old);
+        assert!(!lock(&project).exists());
+    }
+    // A file that nobody else touches does not matter.
+    let (project, _, run) = cut_off("files-updated");
+    project.write("notes.txt", "mine\n");
+    assert_eq!(project.cli(&["resume", &run]).code, 0);
+    assert_eq!(merge(&project, &run)["merge"]["checkout"], "Updated");
+    assert_eq!(project.changes(), "?? notes.txt");
+}
+
+/// A commit on top of another one, which no branch has.
+fn commit_on(project: &Project, parent: &str) -> String {
+    let tree = format!("{parent}^{{tree}}");
+    project.git(&["commit-tree", &tree, "-p", parent, "-m", "Newer"])
+}
+
+#[test]
+fn target_that_moved_on_its_own_is_left_alone() {
+    let main = "refs/heads/main";
+    // Somebody was faster, and nothing of ours was merged.
+    let (project, old, run) = cut_off("merge-intended");
+    let newer = commit_on(&project, &old);
+    project.git(&["update-ref", main, &newer]);
+    let result = project.cli(&["resume", &run]);
+    assert_eq!(result.code, 10);
+    assert!(
+        result.text.contains("the target has moved"),
+        "{}",
+        result.text
+    );
+    assert_eq!(project.main(), newer);
+    assert!(!lock(&project).exists());
+
+    // It went on after our merge.
+    let (project, _, run) = cut_off("merge-moved");
+    let merged = project.main();
+    let newer = commit_on(&project, &merged);
+    project.git(&["update-ref", main, &newer]);
+    assert_eq!(project.cli(&["resume", &run]).code, 0);
+    assert_eq!(project.main(), newer);
+    let output = merge(&project, &run);
+    assert_eq!(output["merge"]["new"], merged);
+    let pending = output["merge"]["checkout"]["Pending"].to_string();
+    assert!(pending.contains("no longer at the merge"), "{pending}");
+
+    // Somebody has undone our merge. It happened nevertheless, and is not repeated.
+    let (project, old, run) = cut_off("merge-moved");
+    project.git(&["update-ref", main, &old]);
+    assert_eq!(project.cli(&["resume", &run]).code, 0);
+    assert_eq!(project.main(), old);
+}
+
+#[test]
+fn merge_that_cannot_be_established_is_left_to_a_person() {
+    let (project, old, run) = cut_off("merge-moved");
+    let merged = project.main();
+    // The target is somewhere else, and Git has no record of how it got there.
+    let elsewhere = commit_on(&project, &old);
+    project.git(&["config", "core.logAllRefUpdates", "false"]);
+    fs::remove_file(project.path(".git/logs/refs/heads/main")).unwrap();
+    project.git(&["update-ref", "refs/heads/main", &elsewhere]);
+    assert_eq!(project.cli(&["resume", &run]).code, 11);
+    let status = project.status(&run);
+    assert!(status["reason"].to_string().contains("unknown whether"));
+    project.decide(&run, "retry", 11);
+    // Even cancelling needs to know first.
+    project.decide(&run, "cancel", 11);
+    assert_eq!(project.main(), elsewhere);
+    project.git(&["update-ref", "refs/heads/main", &merged]);
+    let text = project.decide(&run, "retry", 0);
+    assert!(text.contains("Merged"), "{text}");
+    assert_merged_once(&project, &old);
+    assert_eq!(merge(&project, &run)["merge"]["checkout"], "Updated");
+}
+
+#[test]
+fn cancelled_merge_is_not_carried_out_later() {
+    let (project, old, run) = cut_off("merge-intended");
+    project.decide(&run, "cancel", 12);
+    assert_eq!(project.main(), old);
+    assert_eq!(project.changes(), "");
+    assert!(!lock(&project).exists());
+    // What has happened already is completed instead.
+    let (project, old, run) = cut_off("merge-moved");
+    project.decide(&run, "cancel", 0);
+    assert_eq!(project.status(&run)["state"], "completed");
+    assert_merged_once(&project, &old);
+}
+
+// Every point
+
+/// Runs all cases at the same time, each with a project of its own.
+fn each<T: Send>(cases: impl IntoIterator<Item = T>, test: impl Fn(T) + Sync) {
+    std::thread::scope(|scope| {
+        for case in cases {
+            scope.spawn(|| test(case));
+        }
+    });
+}
+
+/// An implementer that forgets to commit at first, and a finding that only the arbiter can settle. Every turn can be
+/// repeated.
+fn eventful() -> Project {
+    let evidence = "[{ File: { path: greet.sh, lines: [1, 1] } }]";
+    let stages = [
+        (
+            "plan",
+            "return: { result: { Plan: { content: Do it., assumptions: [] } } }".to_string(),
+        ),
+        ("check_plan", "return: { result: { CheckPlan: [] } }".into()),
+        (
+            "implement",
+            "write: { path: messages/greeting.txt, content: \"Hello, everyone\\n\" }\n    \
+             - return: { summary: Done. }"
+                .into(),
+        ),
+        (
+            "implement_follow_up",
+            "commit: Greet everyone\n    - return: { summary: Now it is. }".into(),
+        ),
+        (
+            "review",
+            "return: { result: { Review: { assessments: {}, rechecks: {}, findings: [{ finding: \
+             { kind: Ordinary, severity: High, summary: Too long }, relation: New }] } } }"
+                .into(),
+        ),
+        (
+            "challenge",
+            format!(
+                "return: {{ result: {{ Challenge: {{ \"1\": {{ conclusion: Uncertain, evidence: {evidence} }} }} }} }}"
+            ),
+        ),
+        (
+            "arbitrate",
+            format!(
+                "return: {{ result: {{ Arbitrate: {{ \"1\": {{ answer: {{ conclusion: Refuted, evidence: \
+                 {evidence} }}, choice: Proceed, judgment: {{ question: Is it?, selected: Nobody minds, confidence: High, \
+                 lasting_consequences: false }} }} }} }} }}"
+            ),
+        ),
+    ];
+    let script =
+        stages.map(|(stage, turn)| format!("{stage}:\n{}", format!("  - - {turn}\n").repeat(6)));
+    counted(&script.concat())
+}
+
+/// The stages that came to a result, in order.
+fn completed(project: &Project, run: &str) -> Vec<String> {
+    let inspected = project.inspect(run);
+    let events = inspected["events"].as_array().unwrap().iter();
+    let ends = events.map(|event| &event["entry"]["Event"]["Finished"]["end"]["Completed"]);
+    ends.filter_map(|result| Some(result.as_object()?.keys().next()?.clone()))
+        .collect()
+}
+
+/// Goes on until the run is merged, whatever the program is killed at in between.
+fn recover(project: &Project, run: &str, points: &[String]) {
+    for point in points {
+        let mut command = project.command(&["resume", run]);
+        command.env("PROCESSFILE_FAULT", point).output().unwrap();
+    }
+    for _ in 0..4 {
+        let result = project.cli(&["resume", run]);
+        if result.code == 0 {
+            return;
+        }
+        assert_eq!(result.code, 10, "{}", result.text);
+    }
+    panic!("{}", project.cli(&["inspect", run]).text);
+}
+
+#[test]
+fn run_that_is_killed_at_any_point_ends_like_one_that_is_not() {
+    let project = eventful();
+    let run = project.run(0);
+    let expected = completed(&project, &run);
+    assert_eq!(expected.len(), 9, "{expected:?}");
+    let (next, points) = (AtomicU32::new(1), AtomicU32::new(0));
+    each(0..8, |_| {
+        loop {
+            let point = next.fetch_add(1, Ordering::SeqCst);
+            let project = eventful();
+            let old = project.main();
+            let mut command = project.command(&RUN);
+            let command = command.env("PROCESSFILE_FAULT", format!("#{point}"));
+            let output = command.output().unwrap();
+            if output.status.signal() != Some(9) {
+                // There are no more points.
+                assert_eq!(output.status.code(), Some(0));
+                return;
+            }
+            points.fetch_add(1, Ordering::SeqCst);
+            let run = project.latest().unwrap();
+            // The recovery is killed as well, twice, at some point.
+            let again = [format!("#{}", point % 5 + 1), format!("#{}", point % 7 + 1)];
+            recover(&project, &run, &again[..point as usize % 3]);
+
+            let killed = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(completed(&project, &run), expected, "{killed}");
+            assert_merged_once(&project, &old);
+            assert_launched_once(&project);
+            let state = project.inspect(&run)["run"].clone();
+            assert_eq!(state["findings"]["1"]["disposition"], "Rejected");
+            let store = Store::open(&project.home()).unwrap();
+            store.replay(&run).unwrap();
+            assert_eq!(store.inspect_artifacts().unwrap().flawed, []);
+        }
+    });
+    let points = points.into_inner();
+    assert!(points > 60, "{points}");
 }

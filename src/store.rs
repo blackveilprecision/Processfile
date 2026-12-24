@@ -6,7 +6,7 @@
 
 use crate::artifact::{self, Artifact, Body, Output};
 use crate::config::{Problem, Snapshot};
-use crate::engine::{self, End, Event, Refused, Run};
+use crate::engine::{self, End, Event, MergeFound, MergeResult, Refused, Run, StageResult};
 use crate::model::{Digest, Process};
 use crate::provenance::{self, Decision};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -47,7 +47,8 @@ pub struct Delivery {
     /// The epoch in which the sender took over the run (§12). Only a person's decision needs none.
     pub epoch: Option<u32>,
     pub event: Event,
-    /// The complete result. Every completed attempt has one, whether an agent, a check or a merge. An attempt that did not
+    /// The complete result. Every completed attempt has one, whether an agent, a check or a merge, even if its success was
+    /// only found out later. An attempt that did not
     /// complete can have one without a result, which shows what it did. Nothing else has any: what the engine or a person
     /// decides is in the event and its decisions.
     pub output: Option<Output>,
@@ -613,13 +614,23 @@ fn check_rules(db: &Connection, run: &str, sequence: u32) -> Result<(), Error> {
 /// A completed attempt has an output that says what the event says. Any other attempt may have one that claims no result,
 /// and needs it if it raises a flag.
 fn check_output(run: &Run, event: &Event, output: Option<&Output>) -> Result<(), Error> {
-    let (result, flags) = match event {
+    let (none, merged);
+    let (work, result, flags) = match event {
         Event::Finished {
             end: End::Completed(result),
             flags,
             ..
-        } => (Some(result), flags),
-        Event::Finished { flags, .. } => (None, flags),
+        } => (run.under_way(), Some(result), flags),
+        Event::Finished { flags, .. } => (run.under_way(), None, flags),
+        // The result of the attempt that ended without one.
+        Event::MergeChecked {
+            found: MergeFound::Merged(commit),
+            ..
+        } => {
+            none = BTreeSet::new();
+            merged = StageResult::Merge(MergeResult::Merged(commit.clone()));
+            (run.unclear_merge(), Some(&merged), &none)
+        }
         _ => return output.map_or(Ok(()), |_| Err(Error::OtherOutput)),
     };
     let Some(output) = output else {
@@ -627,7 +638,7 @@ fn check_output(run: &Run, event: &Event, output: Option<&Output>) -> Result<(),
         return (!needed).then_some(()).ok_or(Error::NoOutput);
     };
     let process = run.process();
-    let same = run.under_way() == Some(&output.work)
+    let same = work == Some(&output.work)
         && output.snapshot == process.snapshot
         && output.base == process.base
         && output.candidate.as_ref() == run.candidate().map(|c| &c.commit)

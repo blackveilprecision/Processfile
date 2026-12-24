@@ -7,7 +7,9 @@
 
 use crate::artifact::{Agent, Ending, Execution, Output};
 use crate::config::{Config, Role, RunOn, Snapshot};
-use crate::engine::{AttemptState, End, Event, MergeResult, Next, Run, StageResult, Status, Work};
+use crate::engine::{
+    AttemptState, End, Event, MergeFound, MergeResult, Next, Run, StageResult, Status, Work,
+};
 use crate::evidence::Sources;
 use crate::fault;
 use crate::git::{Failure, Git, branch};
@@ -195,12 +197,6 @@ pub fn work(
 
 fn unsupported(run: &Run) -> Option<Stop> {
     let message = match run.next() {
-        Next::Await(work) if work.stage == Stage::Merge => {
-            "it is unknown whether the merge happened".into()
-        }
-        Next::CheckMerge { attempt } => format!(
-            "it is unknown whether merge attempt {attempt} moved the target. Finding out follows in milestone 1a.5"
-        ),
         Next::Refresh { .. } => {
             "the target has moved since the run started. Continuing on the new base follows in \
                                  milestone 1a.6"
@@ -243,7 +239,8 @@ impl Executor<'_> {
                     let moved = now != self.run.process().base;
                     self.observe(Event::TargetRead { evidence, moved })?;
                 }
-                Next::CheckMerge { .. } | Next::Refresh { .. } => return Ok(Stop::Waiting),
+                Next::CheckMerge { .. } => self.check_merge(report)?,
+                Next::Refresh { .. } => return Ok(Stop::Waiting),
             }
         }
     }
@@ -271,9 +268,9 @@ impl Executor<'_> {
         if self.store.epoch(run)? != self.epoch {
             return Err(crate::store::Error::NotOwner.into());
         }
-        Ok(match self.store.load(run)?.status() {
-            Status::Stopped => Standing::Cancelled,
-            _ => Standing::Wanted,
+        Ok(match self.store.load(run)?.is_cancelled() {
+            true => Standing::Cancelled,
+            false => Standing::Wanted,
         })
     }
 
@@ -489,7 +486,7 @@ impl Executor<'_> {
         let execution = match self.execute(&place, &request)? {
             Some(Outcome::Ran(execution)) => execution,
             Some(Outcome::NotStarted(reason)) => return Ok(Err(End::FailedToStart(reason))),
-            None => return Ok(Err(End::Interrupted)),
+            Some(Outcome::NeverBegan) | None => return Ok(Err(End::Interrupted)),
         };
         let runtime::Read {
             answer,
@@ -653,7 +650,7 @@ impl Executor<'_> {
                 seconds: check.timeout.seconds,
             };
             let judged = match self.execute(&place, &request)? {
-                None => return Ok((End::Interrupted, Some(output))),
+                Some(Outcome::NeverBegan) | None => return Ok((End::Interrupted, Some(output))),
                 Some(Outcome::NotStarted(reason)) => Judged {
                     status: CheckStatus::NoResult(reason),
                     execution: None,
@@ -690,16 +687,56 @@ impl Executor<'_> {
 
     // Merge
 
-    fn merge(&self, work: &Work, directory: &Path) -> Result<Attempted, Failure> {
-        let outcome = merge::merge(&merge::Request {
+    fn with_merge<T>(&self, directory: &Path, act: impl FnOnce(&merge::Request) -> T) -> T {
+        act(&merge::Request {
             user: &self.user,
             clone: &self.workspace.clone,
             run: self.run.id(),
             target: &self.config.target,
             base: &self.run.process().base,
-            candidate: self.commit(work.stage),
-            record: &directory.join("merge.json"),
-        });
+            candidate: self.commit(Stage::Merge),
+            directory,
+            wanted: &|| match self.standing()? {
+                Standing::Wanted => Ok(()),
+                Standing::Cancelled => Err("the run was cancelled".into()),
+            },
+        })
+    }
+
+    /// Finds out whether a merge happened that ended without showing it.
+    fn check_merge(&mut self, report: &mut dyn FnMut(&str)) -> Result<(), Failure> {
+        let work = self.run.unclear_merge().ok_or("no merge is unclear")?;
+        let (work, mut recovered) = (work.clone(), Vec::new());
+        let directory = attempt_directory(self.home, self.run.id(), work.attempt);
+        let outcome = self.with_merge(&directory, |request| {
+            merge::inspect(request, &mut recovered)
+        })?;
+        let (found, output) = match outcome {
+            merge::Outcome::Merged(merge) => {
+                let new = merge.new.clone();
+                let result = StageResult::Merge(MergeResult::Merged(new.clone()));
+                let output = Output {
+                    result: Some(result),
+                    merge: Some(merge),
+                    recovered,
+                    ..self.output(&work)
+                };
+                (MergeFound::Merged(new), Some(output))
+            }
+            merge::Outcome::Blocked(_) => (MergeFound::NotMerged, None),
+            merge::Outcome::TargetMoved => (MergeFound::TargetMoved, None),
+            merge::Outcome::Unknown => (MergeFound::Unknown, None),
+        };
+        report(&format!("{} merge: {found:?}", work.attempt));
+        let attempt = work.attempt;
+        let id = format!("{}/observed/{}", self.run.id(), self.sequence + 1);
+        self.deliver(id, Event::MergeChecked { attempt, found }, output)?;
+        Ok(())
+    }
+
+    fn merge(&self, work: &Work, directory: &Path) -> Result<Attempted, Failure> {
+        let mut recovered = self.recovered.borrow_mut();
+        let outcome = self.with_merge(directory, |request| merge::merge(request, &mut recovered));
         let (result, merge) = match outcome {
             Ok(merge::Outcome::Merged(merge)) => {
                 (MergeResult::Merged(merge.new.clone()), Some(merge))

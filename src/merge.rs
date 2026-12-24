@@ -2,14 +2,20 @@
 //!
 //! The branch moves in one step that fails if it is no longer where it was. Files of a checkout are only updated if that
 //! touches nothing the user has changed or that Git does not know about.
+//!
+//! A merge can be cut off at any point, and is then carried out again. Before the branch moves, the intended merge is on
+//! record, so the target shows afterwards whether that happened.
 
 use crate::artifact::{Checkout, Merge};
+use crate::fault;
 use crate::git::{Change, Failure, Git, branch};
+use crate::model::Digest;
 use crate::supervisor::write_whole;
 use std::collections::BTreeSet;
 use std::fs::{self, File};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 pub struct Request<'a> {
     /// The user's repository.
@@ -19,8 +25,22 @@ pub struct Request<'a> {
     pub target: &'a str,
     pub base: &'a str,
     pub candidate: &'a str,
-    /// Where the intended merge is recorded before the branch moves.
-    pub record: &'a Path,
+    /// Where the merge keeps its own records, for the case that it is cut off.
+    pub directory: &'a Path,
+    /// Fails if this process is not to merge any more, because another one has taken over or a person cancelled the run.
+    pub wanted: &'a dyn Fn() -> Result<(), Failure>,
+}
+
+impl Request<'_> {
+    /// The intended merge, from before the branch moves.
+    fn record(&self) -> PathBuf {
+        self.directory.join("merge.json")
+    }
+
+    /// What this merge writes into every lock that it takes.
+    fn mark(&self) -> PathBuf {
+        self.directory.join("lock-mark.json")
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -34,22 +54,164 @@ pub enum Outcome {
     Unknown,
 }
 
-pub fn merge(request: &Request) -> Result<Outcome, Failure> {
-    let Request {
-        user, clone, base, ..
-    } = *request;
+/// Merges, or finishes what an earlier process had begun. `recovered` gets what had to be done for that.
+pub fn merge(request: &Request, recovered: &mut Vec<String>) -> Result<Outcome, Failure> {
+    let user = request.user;
     let reference = branch(request.target);
-    if user.commit(&reference)?.as_deref() != Some(base) {
-        return Ok(Outcome::TargetMoved);
-    }
-    let new = create(request)?;
+    let mark = mark(request)?;
+    release(user, &mark, recovered)?;
     // The commit has to be in the user's repository before anything can be tested there.
     let private = format!("refs/processfile/{}", request.run);
-    user.fetch(clone.directory(), &new, &private)?;
-    let outcome = checked(request, &reference, &new);
+    let outcome = match earlier(request)? {
+        Some(intended) => match look(user, &reference, &intended) {
+            Found::Merged => Ok(finish(request, &reference, intended, &mark, recovered)),
+            Found::NotMerged => begin(request, &reference, &private, Some(intended.new), &mark),
+            Found::Moved => Ok(Outcome::TargetMoved),
+            Found::Unknown => Ok(Outcome::Unknown),
+        },
+        None if user.commit(&reference)?.as_deref() != Some(request.base) => {
+            Ok(Outcome::TargetMoved)
+        }
+        None => begin(request, &reference, &private, None, &mark),
+    };
     // After a merge the branch keeps the commit, and otherwise nothing needs it.
-    let _ = user.run(&["update-ref", "-d", &private]);
+    if user.commit(&private).is_ok_and(|commit| commit.is_some()) {
+        let _ = user.run(&["update-ref", "-d", &private]);
+    }
+    fault::point("merge-ended");
     outcome
+}
+
+/// Finds out what became of a merge that ended without showing it, and completes it if it happened. Never merges.
+pub fn inspect(request: &Request, recovered: &mut Vec<String>) -> Result<Outcome, Failure> {
+    let user = request.user;
+    let reference = branch(request.target);
+    let mark = mark(request)?;
+    release(user, &mark, recovered)?;
+    let Some(intended) = earlier(request)? else {
+        return Ok(Outcome::Blocked("the merge had not begun".into()));
+    };
+    Ok(match look(user, &reference, &intended) {
+        Found::Merged => finish(request, &reference, intended, &mark, recovered),
+        Found::NotMerged => Outcome::Blocked("the target is still at the base".into()),
+        Found::Moved => Outcome::TargetMoved,
+        Found::Unknown => Outcome::Unknown,
+    })
+}
+
+fn begin(
+    request: &Request,
+    reference: &str,
+    private: &str,
+    new: Option<String>,
+    mark: &str,
+) -> Result<Outcome, Failure> {
+    let new = match new {
+        Some(new) => new,
+        None => create(request)?,
+    };
+    let (user, clone) = (request.user, request.clone);
+    user.fetch(clone.directory(), &new, private)?;
+    fault::point("merge-fetched");
+    checked(request, reference, &new, mark)
+}
+
+fn earlier(request: &Request) -> Result<Option<Merge>, Failure> {
+    match fs::read(request.record()) {
+        Ok(record) => Ok(Some(serde_json::from_slice(&record)?)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// What the target shows about an intended merge.
+#[derive(Debug, PartialEq, Eq)]
+enum Found {
+    /// The branch was moved to it, whatever happened to the branch since.
+    Merged,
+    NotMerged,
+    /// Somebody else moved the branch.
+    Moved,
+    Unknown,
+}
+
+fn look(user: &Git, reference: &str, intended: &Merge) -> Found {
+    let Merge { old, new, .. } = intended;
+    let Ok(Some(now)) = user.commit(reference) else {
+        return Found::Unknown;
+    };
+    // The commit may not be there at all, which is an error for Git.
+    let contained = user.ask(&["merge-base", "--is-ancestor", new, &now]);
+    if now == *new || contained.is_ok_and(|contained| contained) {
+        return Found::Merged;
+    }
+    // Everything that the branch ever was, the latest first, if Git keeps such a log.
+    let log = user.run(&["reflog", "show", "--format=%H", reference, "--"]);
+    let log = log.unwrap_or_default();
+    if log.lines().any(|commit| commit == new) {
+        Found::Merged
+    } else if now == *old {
+        Found::NotMerged
+    } else if log.lines().next() == Some(&now) {
+        Found::Moved
+    } else {
+        Found::Unknown
+    }
+}
+
+/// Completes a merge after the branch was moved: checkouts of it may still have the old files.
+fn finish(
+    request: &Request,
+    reference: &str,
+    merge: Merge,
+    mark: &str,
+    recovered: &mut Vec<String>,
+) -> Outcome {
+    recovered.push("the target had been moved already, so the merge was not repeated".into());
+    let checkout = catch_up(request, reference, &merge, mark);
+    let checkout = checkout.unwrap_or_else(|e| Checkout::Pending(e.to_string()));
+    Outcome::Merged(Merge { checkout, ..merge })
+}
+
+fn catch_up(
+    request: &Request,
+    reference: &str,
+    Merge { old, new, .. }: &Merge,
+    mark: &str,
+) -> Result<Checkout, Failure> {
+    let user = request.user;
+    let changes = user.changes(old, new)?;
+    let (mut behind, mut current, mut locked) = (Vec::new(), false, None);
+    for git in worktrees(user)? {
+        if !is_attached(&git, reference)? {
+            continue;
+        }
+        // The index is replaced as a whole and last, so either all changes are in it or none is.
+        let differ = ["diff-index", "--cached", "--name-only", "-z", old, "--"];
+        let differ = git.run(&differ)?;
+        let differ: BTreeSet<_> = differ.split_terminator('\0').collect();
+        if changes
+            .iter()
+            .all(|change| differ.contains(change.path.as_str()))
+        {
+            current = true;
+            continue;
+        }
+        match IndexLock::take(&git_directory(&git)?, mark)? {
+            Some(lock) => behind.push(Held {
+                identity: identity(&git)?,
+                git,
+                lock,
+            }),
+            None => locked = Some(busy(&git)?),
+        }
+    }
+    let updated = update_checkouts(user, behind, reference, old, new, &changes, true);
+    Ok(match (locked, updated) {
+        (Some(reason), _) => Checkout::Pending(reason),
+        (None, Checkout::None) if current => Checkout::Updated,
+        (None, updated) => updated,
+    })
 }
 
 /// The merge commit. Its tree is the candidate's, which contains the base, so what is merged is what was validated.
@@ -78,10 +240,10 @@ fn create(request: &Request) -> Result<String, Failure> {
     ])
 }
 
-fn checked(request: &Request, reference: &str, new: &str) -> Result<Outcome, Failure> {
+fn checked(request: &Request, reference: &str, new: &str, mark: &str) -> Result<Outcome, Failure> {
     let Request { user, base, .. } = *request;
     let changes = user.changes(base, new)?;
-    let checkouts = match hold_checkouts(user, reference, base, new, &changes)? {
+    let checkouts = match hold_checkouts(user, reference, base, new, &changes, mark)? {
         Ok(checkouts) => checkouts,
         Err(reason) => return Ok(Outcome::Blocked(reason)),
     };
@@ -90,7 +252,9 @@ fn checked(request: &Request, reference: &str, new: &str) -> Result<Outcome, Fai
         new: new.into(),
         checkout: Checkout::None,
     };
-    write_whole(request.record, &merge)?;
+    write_whole(&request.record(), &merge)?;
+    fault::point("merge-intended");
+    (request.wanted)()?;
     if !move_branch(user, reference, base, new, request.run)? {
         return Ok(match user.commit(reference) {
             Ok(Some(now)) if now == base => {
@@ -101,7 +265,8 @@ fn checked(request: &Request, reference: &str, new: &str) -> Result<Outcome, Fai
         });
     }
     // From here on the merge has happened, and nothing may claim otherwise.
-    merge.checkout = update_checkouts(user, checkouts, reference, base, new, &changes);
+    fault::point("merge-moved");
+    merge.checkout = update_checkouts(user, checkouts, reference, base, new, &changes, false);
     Ok(Outcome::Merged(merge))
 }
 
@@ -136,31 +301,53 @@ struct Held {
 struct IndexLock {
     index: PathBuf,
     lock: PathBuf,
+    mark: String,
 }
 
 impl IndexLock {
     /// Returns `None` if another command of Git has the lock.
-    fn take(git_directory: &Path) -> Result<Option<Self>, Failure> {
-        let lock = git_directory.join("index.lock");
-        match File::create_new(&lock) {
-            Ok(_) => Ok(Some(IndexLock {
-                index: git_directory.join("index"),
-                lock,
-            })),
+    fn take(git_directory: &Path, mark: &str) -> Result<Option<Self>, Failure> {
+        let lock = git_directory.join(LOCK);
+        let marked = own_file(&lock, "lock", mark);
+        fs::write(&marked, mark)?;
+        File::open(&marked)?.sync_all()?;
+        fault::point("lock-written");
+        // The lock appears in one step and with its mark, so there is no moment in which nobody can tell whose it is.
+        let taken = match fs::hard_link(&marked, &lock) {
+            Err(e) if e.kind() != ErrorKind::AlreadyExists => {
+                // Some file systems have no links. If this is cut off in between, a person has to remove the lock.
+                let created = File::create_new(&lock);
+                created.and_then(|mut file| file.write_all(mark.as_bytes()))
+            }
+            linked => linked,
+        };
+        fault::point("lock-linked");
+        fs::remove_file(&marked)?;
+        match taken {
+            Ok(()) => {
+                fault::point("lock-taken");
+                Ok(Some(IndexLock {
+                    index: git_directory.join("index"),
+                    lock,
+                    mark: mark.into(),
+                }))
+            }
             Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(None),
             Err(e) => Err(e.into()),
         }
     }
 
-    /// Replaces the index and gives up the lock in one step.
+    /// Replaces the index, and gives up the lock after that. The lock keeps its mark until it is gone.
     fn install(self, new: &Path) -> Result<(), Failure> {
-        fs::copy(new, &self.lock)?;
+        let next = own_file(&self.lock, "index", &self.mark);
+        fs::copy(new, &next)?;
         if let Ok(old) = fs::metadata(&self.index) {
-            fs::set_permissions(&self.lock, old.permissions())?;
+            fs::set_permissions(&next, old.permissions())?;
         }
-        File::open(&self.lock)?.sync_all()?;
-        fs::rename(&self.lock, &self.index)?;
-        std::mem::forget(self);
+        File::open(&next)?.sync_all()?;
+        fault::point("index-written");
+        fs::rename(&next, &self.index)?;
+        fault::point("index-installed");
         Ok(())
     }
 }
@@ -169,6 +356,60 @@ impl Drop for IndexLock {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.lock);
     }
+}
+
+/// The file by which Git's own commands know that somebody is changing the index. They never look into it.
+const LOCK: &str = "index.lock";
+
+/// A file beside the index that only the merge with this mark uses.
+fn own_file(lock: &Path, purpose: &str, mark: &str) -> PathBuf {
+    let digest = Digest::of(mark);
+    lock.with_file_name(format!("processfile-{}-{purpose}", &digest.as_str()[..12]))
+}
+
+/// The mark of this merge's locks. It exists nowhere but in our own records and in the locks themselves, so a lock with
+/// it was created by this merge, and by nobody else.
+fn mark(request: &Request) -> Result<String, Failure> {
+    let file = request.mark();
+    if let Ok(mark) = fs::read(&file) {
+        return Ok(serde_json::from_slice(&mark)?);
+    }
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?;
+    let unique = Digest::of(&(request.run, now.as_nanos(), std::process::id()));
+    let mark = format!("processfile run {} {}\n", request.run, unique.as_str());
+    write_whole(&file, &mark)?;
+    Ok(mark)
+}
+
+/// Removes the locks that this merge took before it was cut off. Whoever took them is gone: the caller holds the run, which
+/// is only possible after the engine and all commands of Git that it started have ended. A lock with any other content
+/// belongs to somebody else, or cannot be shown to be ours, and stays.
+fn release(user: &Git, mark: &str, recovered: &mut Vec<String>) -> Result<(), Failure> {
+    for git in worktrees(user)? {
+        let lock = git_directory(&git)?.join(LOCK);
+        for purpose in ["lock", "index"] {
+            let _ = fs::remove_file(own_file(&lock, purpose, mark));
+        }
+        if fs::read(&lock).is_ok_and(|content| content == mark.as_bytes()) {
+            fs::remove_file(&lock)?;
+            fault::point("lock-released");
+            recovered.push(format!(
+                "removed {}, which this merge had created before it was cut off",
+                lock.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// What a person has to know about a lock that is not ours.
+fn busy(git: &Git) -> Result<String, Failure> {
+    let (place, lock) = (git.directory().display(), git_directory(git)?.join(LOCK));
+    Ok(format!(
+        "another Git command is at work in {place}. If there is none, it was cut off: make sure of that, and then \
+         remove {}",
+        lock.display()
+    ))
 }
 
 /// Which worktree this is: its own Git directory, the repository, and where its files are.
@@ -199,17 +440,17 @@ fn hold_checkouts(
     old: &str,
     new: &str,
     changes: &[Change],
+    mark: &str,
 ) -> Result<Result<Vec<Held>, String>, Failure> {
     let mut checkouts = Vec::new();
     for git in worktrees(user)? {
         if !is_attached(&git, reference)? && operation(&git, reference)?.is_none() {
             continue;
         }
-        let Some(lock) = IndexLock::take(&git_directory(&git)?)? else {
-            let place = git.directory().display();
-            return Ok(Err(format!("another Git command is at work in {place}")));
+        let Some(lock) = IndexLock::take(&git_directory(&git)?, mark)? else {
+            return Ok(Err(busy(&git)?));
         };
-        if let Some(reason) = obstacle(&git, reference, old, new, changes)? {
+        if let Err(reason) = prepared(&git, reference, old, new, changes, false)? {
             return Ok(Err(reason));
         }
         checkouts.push(Held {
@@ -222,7 +463,7 @@ fn hold_checkouts(
 }
 
 /// Updates the files of the checkouts after the branch has moved. Whatever keeps one from being updated leaves it alone,
-/// and is no failure of the merge.
+/// and is no failure of the merge. `again` means that an earlier process may have updated some of the files.
 fn update_checkouts(
     user: &Git,
     checkouts: Vec<Held>,
@@ -230,13 +471,14 @@ fn update_checkouts(
     old: &str,
     new: &str,
     changes: &[Change],
+    again: bool,
 ) -> Checkout {
     let mut result = Checkout::None;
     let mut known = BTreeSet::new();
     for checkout in checkouts {
         known.insert(checkout.identity.clone());
         let place = checkout.git.directory().display().to_string();
-        match update(checkout, reference, old, new, changes) {
+        match update(checkout, reference, old, new, changes, again) {
             Ok(()) if result == Checkout::None => result = Checkout::Updated,
             Ok(()) => {}
             Err(e) => result = Checkout::Pending(format!("{place}: {e}")),
@@ -270,6 +512,7 @@ fn update(
     old: &str,
     new: &str,
     changes: &[Change],
+    again: bool,
 ) -> Result<(), Failure> {
     let Held {
         git,
@@ -286,16 +529,14 @@ fn update(
     if !is_attached(&git, reference)? {
         return Err("the target is no longer checked out there".into());
     }
-    if let Some(reason) = obstacle(&git, reference, old, new, changes)? {
-        return Err(reason.into());
-    }
+    let scratch = prepared(&git, reference, old, new, changes, again)??;
     // shortcut: an editor that saves a file between Git's own last look at it and its replacement loses. No lock
     // prevents that; work on a copy of the checkout if it ever matters.
-    let scratch = Scratch::new(&git)?;
     scratch
         .git
         .run(&["read-tree", "-m", "-u", old, new])
         .map(|_| ())?;
+    fault::point("files-updated");
     lock.install(&scratch.index)
 }
 
@@ -336,14 +577,16 @@ fn operation(checkout: &Git, reference: &str) -> Result<Option<&'static str>, Fa
     )
 }
 
-/// Why the files of a checkout cannot be updated without touching something of the user's.
-fn obstacle(
+/// An index with which the files of a checkout can be updated. The inner error is why they cannot, without touching
+/// something of the user's.
+fn prepared(
     checkout: &Git,
     reference: &str,
     old: &str,
     new: &str,
     changes: &[Change],
-) -> Result<Option<String>, Failure> {
+    again: bool,
+) -> Result<Result<Scratch, String>, Failure> {
     let place = checkout.directory().display();
     let git_directory = git_directory(checkout)?;
     let unfinished = operation(checkout, reference)?.or_else(|| {
@@ -357,30 +600,38 @@ fn obstacle(
         .map(|(_, name)| name)
     });
     if let Some(name) = unfinished {
-        return Ok(Some(format!("a {name} is not finished in {place}")));
+        return Ok(Err(format!("a {name} is not finished in {place}")));
+    }
+    let scratch = Scratch::new(checkout)?;
+    if again {
+        scratch.accept_new(old, new, changes)?;
     }
     // Git would bring back a file that was deleted without telling it.
-    let deleted = checkout.run(&["diff-files", "--name-only", "--diff-filter=D", "-z"])?;
+    let deleted = scratch
+        .git
+        .run(&["diff-files", "--name-only", "--diff-filter=D", "-z"])?;
     let changed = |path: &&str| changes.iter().any(|change| change.path == *path);
     if let Some(path) = deleted.split_terminator('\0').find(changed) {
-        return Ok(Some(format!(
+        return Ok(Err(format!(
             "the merge changes {path}, which was deleted in {place}"
         )));
     }
-    let unknown = unknown_files(checkout, changes)?;
+    let unknown = unknown_files(&scratch.git, changes)?;
     if !unknown.is_empty() {
         let files = unknown.into_iter().collect::<Vec<_>>().join(", ");
-        return Ok(Some(format!(
+        return Ok(Err(format!(
             "the merge would replace files in {place} that Git does not track: {files}"
         )));
     }
-    let scratch = Scratch::new(checkout)?;
     let test = scratch
         .git
         .run(&["read-tree", "-m", "-u", "--dry-run", old, new]);
-    Ok(test.err().map(|e| {
-        format!("the merge would overwrite local changes in {place} ({e}). Commit or stash them")
-    }))
+    Ok(match test {
+        Ok(_) => Ok(scratch),
+        Err(e) => Err(format!(
+            "the merge would overwrite local changes in {place} ({e}). Commit or stash them"
+        )),
+    })
 }
 
 /// Files that are in the way of added ones, and that the index does not know. `git read-tree` overwrites such a file
@@ -433,6 +684,41 @@ impl Scratch {
             _directory: directory,
         })
     }
+
+    /// Takes the files that already are what the merge makes them, because it was cut off while it updated them. Nothing
+    /// is lost if the user has made one of them the same. Whatever has any other content remains a local change.
+    fn accept_new(&self, old: &str, new: &str, changes: &[Change]) -> Result<(), Failure> {
+        let directory = tempfile::tempdir()?;
+        let after = self.git.with_index(directory.path().join("index"));
+        after.run(&["read-tree", new])?;
+        let _ = after.run(&["update-index", "-q", "--refresh"]);
+        let differ = after.run(&["diff-files", "--name-only", "-z"])?;
+        let differ: BTreeSet<_> = differ.split_terminator('\0').collect();
+        // What the user has staged is not replaced either.
+        let staged = ["diff-index", "--cached", "--name-only", "-z", old, "--"];
+        let staged = self.git.run(&staged)?;
+        let staged: BTreeSet<_> = staged.split_terminator('\0').collect();
+        for Change { path, new, .. } in changes {
+            let there = if new.exists() {
+                !differ.contains(path.as_str())
+            } else {
+                fs::symlink_metadata(self.git.directory().join(path)).is_err()
+            };
+            if !there || staged.contains(path.as_str()) {
+                continue;
+            }
+            if new.exists() {
+                let info = format!("{},{},{path}", new.mode, new.object);
+                let add = ["update-index", "--add", "--replace", "--cacheinfo", &info];
+                self.git.run(&add)?;
+            } else {
+                self.git
+                    .run(&["update-index", "--force-remove", "--", path])?;
+            }
+        }
+        let _ = self.git.run(&["update-index", "-q", "--refresh"]);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -469,7 +755,8 @@ mod tests {
 
     #[test]
     fn target_that_moves_during_the_merge_is_left_alone() {
-        let (directory, git, [one, two, three]) = repository();
+        let (_directory, git, [one, two, three]) = repository();
+        let records = tempfile::tempdir().unwrap();
         let request = Request {
             user: &git,
             clone: &git,
@@ -477,12 +764,16 @@ mod tests {
             target: "main",
             base: &one,
             candidate: &two,
-            record: &directory.path().join(".git/merge.json"),
+            directory: records.path(),
+            wanted: &|| Ok(()),
         };
         // Seen before anything is done, and again in the step that moves the branch.
-        assert_eq!(merge(&request).unwrap(), Outcome::TargetMoved);
+        assert_eq!(
+            merge(&request, &mut Vec::new()).unwrap(),
+            Outcome::TargetMoved
+        );
         git.run(&["checkout", "--quiet", "--detach"]).unwrap();
-        let outcome = checked(&request, &branch("main"), &two).unwrap();
+        let outcome = checked(&request, &branch("main"), &two, "mark").unwrap();
         assert_eq!(outcome, Outcome::TargetMoved);
         assert_eq!(git.commit(&branch("main")).unwrap(), Some(three));
     }
@@ -499,11 +790,11 @@ mod tests {
         prepare(&git, &commits);
         let [one, two, _] = &commits;
         let changes = git.changes(one, two).unwrap();
-        let held = hold_checkouts(&git, &main, one, two, &changes).unwrap();
+        let held = hold_checkouts(&git, &main, one, two, &changes, "mark").unwrap();
         let held = held.unwrap();
         assert!(move_branch(&git, &main, one, two, "run").unwrap());
         happens(&git, &commits);
-        let checkout = update_checkouts(&git, held, &main, one, two, &changes);
+        let checkout = update_checkouts(&git, held, &main, one, two, &changes, false);
         // Whatever happened, no lock is left behind.
         assert!(!directory.path().join(".git/index.lock").exists());
         assert!(!directory.path().join(".git/HEAD.lock").exists());
@@ -659,7 +950,7 @@ mod tests {
             .unwrap();
         git.run(&["checkout", "--quiet", "main"]).unwrap();
         assert!(git.run(&["rebase", "side"]).is_err());
-        let held = hold_checkouts(&git, &main, &one, &two, &[]).unwrap();
+        let held = hold_checkouts(&git, &main, &one, &two, &[], "mark").unwrap();
         assert!(held.is_err_and(|reason| reason.contains("a rebase is not finished")));
     }
 }

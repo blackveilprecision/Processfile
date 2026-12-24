@@ -664,6 +664,16 @@ impl Run {
         self.under_way.as_ref()
     }
 
+    /// The merge attempt that `Next::CheckMerge` asks about.
+    pub fn unclear_merge(&self) -> Option<&Work> {
+        self.unclear_merge.as_ref()
+    }
+
+    /// Whether a person has cancelled the run. It may still have to find out what became of a merge.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled
+    }
+
     pub fn attempt(&self, number: u32) -> AttemptState {
         let is = |work: &Option<Work>| work.as_ref().is_some_and(|w| w.attempt == number);
         if number == 0 || number > self.issued {

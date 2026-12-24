@@ -162,27 +162,28 @@ impl Mirror {
                     flags,
                 },
                 Some(work),
-            ) if *attempt == work.attempt && has_output(end, work, flags) => Some(Output {
-                work: work.clone(),
-                snapshot: before.process().snapshot.clone(),
-                base: before.process().base.clone(),
-                candidate: before.candidate().map(|c| c.commit.clone()),
-                agent: Some(Agent {
-                    runtime: "synthetic".into(),
-                    model: None,
-                }),
-                result: match end {
+            ) if *attempt == work.attempt && has_output(end, work, flags) => {
+                let result = match end {
                     End::Completed(result) => Some(result.clone()),
                     _ => None,
+                };
+                Some(Output {
+                    flags: flags.clone(),
+                    ..output(before, work, result, self.sent)
+                })
+            }
+            (
+                Event::MergeChecked {
+                    found: MergeFound::Merged(commit),
+                    ..
                 },
-                flags: flags.clone(),
-                notes: notes(self.sent),
-                summary: None,
-                executions: Vec::new(),
-                kept: BTreeMap::new(),
-                recovered: Vec::new(),
-                merge: None,
-            }),
+                None,
+            ) if before.unclear_merge().is_some() => Some(output(
+                before,
+                before.unclear_merge().unwrap(),
+                Some(StageResult::Merge(MergeResult::Merged(commit.clone()))),
+                self.sent,
+            )),
             _ => None,
         };
         Delivery {
@@ -226,6 +227,27 @@ impl Mirror {
             let again = self.store.apply(&delivery).unwrap();
             assert!(again.run == *after && again.repeated);
         }
+    }
+}
+
+fn output(before: &Run, work: &Work, result: Option<StageResult>, sent: u32) -> Output {
+    Output {
+        work: work.clone(),
+        snapshot: before.process().snapshot.clone(),
+        base: before.process().base.clone(),
+        candidate: before.candidate().map(|c| c.commit.clone()),
+        agent: Some(Agent {
+            runtime: "synthetic".into(),
+            model: None,
+        }),
+        result,
+        flags: BTreeSet::new(),
+        notes: notes(sent),
+        summary: None,
+        executions: Vec::new(),
+        kept: BTreeMap::new(),
+        recovered: Vec::new(),
+        merge: None,
     }
 }
 

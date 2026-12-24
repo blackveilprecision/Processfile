@@ -149,6 +149,8 @@ impl Git {
             "core.splitIndex=false",
             "gc.auto=0",
             "maintenance.auto=false",
+            // Somebody else may be at work on a reference, or a command of an engine that was killed may be giving it up.
+            "core.filesRefLockTimeout=3000",
         ] {
             command.args(["-c", setting]);
         }

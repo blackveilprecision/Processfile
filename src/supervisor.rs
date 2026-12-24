@@ -53,6 +53,7 @@ pub struct Request {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 enum Exit {
+    NeverBegan,
     NotStarted(String),
     Ended {
         code: Option<i32>,
@@ -79,7 +80,9 @@ struct Launched {
 /// What came of an execution.
 #[derive(Debug)]
 pub enum Outcome {
-    /// The command never ran, for this reason, and never will.
+    /// An engine or a supervisor was cut off before the command began. Now it never will.
+    NeverBegan,
+    /// The command cannot be started, for this reason.
     NotStarted(String),
     Ran(Execution),
 }
@@ -172,6 +175,7 @@ pub fn run(
         })
     };
     Ok(match exit {
+        Exit::NeverBegan => Outcome::NeverBegan,
         Exit::NotStarted(reason) => Outcome::NotStarted(reason),
         Exit::Ended {
             code,
@@ -235,7 +239,7 @@ fn settle(
     }
     // Nobody saw the end. A supervisor that has yet to begin finds that its place is taken.
     let exit = match File::create_new(directory.join("child")) {
-        Ok(_) => Exit::NotStarted("interrupted before it was launched".into()),
+        Ok(_) => Exit::NeverBegan,
         Err(e) if e.kind() == ErrorKind::AlreadyExists => {
             recovered.extend(stop_survivors(directory)?);
             Exit::Ended {
@@ -568,7 +572,7 @@ mod tests {
         assert_eq!(progress(&place), Progress::Unclear);
         for _ in 0..2 {
             let outcome = run(&place, &request, &wanted, &mut Vec::new()).unwrap();
-            assert!(matches!(outcome, Outcome::NotStarted(_)), "{outcome:?}");
+            assert!(matches!(outcome, Outcome::NeverBegan), "{outcome:?}");
         }
         assert_eq!(progress(&place), Progress::Ended);
         // It may be on its way nevertheless, and must not begin any more.
