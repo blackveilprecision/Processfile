@@ -4,16 +4,17 @@
 //! process at a time works on a run. What an earlier process left under way is not touched; reconciling it is part of
 //! milestone 1a.5, and refreshing the base part of 1a.6.
 
-use crate::artifact::{Execution, Output};
+use crate::artifact::{Agent, Execution, Output};
 use crate::config::{Config, Role, RunOn, Snapshot};
 use crate::engine::{AttemptState, End, Event, MergeResult, Next, Run, StageResult, Work};
+use crate::evidence::Sources;
 use crate::git::{Failure, Git, branch};
 use crate::merge;
-use crate::model::{CheckStatus, Stage};
+use crate::model::{CheckStatus, Digest, Stage};
 use crate::runtime;
 use crate::store::{Delivery, Entry, Store};
 use crate::supervisor::{self, Progress};
-use crate::workspace::{Disturbance, Workspace, clone_directory};
+use crate::workspace::{Refusal, Workspace, clone_directory};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, TryLockError};
@@ -266,18 +267,19 @@ impl Executor<'_> {
         }
     }
 
-    fn output(&self, work: &Work, result: StageResult) -> Output {
+    fn output(&self, work: &Work) -> Output {
         Output {
             work: work.clone(),
             snapshot: self.run.process().snapshot.clone(),
             base: self.run.process().base.clone(),
             candidate: self.run.candidate().map(|c| c.commit.clone()),
             agent: None,
-            result,
+            result: None,
             flags: BTreeSet::new(),
             notes: Default::default(),
             summary: None,
             executions: Vec::new(),
+            kept: BTreeMap::new(),
             merge: None,
         }
     }
@@ -297,97 +299,175 @@ impl Executor<'_> {
     }
 
     fn agent(&self, work: &Work, directory: &Path) -> Result<Attempted, Failure> {
-        let implements = work.stage == Stage::Implement;
-        let (name, role) = self.role(work.stage);
-        let kind = &self.config.runtimes[&role.runtime];
+        let mut output = self.output(work);
         let commit = self.commit(work.stage);
-        let tree = match self.show(work.stage, commit) {
+        let tree = match self.prepare(work, commit, &mut output) {
             Ok(tree) => tree,
             Err(e) => return Ok(not_started(e)),
         };
-        let (script, output) = (directory.join("script.yaml"), directory.join("output.json"));
-        fs::write(
-            &script,
-            runtime::mock_script(&self.snapshot, kind.script.as_deref()),
-        )?;
-        let turn = self.turn(work.stage)?;
-        let request = supervisor::Request {
-            name: name.into(),
-            shown: role.runtime.clone(),
-            program: std::env::current_exe()?,
-            arguments: runtime::mock_arguments(&script, &output, work.stage, turn),
-            directory: if implements {
-                self.workspace.work.directory().into()
-            } else {
-                self.workspace.check.directory().into()
-            },
-            environment: self.environment(work),
-            seconds: role.timeout.seconds,
-        };
-        let mut execution = match supervisor::run(&directory.join(name), &request)? {
-            Ok(execution) => execution,
-            Err(reason) => return Ok((End::FailedToStart(reason), None)),
-        };
-        if let Some(reason) = failure(&execution) {
-            return Ok(incomplete(reason));
-        }
-        let feedback = self.config.limits.feedback;
-        let answer = match runtime::read(&output, &role.runtime, work.stage, feedback) {
-            Ok(answer) => answer,
-            Err(reason) => return Ok(incomplete(reason)),
-        };
-        let result = match answer.result {
-            Some(result) => {
-                if let Some(reason) = self.disturbed(work, commit, &tree, &mut execution) {
-                    let message =
-                        format!("the {name} must not change the workspace, but it {reason}");
-                    return Ok(incomplete(message));
-                }
-                result
+        let mut returned = self.launch(work, directory, false, &mut output)?;
+        if work.stage == Stage::Implement {
+            if returned.is_ok() {
+                returned = self.candidate(work, directory, &mut output)?;
             }
-            None => match self.workspace.candidate(&self.snapshot, &self.config) {
-                Ok(Ok(candidate)) => StageResult::Implement(candidate),
-                Ok(Err(reason)) => return Ok(incomplete(reason)),
-                Err(e) => return Ok(incomplete(e.to_string())),
-            },
+        } else {
+            // Whatever became of the turn, the next one would remove these files.
+            let disturbed = self.disturbed(work, commit, &tree, &mut output);
+            let (name, _) = self.role(work.stage);
+            if let (Some(reason), Ok(_)) = (disturbed, &returned) {
+                let reason = format!("the {name} must not change the workspace, but it {reason}");
+                returned = Err(End::Incomplete(reason));
+            }
+        }
+        let sources = Sources {
+            run: &self.run,
+            clone: &self.workspace.clone,
+            commit,
+            artifact: &|digest| self.has_artifact(digest),
         };
-        let end = End::Completed {
-            result: result.clone(),
-            flags: answer.flags.clone(),
-        };
-        let output = Output {
-            agent: Some(answer.agent),
-            flags: answer.flags,
-            notes: answer.notes,
-            summary: answer.summary,
-            executions: vec![execution],
-            ..self.output(work, result)
-        };
-        Ok((end, Some(output)))
+        for feedback in &mut output.notes.feedback {
+            sources.resolve(&mut feedback.evidence);
+        }
+        match returned {
+            Ok(mut result) => {
+                for evidence in result.iter_mut().flat_map(StageResult::evidence_mut) {
+                    sources.resolve(evidence);
+                }
+                output.result = result;
+                Ok(ended(output))
+            }
+            Err(end @ End::Incomplete(_)) => Ok((end, Some(output))),
+            Err(end) => Ok((end, None)),
+        }
     }
 
-    /// Prepares `check` for a stage that uses it, and returns the tree that has to be there afterwards.
-    fn show(&self, stage: Stage, commit: &str) -> Result<String, Failure> {
-        if stage != Stage::Implement {
+    /// Prepares the workspace of a stage. For one that uses `check`, returns the tree that has to be there afterwards.
+    fn prepare(&self, work: &Work, commit: &str, output: &mut Output) -> Result<String, Failure> {
+        if work.stage == Stage::Implement {
+            let last = self.run.candidate().map(|c| c.commit.as_str());
+            let name = format!("{}-work", work.attempt);
+            let kept = self.workspace.repair_work(last.unwrap_or(commit), &name)?;
+            output.kept.extend(kept.map(|commit| (name, commit)));
+        } else {
             self.workspace.show(commit)?;
         }
         self.workspace.clone.tree(commit)
     }
 
-    /// Why the result of an execution does not count, although its processes ended well.
+    /// Runs the agent once, and adds whatever it returned to the output. The inner error says how the attempt ends if the
+    /// turn was not complete.
+    fn launch(
+        &self,
+        work: &Work,
+        directory: &Path,
+        follow_up: bool,
+        output: &mut Output,
+    ) -> Result<Result<Option<StageResult>, End>, Failure> {
+        let (name, role) = self.role(work.stage);
+        let kind = &self.config.runtimes[&role.runtime];
+        let (suffix, key) = match follow_up {
+            true => ("-follow-up", "_follow_up"),
+            false => ("", ""),
+        };
+        let file = |name: &str| directory.join(format!("{name}{suffix}"));
+        let (script, returned) = (directory.join("script.yaml"), file("output.json"));
+        fs::write(
+            &script,
+            runtime::mock_script(&self.snapshot, kind.script.as_deref()),
+        )?;
+        let key = format!("{}{key}", work.stage.name());
+        let turn = self.turn(work.stage)?;
+        let workspace = match work.stage {
+            Stage::Implement => &self.workspace.work,
+            _ => &self.workspace.check,
+        };
+        let request = supervisor::Request {
+            name: format!("{name}{suffix}"),
+            shown: role.runtime.clone(),
+            program: std::env::current_exe()?,
+            arguments: runtime::mock_arguments(&script, &returned, &key, turn),
+            directory: workspace.directory().into(),
+            environment: self.environment(work),
+            seconds: role.timeout.seconds,
+        };
+        let execution = match supervisor::run(&file(name), &request)? {
+            Ok(execution) => execution,
+            Err(reason) => return Ok(Err(End::FailedToStart(reason))),
+        };
+        let (answer, notes) = runtime::read(&returned, work.stage);
+        output.notes.add(notes, self.config.limits.feedback);
+        let failure = failure(&execution);
+        output.executions.push(execution);
+        let agent = output.agent.get_or_insert_with(|| Agent {
+            runtime: role.runtime.clone(),
+            model: None,
+        });
+        let answer = answer.map(|answer| {
+            agent.model = answer.model;
+            output.flags.extend(answer.flags);
+            output.summary = answer.summary;
+            answer.result
+        });
+        Ok(match failure {
+            Some(reason) => Err(End::Incomplete(reason)),
+            None => answer.map_err(End::Incomplete),
+        })
+    }
+
+    /// What the implementer committed. If it forgot something, it is asked once to finish.
+    fn candidate(
+        &self,
+        work: &Work,
+        directory: &Path,
+        output: &mut Output,
+    ) -> Result<Result<Option<StageResult>, End>, Failure> {
+        let examine = || {
+            let candidate = self.workspace.candidate(&self.snapshot, &self.config);
+            candidate.unwrap_or_else(|e| Err(Refusal::Other(e.to_string())))
+        };
+        let mut candidate = examine();
+        if let Err(Refusal::Uncommitted(first)) = &candidate {
+            match self.launch(work, directory, true, output)? {
+                Ok(_) => candidate = examine(),
+                Err(End::Incomplete(reason) | End::FailedToStart(reason)) => {
+                    let reason = format!("{first}, and the follow-up did not help: {reason}");
+                    return Ok(Err(End::Incomplete(reason)));
+                }
+                Err(end) => return Ok(Err(end)),
+            }
+        }
+        Ok(match candidate {
+            Ok(candidate) => Ok(Some(StageResult::Implement(candidate))),
+            Err(Refusal::Uncommitted(reason) | Refusal::Other(reason)) => {
+                Err(End::Incomplete(reason))
+            }
+        })
+    }
+
+    /// Whether an artifact belongs to this run and can be read.
+    fn has_artifact(&self, digest: &Digest) -> bool {
+        let history = self.store.history(self.run.id()).unwrap_or_default();
+        history.iter().any(|r| r.artifact.as_ref() == Some(digest))
+            && self.store.artifact(digest).is_ok()
+    }
+
+    /// Why the result of the last execution does not count, although its processes ended well. Only an arbiter may change
+    /// files, to reproduce a problem. Every change is kept.
     fn disturbed(
         &self,
         work: &Work,
         commit: &str,
         tree: &str,
-        execution: &mut Execution,
+        output: &mut Output,
     ) -> Option<String> {
-        let name = format!("{}-{}", work.attempt, execution.name);
+        let last = &output.executions.last()?.name;
+        let name = format!("{}-{last}", work.attempt);
+        let arbiter = matches!(work.stage, Stage::ArbitratePlan | Stage::Arbitrate);
         match self.workspace.disturbed(commit, tree, &name) {
             Ok(None) => None,
-            Ok(Some(Disturbance { reason, kept })) => {
-                execution.kept = Some(kept);
-                Some(reason)
+            Ok(Some(found)) => {
+                output.kept.insert(name, found.commit);
+                (!(arbiter && found.only_files)).then_some(found.reason)
             }
             Err(e) => Some(format!("left a workspace that cannot be examined: {e}")),
         }
@@ -414,7 +494,7 @@ impl Executor<'_> {
         if let Err(e) = self.workspace.show(commit) {
             return Ok(not_started(e));
         }
-        let (mut results, mut executions) = (BTreeMap::new(), Vec::new());
+        let (mut results, mut output) = (BTreeMap::new(), self.output(work));
         // The check that may have left something behind, and why nothing can be examined after it.
         let (mut suspect, mut unusable) = (None::<&String>, None::<String>);
         for (name, check) in &self.config.checks {
@@ -434,8 +514,8 @@ impl Executor<'_> {
             }
             let tree = match self.workspace.overlay(commit, &check.trusted_files) {
                 Ok(tree) => tree,
-                Err(e) if executions.is_empty() => return Ok(not_started(e)),
-                Err(e) => return Ok(incomplete(e.to_string())),
+                Err(e) if output.executions.is_empty() => return Ok(not_started(e)),
+                Err(e) => return Ok((End::Incomplete(e.to_string()), Some(output))),
             };
             let request = supervisor::Request {
                 name: name.clone(),
@@ -448,14 +528,14 @@ impl Executor<'_> {
             };
             let status = match supervisor::run(&directory.join(name), &request)? {
                 Err(reason) => CheckStatus::NoResult(reason),
-                Ok(mut execution) => {
+                Ok(execution) => {
+                    let status = check_status(&execution);
+                    output.executions.push(execution);
                     // A check that changes what it examines has examined something else.
-                    let status = match self.disturbed(work, commit, &tree, &mut execution) {
+                    match self.disturbed(work, commit, &tree, &mut output) {
                         Some(reason) => CheckStatus::NoResult(format!("it {reason}")),
-                        None => check_status(&execution),
-                    };
-                    executions.push(execution);
-                    status
+                        None => status,
+                    }
                 }
             };
             // What a check left behind must not help the next one to pass. Only a check that passed and changed no file
@@ -463,15 +543,11 @@ impl Executor<'_> {
             suspect = (status != CheckStatus::Passed).then_some(name);
             results.insert(name.clone(), status);
         }
-        let result = match trigger {
+        output.result = Some(match trigger {
             RunOn::PostImplementation => StageResult::Test(results),
             RunOn::PreMerge => StageResult::PreMerge(results),
-        };
-        let output = Output {
-            executions,
-            ..self.output(work, result)
-        };
-        Ok(completed(output))
+        });
+        Ok(ended(output))
     }
 
     // Merge
@@ -496,23 +572,24 @@ impl Executor<'_> {
             // It only fails as long as the branch was not touched.
             Err(e) => return Ok((End::Blocked(e.to_string()), None)),
         };
-        Ok(completed(Output {
+        Ok(ended(Output {
             merge,
-            ..self.output(work, StageResult::Merge(result))
+            result: Some(StageResult::Merge(result)),
+            ..self.output(work)
         }))
     }
 }
 
-fn completed(output: Output) -> Attempted {
-    let end = End::Completed {
-        result: output.result.clone(),
-        flags: output.flags.clone(),
+/// The end that belongs to an output.
+fn ended(output: Output) -> Attempted {
+    let end = match &output.result {
+        Some(result) => End::Completed {
+            result: result.clone(),
+            flags: output.flags.clone(),
+        },
+        None => End::Incomplete("there is no result".into()),
     };
     (end, Some(output))
-}
-
-fn incomplete(reason: String) -> Attempted {
-    (End::Incomplete(reason), None)
 }
 
 fn not_started(error: Failure) -> Attempted {

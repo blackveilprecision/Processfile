@@ -105,7 +105,6 @@ pub fn run(directory: &Path, request: &Request) -> Result<Result<Execution, Stri
             code,
             timed_out,
             milliseconds,
-            kept: None,
             stdout: log(directory, "stdout")?,
             stderr: log(directory, "stderr")?,
         })),
@@ -210,6 +209,12 @@ mod tests {
         write_whole(&file("request.json"), &request).unwrap();
         assert_eq!(progress(directory.path()), Progress::Unclear);
         supervise(directory.path()).unwrap();
+        // Another test may be starting a process, which shares the lock for a moment. A real supervisor runs no tests.
+        for _ in 0..100 {
+            if progress(directory.path()) == Progress::Executing {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
         assert_eq!(progress(directory.path()), Progress::Ended);
         // Even if the record of its end is lost, nobody knows that it is safe to repeat.
         fs::remove_file(file("exit.json")).unwrap();

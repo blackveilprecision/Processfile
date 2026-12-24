@@ -3,12 +3,13 @@
 //! The only runtime so far is the mock, a hidden command of this program that follows a script. It gets the same workspace
 //! and the same supervision as any other agent, and nothing more is believed about what it returns.
 
-use crate::artifact::{Agent, Notes};
+use crate::artifact::{Notes, Research};
 use crate::config::{RuntimeKind, Snapshot};
 use crate::engine::StageResult;
 use crate::git::{Failure, Git};
 use crate::model::{Flag, Stage};
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -19,7 +20,7 @@ use std::process::Command;
 pub const COMMAND: &str = "__mock";
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
 
-/// What an agent hands in as one JSON file.
+/// What an agent hands in as one JSON file, together with `notes`.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Returned {
@@ -32,29 +33,40 @@ struct Returned {
     #[serde(default)]
     flags: BTreeSet<Flag>,
     #[serde(default)]
-    notes: Option<Value>,
-    #[serde(default)]
     model: Option<String>,
 }
 
 #[derive(Debug)]
 pub struct Answer {
-    pub agent: Agent,
+    pub model: Option<String>,
     pub result: Option<StageResult>,
     pub summary: Option<String>,
     pub flags: BTreeSet<Flag>,
-    pub notes: Notes,
 }
 
-/// Reads the output file. The error says why it is not a complete answer for this stage.
-pub fn read(file: &Path, runtime: &str, stage: Stage, feedback: u32) -> Result<Answer, String> {
-    let size = fs::metadata(file).map_err(|_| "no output was returned")?;
-    if size.len() > MAX_BYTES {
-        return Err("the output is larger than 16 MiB".into());
-    }
-    let content = fs::read(file).map_err(|e| format!("the output cannot be read: {e}"))?;
-    let returned: Returned =
-        serde_json::from_slice(&content).map_err(|e| format!("malformed output: {e}"))?;
+/// Reads the output file. The error says why it is not a complete answer for this stage. Notes are optional, so bad ones
+/// never spoil a good answer, and good ones are kept even if there is no answer.
+pub fn read(file: &Path, stage: Stage) -> (Result<Answer, String>, Notes) {
+    let content = match fs::metadata(file).map(|file| file.len()) {
+        Err(_) => Err("no output was returned".into()),
+        Ok(size) if size > MAX_BYTES => Err("the output is larger than 16 MiB".into()),
+        Ok(_) => fs::read(file).map_err(|e| format!("the output cannot be read: {e}")),
+    };
+    let malformed = |e: serde_json::Error| format!("malformed output: {e}");
+    let value = content.and_then(|c| serde_json::from_slice::<Value>(&c).map_err(malformed));
+    let mut value = match value {
+        Ok(value) => value,
+        Err(reason) => return (Err(reason), Notes::default()),
+    };
+    let notes = value
+        .as_object_mut()
+        .and_then(|object| object.remove("notes"));
+    let notes = notes.map_or_else(Notes::default, read_notes);
+    let answer = serde_json::from_value(value).map_err(malformed);
+    (answer.and_then(|answer| check_answer(answer, stage)), notes)
+}
+
+fn check_answer(returned: Returned, stage: Stage) -> Result<Answer, String> {
     let expected = match (&returned.result, &returned.summary) {
         (None, Some(summary)) => stage == Stage::Implement && !summary.trim().is_empty(),
         (Some(result), None) => stage != Stage::Implement && result.stage() == stage,
@@ -63,30 +75,58 @@ pub fn read(file: &Path, runtime: &str, stage: Stage, feedback: u32) -> Result<A
     if !expected {
         return Err(format!("the output is no answer for `{}`", stage.name()));
     }
-    // Notes are optional, so bad ones never spoil a good result.
-    let notes = returned.notes.and_then(|n| serde_json::from_value(n).ok());
-    let mut notes: Notes = notes.unwrap_or_default();
-    notes.feedback.truncate(feedback as usize);
     Ok(Answer {
-        agent: Agent {
-            runtime: runtime.into(),
-            model: returned.model,
-        },
+        model: returned.model,
         result: returned.result,
         summary: returned.summary,
         flags: returned.flags,
-        notes,
     })
 }
 
+/// Takes what is valid, item by item.
+fn read_notes(value: Value) -> Notes {
+    let mut notes = Notes::default();
+    let Value::Object(kinds) = value else {
+        notes.dropped = 1;
+        return notes;
+    };
+    for (kind, items) in kinds {
+        let Value::Array(items) = items else {
+            notes.dropped += 1;
+            continue;
+        };
+        for item in items {
+            let taken = match kind.as_str() {
+                "feedback" => take(item, &mut notes.feedback, |f| {
+                    !f.observation.trim().is_empty()
+                }),
+                "judgments" => take(item, &mut notes.judgments, |_| true),
+                "research" => take(item, &mut notes.research, |r: &Research| {
+                    r.sources.iter().any(|s| !s.location.trim().is_empty())
+                }),
+                _ => false,
+            };
+            notes.dropped += u32::from(!taken);
+        }
+    }
+    notes
+}
+
+fn take<T: DeserializeOwned>(item: Value, into: &mut Vec<T>, valid: fn(&T) -> bool) -> bool {
+    let item = serde_json::from_value(item).ok().filter(valid);
+    let taken = item.is_some();
+    into.extend(item);
+    taken
+}
+
 /// The arguments of this program for a turn of the mock.
-pub fn mock_arguments(script: &Path, output: &Path, stage: Stage, turn: u32) -> Vec<String> {
+pub fn mock_arguments(script: &Path, output: &Path, stage: &str, turn: u32) -> Vec<String> {
     let path = |path: &Path| path.to_string_lossy().into_owned();
     vec![
         COMMAND.into(),
         path(script),
         path(output),
-        stage.name(),
+        stage.into(),
         turn.to_string(),
     ]
 }
@@ -100,7 +140,8 @@ pub fn mock_script<'a>(snapshot: &'a Snapshot, script: Option<&str>) -> &'a str 
     script.map_or("", |path| snapshot.file(path))
 }
 
-/// For each stage, the actions of its first turn, its second, and so on.
+/// For each stage, the actions of its first turn, its second, and so on. `implement_follow_up` has those for the same turn
+/// of an implementer that did not commit everything.
 type Script = BTreeMap<String, Vec<Vec<Action>>>;
 
 #[derive(Debug, Deserialize)]
@@ -113,7 +154,7 @@ enum Action {
     Delete(String),
     /// Commits everything with this message.
     Commit(String),
-    /// Runs this in a shell, which must succeed.
+    /// Runs this in a shell, which must succeed and can write to `$OUTPUT` what it hands in.
     Run(String),
     /// Hands in this output.
     Return(Value),
@@ -143,7 +184,10 @@ pub fn mock(script: &Path, output: &Path, stage: &str, turn: usize) -> Result<i3
                 git.run(&["commit", "--quiet", "--message", message])?;
             }
             Action::Run(command) => {
-                let status = Command::new("sh").args(["-c", command]).status()?;
+                let status = Command::new("sh")
+                    .args(["-c", command])
+                    .env("OUTPUT", output)
+                    .status()?;
                 if !status.success() {
                     return Err(format!("`{command}` failed: {status}").into());
                 }

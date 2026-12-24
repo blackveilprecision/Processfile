@@ -19,7 +19,17 @@ const EMAIL: &str = "processfile@localhost";
 pub struct Disturbance {
     pub reason: String,
     /// The commit in the clone that keeps what was found.
-    pub kept: String,
+    pub commit: String,
+    /// Only files changed. The same commit is still checked out.
+    pub only_files: bool,
+}
+
+/// Why there is no candidate.
+#[derive(Debug)]
+pub enum Refusal {
+    /// A follow-up can still commit these changes.
+    Uncommitted(String),
+    Other(String),
 }
 
 #[derive(Debug)]
@@ -165,15 +175,19 @@ impl Workspace {
     ) -> Result<Option<Disturbance>, Failure> {
         let head = self.check.run(&["rev-parse", "HEAD"])?;
         let found = files(&self.check, tree, &["add", "--all"])?;
-        let reason = if head != commit {
+        let only_files = head == commit;
+        let reason = if !only_files {
             "checked out another commit".into()
         } else if let Some(reason) = differences(&self.check, tree, &found)? {
             reason
         } else {
             return Ok(None);
         };
-        let kept = self.keep(&found, &head, name)?;
-        Ok(Some(Disturbance { reason, kept }))
+        Ok(Some(Disturbance {
+            commit: self.keep(&found, &head, name)?,
+            reason,
+            only_files,
+        }))
     }
 
     /// Keeps files that no candidate contains, so that a person can look at them later.
@@ -187,13 +201,37 @@ impl Workspace {
         Ok(commit)
     }
 
+    /// Makes sure that an implementer can continue in `work`, whatever an earlier one left there: on the branch of the run,
+    /// with the base in it. Otherwise everything is kept under a name, and the work continues from the last good commit.
+    pub fn repair_work(&self, last: &str, name: &str) -> Result<Option<String>, Failure> {
+        let head = ["rev-parse", "--symbolic-full-name", "HEAD"];
+        let tip = self.clone.commit(&self.branch)?;
+        if let Some(tip) = &tip
+            && self.work.run(&head)? == self.branch
+            && self
+                .clone
+                .ask(&["merge-base", "--is-ancestor", &self.base, tip])?
+        {
+            return Ok(None);
+        }
+        let commit = self.work.run(&["rev-parse", "--verify", "HEAD^{commit}"]);
+        let commit = commit.unwrap_or_else(|_| last.into());
+        let found = files(&self.work, &self.clone.tree(&commit)?, &["add", "--all"])?;
+        let kept = self.keep(&found, &commit, name)?;
+        let branch = self.branch.trim_start_matches("refs/heads/");
+        self.work
+            .run(&["checkout", "--quiet", "--force", "-B", branch, last])?;
+        self.work.run(&["clean", "-ffdq"])?;
+        Ok(Some(kept))
+    }
+
     /// The result of the implementer: a commit, never a dirty tree. The inner error says why there is none.
     pub fn candidate(
         &self,
         snapshot: &Snapshot,
         config: &Config,
-    ) -> Result<Result<Candidate, String>, Failure> {
-        let refuse = |reason: &str| Ok(Err(reason.to_string()));
+    ) -> Result<Result<Candidate, Refusal>, Failure> {
+        let refuse = |reason: &str| Ok(Err(Refusal::Other(reason.into())));
         let head = self
             .work
             .run(&["rev-parse", "--symbolic-full-name", "HEAD"])?;
@@ -206,7 +244,8 @@ impl Workspace {
         let tree = self.clone.tree(&commit)?;
         let found = files(&self.work, &tree, &["add", "--all"])?;
         if let Some(reason) = differences(&self.work, &tree, &found)? {
-            return Ok(Err(format!("not everything was committed: {reason}")));
+            let reason = format!("not everything was committed: it {reason}");
+            return Ok(Err(Refusal::Uncommitted(reason)));
         }
         let ancestor = ["merge-base", "--is-ancestor", &self.base, &commit];
         if !self.clone.ask(&ancestor)? {
@@ -396,11 +435,13 @@ mod tests {
         let workspace = Workspace::prepare(&user, &clone, &runs, "run", &base).unwrap();
         let refused = || {
             let candidate = workspace.candidate(&found.snapshot, &found.config);
-            candidate.unwrap().unwrap_err()
+            match candidate.unwrap().unwrap_err() {
+                Refusal::Uncommitted(reason) | Refusal::Other(reason) => reason,
+            }
         };
         let work = &workspace.work;
         fs::write(work.directory().join("new"), "new").unwrap();
-        assert!(refused().contains("not everything was committed: changed files: new"));
+        assert!(refused().contains("not everything was committed: it changed files: new"));
         // Hiding a change from the worktree's own index does not help.
         fs::remove_file(work.directory().join("new")).unwrap();
         work.run(&["update-index", "--assume-unchanged", "test.sh"])
@@ -413,6 +454,22 @@ mod tests {
         work.run(&["checkout", "--quiet", "--detach"]).unwrap();
         commit(work, "Elsewhere");
         assert!(refused().contains("left the branch"));
+        let elsewhere = work.run(&["rev-parse", "HEAD"]).unwrap();
+        fs::write(work.directory().join("open"), "open").unwrap();
+        // The next implementer is back on the branch, and nothing is lost.
+        let kept = workspace.repair_work(&base, "1-work").unwrap().unwrap();
+        let clone = &workspace.clone;
+        assert_eq!(
+            clone.run(&["show", &format!("{kept}:open")]).unwrap(),
+            "open"
+        );
+        assert_eq!(
+            clone.run(&["rev-parse", &format!("{kept}^")]).unwrap(),
+            elsewhere
+        );
+        assert!(!work.directory().join("open").exists());
+        assert!(refused().contains("nothing was changed"));
+        assert!(workspace.repair_work(&base, "2-work").unwrap().is_none());
         // Nor does one that would undo what happened on the target.
         let branch = "processfile/run";
         work.run(&["checkout", "--quiet", "-B", branch, &older])
@@ -420,8 +477,7 @@ mod tests {
         fs::write(work.directory().join("new"), "new").unwrap();
         commit(work, "From an older base");
         assert!(refused().contains("does not contain the base"));
-        work.run(&["checkout", "--quiet", "-B", branch, &base])
-            .unwrap();
+        assert!(workspace.repair_work(&base, "3-work").unwrap().is_some());
         fs::write(work.directory().join("new"), "new").unwrap();
         let good = commit(work, "Good");
         let candidate = workspace.candidate(&found.snapshot, &found.config);

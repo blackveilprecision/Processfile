@@ -147,11 +147,22 @@ impl Project {
     }
 
     pub fn decide(&self, run: &str, action: &str, code: i32) -> String {
+        self.decide_with(run, &[action], code)
+    }
+
+    /// A decision with options such as `--message`, and what the program says then.
+    pub fn decide_with(&self, run: &str, options: &[&str], code: i32) -> String {
         let status = self.status(run);
         let point = status["decide_for"].as_str().unwrap();
-        let result = self.cli(&["decide", run, action, "--for", point]);
+        let result = self.cli(&[&["decide", run], options, &["--for", point]].concat());
         assert_eq!(result.code, code, "{}", result.text);
         result.text
+    }
+
+    /// What the engine's clone says.
+    pub fn clone(&self, arguments: &[&str]) -> String {
+        let clones = fs::read_dir(self.home().join("repositories")).unwrap();
+        self.git_in(&clones.last().unwrap().unwrap().path(), arguments)
     }
 
     /// The tip of the target.

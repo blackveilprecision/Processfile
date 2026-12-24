@@ -21,7 +21,7 @@ use std::{collections::BTreeSet, fmt};
 /// Marks the database as ours ("PrFi").
 const APPLICATION: i32 = 0x5072_4669;
 /// The version of the stored form of `Run`. Raise it with every change that older state cannot be read with.
-const STATE_VERSION: u32 = 2;
+const STATE_VERSION: u32 = 3;
 /// The schema, one step per version. Steps are only ever added.
 const MIGRATIONS: [&str; 2] = [
     include_str!("schema.sql"),
@@ -43,8 +43,9 @@ pub struct Delivery {
     /// Chosen by the sender, and never used for anything else. Repeating a delivery with the same identifier is safe.
     pub id: String,
     pub event: Event,
-    /// The complete result. Every completed attempt has one, whether an agent, a check or a merge. Nothing else does:
-    /// an attempt that failed has no result, and what the engine or a person decides is in the event and its decisions.
+    /// The complete result. Every completed attempt has one, whether an agent, a check or a merge. An attempt that did not
+    /// complete can have one without a result, which shows what it did. Nothing else has any: what the engine or a person
+    /// decides is in the event and its decisions.
     pub output: Option<Output>,
 }
 
@@ -572,7 +573,7 @@ fn check_rules(db: &Connection, run: &str, sequence: u32) -> Result<(), Error> {
     Ok(())
 }
 
-/// A completed attempt has an output that says what the event says. Other events have none.
+/// A completed attempt has an output that says what the event says. Any other attempt may have one that claims no result.
 fn check_output(run: &Run, event: &Event, output: Option<&Output>) -> Result<(), Error> {
     let completed = match event {
         Event::Finished {
@@ -581,19 +582,19 @@ fn check_output(run: &Run, event: &Event, output: Option<&Output>) -> Result<(),
         } => Some((result, flags)),
         _ => None,
     };
-    let ((result, flags), output) = match (completed, output) {
-        (Some(completed), Some(output)) => (completed, output),
-        (None, None) => return Ok(()),
-        (Some(_), None) => return Err(Error::NoOutput),
-        (None, Some(_)) => return Err(Error::OtherOutput),
+    let Some(output) = output else {
+        return completed.map_or(Ok(()), |_| Err(Error::NoOutput));
     };
+    if !matches!(event, Event::Finished { .. }) {
+        return Err(Error::OtherOutput);
+    }
     let process = run.process();
     let same = run.under_way() == Some(&output.work)
         && output.snapshot == process.snapshot
         && output.base == process.base
         && output.candidate.as_ref() == run.candidate().map(|c| &c.commit)
-        && output.result == *result
-        && output.flags == *flags;
+        && output.result.as_ref() == completed.map(|(result, _)| result)
+        && completed.is_none_or(|(_, flags)| output.flags == *flags);
     same.then_some(()).ok_or(Error::OtherOutput)
 }
 

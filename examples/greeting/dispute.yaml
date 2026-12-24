@@ -1,0 +1,77 @@
+# The first attempt fails a required check, and the second one is rejected by the review. A last question cannot be settled,
+# so the arbiter decides provisionally. The work continues, and only the merge waits for a person.
+plan:
+  - - return: { result: { Plan: { content: Change messages/greeting.txt., assumptions: [] } } }
+check_plan:
+  - - return: { result: { CheckPlan: [] } }
+implement:
+  - - write: { path: messages/greeting.txt, content: "Welcome\n" }
+    - commit: Greet warmly
+    - return: { summary: The greeting is warmer. }
+  - - write: { path: messages/greeting.txt, content: "Hello, my dears\n" }
+    - commit: Keep the first word, which a check expects
+    - return: { summary: The greeting starts with Hello again. }
+  - - write: { path: messages/greeting.txt, content: "Hello, dear friends\n" }
+    - commit: Greet friends
+    - return: { summary: The greeting is polite. }
+review:
+  - - return:
+        result:
+          Review:
+            findings:
+              - finding:
+                  kind: Ordinary
+                  severity: High
+                  summary: The greeting talks down to people.
+                  behavior: Everybody who runs greet.sh is called `my dears`.
+                  evidence: [File: { path: messages/greeting.txt, lines: [1, 1] }]
+            assessments: {}
+            rechecks: {}
+  - - return:
+        result:
+          Review:
+            findings:
+              - finding:
+                  kind: Ordinary
+                  severity: High
+                  summary: Scripts may compare the greeting with the old one.
+                relation: New
+            assessments: {}
+            rechecks:
+              "1": { Fixed: { evidence: [File: { path: messages/greeting.txt, lines: [1, 1] }] } }
+challenge:
+  - - return:
+        result:
+          Challenge:
+            "1":
+              conclusion: Confirmed
+              evidence: [File: { path: messages/greeting.txt, lines: [1, 1] }]
+  # This sounds convincing, but names nothing that could be looked up, so it does not settle the finding.
+  - - return:
+        result:
+          Challenge:
+            "2":
+              conclusion: Refuted
+              evidence: [Text: Nobody would do that.]
+arbitrate:
+  - - return:
+        result:
+          Arbitrate:
+            "2":
+              answer:
+                conclusion: Uncertain
+                evidence: [File: { path: greet.sh, lines: null }]
+              choice: Proceed
+              judgment:
+                question: Does a script depend on the exact greeting?
+                selected: No, so the greeting can change
+                alternatives: [Keep the old greeting for scripts]
+                confidence: Medium
+                consequences: A script that compares the greeting would have to be adapted.
+                correction: Revert one commit.
+                lasting_consequences: false
+        notes:
+          research:
+            - question: Do programs usually promise the exact text of a greeting?
+              sources: [{ location: "https://example.org/greetings", version: null }]
+              conclusions: The synthetic source says that they do not.

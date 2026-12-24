@@ -1,7 +1,7 @@
 //! Artifacts: the complete results that evidence is made from, as they are stored (§12).
 
 use crate::engine::{StageResult, Work};
-use crate::model::{Digest, FindingId, Flag, Reference};
+use crate::model::{Digest, Flag, Reference};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -34,13 +34,17 @@ pub struct Output {
     pub candidate: Option<String>,
     /// `None` for work that needs no agent, such as checks.
     pub agent: Option<Agent>,
-    pub result: StageResult,
+    /// `None` for an attempt that did not complete. What it did is kept nevertheless.
+    pub result: Option<StageResult>,
     pub flags: BTreeSet<Flag>,
     pub notes: Notes,
     /// What the implementer says about the candidate.
     pub summary: Option<String>,
     /// The processes that ran: the agent, or one for each check.
     pub executions: Vec<Execution>,
+    /// Files that were left behind and belong to no candidate, each as a commit in the engine's clone. The name says which
+    /// attempt and execution left them.
+    pub kept: BTreeMap<String, String>,
     /// What a merge did.
     pub merge: Option<Merge>,
 }
@@ -55,8 +59,6 @@ pub struct Execution {
     pub code: Option<i32>,
     pub timed_out: bool,
     pub milliseconds: u64,
-    /// The commit in the engine's clone that keeps files it should not have left behind.
-    pub kept: Option<String>,
     /// The logs stay outside the engine and the database, and can be large.
     pub stdout: Log,
     pub stderr: Log,
@@ -95,15 +97,28 @@ pub struct Agent {
     pub model: Option<String>,
 }
 
-/// What an agent may add to its result. All of it is optional, and none of it ever reaches the engine.
+/// What an agent may add to its result, or leave behind without one. All of it is optional, and none of it ever reaches the
+/// engine.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 pub struct Notes {
     pub feedback: Vec<Feedback>,
     pub judgments: Vec<Classified>,
     pub research: Vec<Research>,
-    /// For new findings of a review, by position: the earlier finding that each one continues. Only recorded for now.
-    pub continues: BTreeMap<u32, FindingId>,
+    /// How many items were left out, because they were malformed or more than allowed.
+    pub dropped: u32,
+}
+
+impl Notes {
+    /// Adds what one turn of the attempt says. The limit is for all of them together.
+    pub fn add(&mut self, other: Notes, limit: u32) {
+        let more = self.feedback.len() + other.feedback.len();
+        self.dropped += other.dropped + more.saturating_sub(limit as usize) as u32;
+        self.feedback.extend(other.feedback);
+        self.feedback.truncate(limit as usize);
+        self.judgments.extend(other.judgments);
+        self.research.extend(other.research);
+    }
 }
 
 /// An observation about the process itself.

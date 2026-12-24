@@ -545,14 +545,28 @@ fn output_must_belong_to_its_event() {
     let event = Event::Finished { attempt: 1, end };
     let delivery = mirror(&mut sim).delivery(&run, &event);
     let mut other = delivery.clone();
-    other.output.as_mut().unwrap().result = plan("another plan");
+    other.output.as_mut().unwrap().result = Some(plan("another plan"));
     let result = sim.store().apply(&other);
     assert!(matches!(result, Err(Error::OtherOutput)));
     let mut other = delivery.clone();
     other.output.as_mut().unwrap().base = "another base".into();
     let result = sim.store().apply(&other);
     assert!(matches!(result, Err(Error::OtherOutput)));
-    sim.store().apply(&delivery).unwrap();
+    // An attempt without a result may show what it did, but not claim one.
+    let mut failed = delivery.clone();
+    failed.event = Event::Finished {
+        attempt: 1,
+        end: End::Incomplete("no output".into()),
+    };
+    let result = sim.store().apply(&failed);
+    assert!(matches!(result, Err(Error::OtherOutput)));
+    failed.output.as_mut().unwrap().result = None;
+    // Nothing but the end of an attempt has an output, not even a decision while it is under way.
+    let mut decision = failed.clone();
+    decision.event = sim.decision(Action::Replan("differently".into()));
+    let result = sim.store().apply(&decision);
+    assert!(matches!(result, Err(Error::OtherOutput)));
+    sim.store().apply(&failed).unwrap();
 }
 
 #[test]
@@ -729,7 +743,10 @@ fn grants_and_unused_results_are_recorded_as_decisions() {
     // The plan arrived, but the person had asked for another one meanwhile.
     let unused = decision(Kind::Attempt);
     assert_eq!(unused.outcome, json!({ "Completed": { "Superseded": 1 } }));
-    assert_eq!(unused.reason, json!({ "stage": "Plan", "attempt": 1 }));
+    assert_eq!(
+        unused.reason,
+        json!({ "stage": "Plan", "attempt": 1, "failure": null })
+    );
     assert_eq!(unused.evidence, [0]);
     let grant = decision(Kind::Grant);
     let outcome = json!({ "limit": "StageAttempts", "granted": 5 });

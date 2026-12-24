@@ -31,7 +31,7 @@ pub enum Input {
 
 /// The version of the decision rules. Raise it with every change that could make recorded events lead to other decisions,
 /// so that a run is only replayed by the rules that it was decided by.
-pub const RULES: u32 = 2;
+pub const RULES: u32 = 3;
 
 pub type Inputs = BTreeMap<Input, Digest>;
 
@@ -66,6 +66,48 @@ impl StageResult {
             Self::PreMerge(_) => Stage::PreMerge,
             Self::Approve(_) => Stage::Approve,
             Self::Merge(_) => Stage::Merge,
+        }
+    }
+
+    /// All evidence that a participant named for what it concludes.
+    pub fn evidence_mut(&mut self) -> Vec<&mut Vec<Reference>> {
+        match self {
+            Self::ArbitratePlan(arbitration) => {
+                let rulings = arbitration.rulings.iter_mut();
+                let evidence = rulings.filter_map(|ruling| match ruling {
+                    PlanRuling::Refuted { evidence } => Some(evidence),
+                    PlanRuling::Reconcile { .. } | PlanRuling::Proceed(_) => None,
+                });
+                evidence.collect()
+            }
+            Self::Review(review) => {
+                let raised = review.findings.iter_mut();
+                let raised = raised.map(|raised| &mut raised.finding.evidence);
+                let assessed = review.assessments.values_mut();
+                let assessed = assessed.filter_map(|assessment| match assessment {
+                    Assessment::Equivalent(evidence) => Some(evidence),
+                    Assessment::Sound | Assessment::ValidationLost(_) => None,
+                });
+                let rechecks = review.rechecks.values_mut().map(|recheck| match recheck {
+                    Recheck::Fixed { evidence }
+                    | Recheck::Holds { evidence }
+                    | Recheck::Reopened { evidence } => evidence,
+                });
+                raised.chain(assessed).chain(rechecks).collect()
+            }
+            Self::Challenge(answers) => answers.values_mut().map(|a| &mut a.evidence).collect(),
+            Self::Arbitrate(rulings) => {
+                let rulings = rulings.values_mut();
+                rulings.map(|r| &mut r.answer.evidence).collect()
+            }
+            Self::Plan(_)
+            | Self::CheckPlan(_)
+            | Self::Implement(_)
+            | Self::Test(_)
+            | Self::Verdict(_)
+            | Self::PreMerge(_)
+            | Self::Approve(_)
+            | Self::Merge(_) => Vec::new(),
         }
     }
 }
@@ -141,7 +183,15 @@ pub enum Cause {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrackedFinding {
+    /// As it was first raised.
     pub finding: Finding,
+    /// Every other form in which it was raised later.
+    pub restated: Vec<Finding>,
+    /// The changed test or shared file whose assessment led to it.
+    pub item: Option<String>,
+    /// The earlier finding whose fix introduced it.
+    pub caused_by: Option<FindingId>,
+    pub raised_in: String,
     pub disposition: Disposition,
     /// The evidence behind the disposition.
     pub basis: Vec<Reference>,
@@ -151,12 +201,62 @@ pub struct TrackedFinding {
     pub seen_in: String,
 }
 
+impl TrackedFinding {
+    fn forms(&self) -> impl Iterator<Item = &Finding> {
+        [&self.finding].into_iter().chain(&self.restated)
+    }
+
+    /// Other words never make a finding less severe.
+    pub fn severity(&self) -> Severity {
+        self.forms()
+            .map(|form| form.severity)
+            .max()
+            .unwrap_or(self.finding.severity)
+    }
+
+    pub fn kind(&self) -> FindingKind {
+        if self.forms().any(|f| f.kind == FindingKind::Validation) {
+            FindingKind::Validation
+        } else {
+            FindingKind::Ordinary
+        }
+    }
+
+    fn unchallenged(&self, blocking: Severity) -> Disposition {
+        if self.kind() == FindingKind::Validation || self.severity() >= blocking {
+            Disposition::Open
+        } else {
+            Disposition::Minor
+        }
+    }
+
+    /// A reviewer saw it again. If it was settled or fixed, only a reason opens it again.
+    fn seen(&mut self, commit: &str, reopen: Option<Vec<Reference>>, blocking: Severity) {
+        self.seen_in = commit.into();
+        let closed = self.disposition.settled() || self.disposition == Disposition::Fixed;
+        if let Some(reason) = reopen.filter(|_| closed) {
+            self.disposition = self.unchallenged(blocking);
+            self.reopened.push(reason);
+        } else if matches!(self.disposition, Disposition::Disputed | Disposition::Minor) {
+            self.disposition = self.unchallenged(blocking);
+        }
+    }
+
+    fn restate(&mut self, finding: Finding) {
+        if !self.forms().any(|form| *form == finding) {
+            self.restated.push(finding);
+        }
+    }
+}
+
 /// A decision made under remaining uncertainty. Entries are never changed or removed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProvisionalDecision {
     pub subject: Subject,
     pub candidate: Option<String>,
     pub judgment: Judgment,
+    /// What was known when it was made.
+    pub evidence: Vec<Reference>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -406,6 +506,8 @@ pub struct Run {
     decisions: Vec<ProvisionalDecision>,
     flags: BTreeSet<Flag>,
     counters: Counters,
+    /// Why attempts ended without a usable result, by number. Whoever repeats the work can learn from it.
+    failures: BTreeMap<u32, String>,
     /// The number of the last attempt that was started.
     issued: u32,
     /// The attempt that is under way. There is never more than one.
@@ -442,6 +544,7 @@ impl Run {
             decisions: Vec::new(),
             flags: BTreeSet::new(),
             counters: Counters::default(),
+            failures: BTreeMap::new(),
             issued: 0,
             under_way: None,
             unclear_merge: None,
@@ -493,6 +596,10 @@ impl Run {
 
     pub fn decisions(&self) -> &[ProvisionalDecision] {
         &self.decisions
+    }
+
+    pub fn failures(&self) -> &BTreeMap<u32, String> {
+        &self.failures
     }
 
     pub fn counters(&self) -> &Counters {
@@ -759,7 +866,8 @@ impl Run {
                 return Ok(());
             }
         };
-        // What went wrong with work that is no longer wanted does not matter.
+        self.failures.insert(attempt, failure.clone());
+        // What went wrong with work that is no longer wanted decides nothing.
         if current {
             self.counters.failures_in_a_row += 1;
             self.pause_after_failures(stage, failure);
@@ -862,14 +970,14 @@ impl Run {
             StageResult::Plan(plan) => {
                 let subject = Subject::Plan(Digest::of(&plan));
                 for judgment in plan.assumptions {
-                    self.decided(subject.clone(), judgment);
+                    self.decided(subject.clone(), judgment, Vec::new());
                 }
             }
             StageResult::ArbitratePlan(arbitration) if self.plan_settled(&arbitration) => {
                 let subject = Subject::Plan(self.plan_digest());
                 for ruling in arbitration.rulings {
                     if let PlanRuling::Proceed(judgment) = ruling {
-                        self.decided(subject.clone(), judgment);
+                        self.decided(subject.clone(), judgment, Vec::new());
                     }
                 }
             }
@@ -898,32 +1006,10 @@ impl Run {
             {
                 incomplete("the arbiter did not answer every objection")
             }
-            StageResult::Review(review) => {
-                if self
-                    .items_to_assess()
-                    .any(|item| !review.assessments.contains_key(item))
-                {
-                    return incomplete("a changed test or shared file was not assessed");
-                }
-                let commit = self.commit();
-                for (id, tracked) in &self.findings {
-                    if !tracked.disposition.needs_recheck() {
-                        continue;
-                    }
-                    match review.rechecks.get(id) {
-                        None => return incomplete("an earlier finding was not answered"),
-                        Some(Recheck::Fixed { evidence })
-                            if !supported(evidence) || tracked.seen_in == commit =>
-                        {
-                            return incomplete(
-                                "a finding was called fixed without a supported fix",
-                            );
-                        }
-                        Some(_) => {}
-                    }
-                }
-                Ok(())
-            }
+            StageResult::Review(review) => match self.gap(review) {
+                Some(gap) => incomplete(gap),
+                None => Ok(()),
+            },
             StageResult::Challenge(answers)
                 if self.challenged.iter().any(|id| !answers.contains_key(id)) =>
             {
@@ -938,11 +1024,83 @@ impl Run {
         }
     }
 
-    fn decided(&mut self, subject: Subject, judgment: Judgment) {
+    /// What a review leaves open, or contradicts itself in.
+    fn gap(&self, review: &Review) -> Option<&'static str> {
+        let mut items = self.items_to_assess();
+        if items.any(|item| !review.assessments.contains_key(item)) {
+            return Some("a changed test or shared file was not assessed");
+        }
+        for assessment in review.assessments.values() {
+            if let Assessment::Equivalent(evidence) = assessment
+                && !evidence.iter().any(|reference| self.passed(reference))
+            {
+                return Some("no check that passed on this candidate was named as a replacement");
+            }
+        }
+        let commit = self.commit();
+        let known = |id: &FindingId| self.findings.get(id);
+        let mut raised_again = BTreeSet::new();
+        for raised in &review.findings {
+            match raised.relation {
+                None if !self.findings.is_empty() => {
+                    return Some("a finding does not say how it is related to the earlier ones");
+                }
+                Some(Relation::Continues(id)) if known(&id).is_none() => {
+                    return Some("a finding continues one that does not exist");
+                }
+                Some(Relation::CausedByFixOf(id))
+                    if known(&id).is_none_or(|earlier| earlier.raised_in == commit) =>
+                {
+                    return Some("a finding was blamed on a fix that does not exist");
+                }
+                _ => raised_again.extend(self.earlier(raised)),
+            }
+        }
+        if review.rechecks.keys().any(|id| known(id).is_none()) {
+            return Some("a finding was answered that does not exist");
+        }
+        for (id, tracked) in &self.findings {
+            match review.rechecks.get(id) {
+                Some(Recheck::Fixed { .. }) if raised_again.contains(id) => {
+                    return Some("a finding was called fixed and raised again");
+                }
+                _ if !tracked.disposition.needs_recheck() => {}
+                None if !raised_again.contains(id) => {
+                    return Some("an earlier finding was not answered");
+                }
+                Some(Recheck::Fixed { evidence })
+                    if !supported(evidence) || tracked.seen_in == commit =>
+                {
+                    return Some("a finding was called fixed without a supported fix");
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Whether this is a check that passed, and still counts.
+    fn passed(&self, reference: &Reference) -> bool {
+        let Reference::Check { name, attempt } = reference else {
+            return false;
+        };
+        let position = self.evidence.iter().rposition(|e| e.attempt == *attempt);
+        position.is_some_and(|position| {
+            let results = match &self.evidence[position].result {
+                StageResult::Test(results) | StageResult::PreMerge(results) => results,
+                _ => return false,
+            };
+            results.get(name) == Some(&CheckStatus::Passed)
+                && self.validity_of(position) == Validity::Valid
+        })
+    }
+
+    fn decided(&mut self, subject: Subject, judgment: Judgment, evidence: Vec<Reference>) {
         let decision = ProvisionalDecision {
             subject,
             candidate: self.candidate.as_ref().map(|c| c.commit.clone()),
             judgment,
+            evidence,
         };
         if !self.decisions.contains(&decision) {
             self.decisions.push(decision);
@@ -953,47 +1111,76 @@ impl Run {
 
     fn reviewed(&mut self, review: Review) {
         let commit = self.commit();
-        for (id, recheck) in review.rechecks {
-            let Some(tracked) = self.findings.get_mut(&id) else {
+        let blocking = self.process.blocking_severity;
+        let Review {
+            findings,
+            assessments,
+            rechecks,
+        } = review;
+        for (id, recheck) in &rechecks {
+            let Some(tracked) = self.findings.get_mut(id) else {
                 continue;
             };
-            let reopen = match recheck {
+            match recheck {
                 Recheck::Fixed { evidence } => {
-                    tracked.disposition = Disposition::Fixed;
-                    tracked.basis = evidence;
-                    continue;
+                    if supported(evidence) && tracked.seen_in != commit {
+                        tracked.disposition = Disposition::Fixed;
+                        tracked.basis = evidence.clone();
+                    }
                 }
-                Recheck::Holds { evidence } if supported(&evidence) => None,
-                Recheck::Holds { .. } => {
+                Recheck::Holds { evidence } if tracked.disposition.needs_recheck() => {
                     let reason = "not shown that the decision still applies";
-                    Some(vec![Reference::Text(reason.into())])
+                    let reopen =
+                        (!supported(evidence)).then(|| vec![Reference::Text(reason.into())]);
+                    tracked.seen(&commit, reopen, blocking);
                 }
-                Recheck::Reopened { evidence } => Some(evidence),
-            };
-            tracked.seen_in = commit.clone();
-            match reopen {
-                Some(evidence) if tracked.disposition.settled() => {
-                    tracked.disposition = Disposition::Open;
-                    tracked.reopened.push(evidence);
+                Recheck::Holds { .. } => {}
+                Recheck::Reopened { evidence } => {
+                    tracked.seen(&commit, Some(evidence.clone()), blocking);
                 }
-                _ if tracked.disposition == Disposition::Disputed => {
-                    tracked.disposition = Disposition::Open;
-                }
-                _ => {}
             }
         }
-        for finding in review.findings {
-            self.raise(finding, &commit);
-        }
-        for (item, assessment) in review.assessments {
-            if let Assessment::ValidationLost(reason) = assessment {
-                let finding = Finding {
-                    kind: FindingKind::Validation,
-                    severity: self.process.blocking_severity,
-                    summary: format!("{item}: {reason}"),
+        for raised in findings {
+            let earlier = self.earlier(&raised);
+            let Raised { finding, relation } = raised;
+            let Some(tracked) = earlier.and_then(|id| self.findings.get_mut(&id)) else {
+                let caused_by = match relation {
+                    Some(Relation::CausedByFixOf(id)) => Some(id),
+                    _ => None,
                 };
-                self.raise(finding, &commit);
-            }
+                self.track(finding, None, caused_by);
+                continue;
+            };
+            // An explicit answer to the earlier finding says more than raising it again.
+            let answered = earlier.is_some_and(|id| rechecks.contains_key(&id));
+            let reopen = (!answered).then(|| again(&finding));
+            tracked.restate(finding);
+            tracked.seen(&commit, reopen, blocking);
+        }
+        for (item, assessment) in assessments {
+            let Assessment::ValidationLost(reason) = assessment else {
+                continue;
+            };
+            let finding = Finding {
+                kind: FindingKind::Validation,
+                severity: blocking,
+                summary: format!("{item}: {reason}"),
+                behavior: None,
+                evidence: Vec::new(),
+            };
+            let mut known = self.findings.iter_mut();
+            let known = known.find(|(_, tracked)| tracked.item.as_ref() == Some(&item));
+            let Some((id, tracked)) = known else {
+                self.track(finding, Some(item), None);
+                continue;
+            };
+            // Another loss in the same place was not considered when the finding was settled.
+            let answered = rechecks.contains_key(id)
+                && tracked.disposition != Disposition::Fixed
+                && tracked.forms().any(|form| *form == finding);
+            let reopen = (!answered).then(|| again(&finding));
+            tracked.restate(finding);
+            tracked.seen(&commit, reopen, blocking);
         }
         self.challenged = self
             .findings
@@ -1015,39 +1202,33 @@ impl Run {
         self.settle_findings();
     }
 
-    /// A finding is identified by its content, so raising it again does not create another one.
-    fn raise(&mut self, finding: Finding, commit: &str) {
-        let blocks = finding.kind == FindingKind::Validation
-            || finding.severity >= self.process.blocking_severity;
-        let disposition = if blocks {
-            Disposition::Open
-        } else {
-            Disposition::Minor
-        };
-        let known = self.findings.values_mut().find(|t| t.finding == finding);
-        if let Some(tracked) = known {
-            tracked.seen_in = commit.to_string();
-            match tracked.disposition {
-                Disposition::Fixed => {
-                    tracked.disposition = disposition;
-                    let reason = Reference::Text("raised again".into());
-                    tracked.reopened.push(vec![reason]);
-                }
-                Disposition::Minor => tracked.disposition = disposition,
-                _ => {}
-            }
-            return;
+    /// The earlier finding that is raised again: the one it names, or one with exactly the same content.
+    fn earlier(&self, raised: &Raised) -> Option<FindingId> {
+        if let Some(Relation::Continues(id)) = raised.relation {
+            return Some(id);
         }
-        self.findings.insert(
-            FindingId(self.findings.len() as u32 + 1),
-            TrackedFinding {
-                finding,
-                disposition,
-                basis: Vec::new(),
-                reopened: Vec::new(),
-                seen_in: commit.to_string(),
-            },
-        );
+        let mut findings = self.findings.iter();
+        findings
+            .find(|(_, tracked)| tracked.forms().any(|form| *form == raised.finding))
+            .map(|(id, _)| *id)
+    }
+
+    fn track(&mut self, finding: Finding, item: Option<String>, caused_by: Option<FindingId>) {
+        let commit = self.commit();
+        let mut tracked = TrackedFinding {
+            finding,
+            restated: Vec::new(),
+            item,
+            caused_by,
+            raised_in: commit.clone(),
+            disposition: Disposition::Open,
+            basis: Vec::new(),
+            reopened: Vec::new(),
+            seen_in: commit,
+        };
+        tracked.disposition = tracked.unchallenged(self.process.blocking_severity);
+        let id = FindingId(self.findings.len() as u32 + 1);
+        self.findings.insert(id, tracked);
     }
 
     /// Applies the valid challenge, then the valid arbitration, to the findings of the current review. After a repeated
@@ -1058,7 +1239,7 @@ impl Run {
                 if let Some(tracked) = self.findings.get_mut(&id)
                     && self.challenged.contains(&id)
                 {
-                    tracked.disposition = policy::after_challenge(tracked.finding.kind, &answer);
+                    tracked.disposition = policy::after_challenge(tracked.kind(), &answer);
                     tracked.basis = answer.evidence;
                 }
             }
@@ -1073,12 +1254,12 @@ impl Run {
                 else {
                     continue;
                 };
-                let (disposition, provisional) =
-                    policy::after_arbitration(tracked.finding.kind, &ruling);
+                let (disposition, provisional) = policy::after_arbitration(tracked.kind(), &ruling);
                 tracked.disposition = disposition;
                 tracked.basis = ruling.answer.evidence;
                 if provisional {
-                    self.decided(Subject::Finding(id), ruling.judgment);
+                    let evidence = tracked.basis.clone();
+                    self.decided(Subject::Finding(id), ruling.judgment, evidence);
                 }
             }
         }
@@ -1092,7 +1273,7 @@ impl Run {
         self.challenged
             .iter()
             .filter(|id| {
-                let kind = self.findings[id].finding.kind;
+                let kind = self.findings[id].kind();
                 answers.get(id).is_some_and(|answer| {
                     policy::after_challenge(kind, answer) == Disposition::Disputed
                 })
@@ -1513,7 +1694,7 @@ impl Run {
             );
         }
         reasons.extend(self.findings.iter().filter_map(|(id, tracked)| {
-            policy::finding_reason(*id, tracked.finding.kind, tracked.disposition)
+            policy::finding_reason(*id, tracked.kind(), tracked.disposition)
         }));
         if !self.process.checks.values().any(|check| check.required) {
             reasons.insert(ApprovalReason::NoRequiredChecks);
@@ -1614,11 +1795,16 @@ impl Run {
             .map(|(item, _)| item)
     }
 
-    /// The questions a finding poses: its content, and whatever reopened it.
+    /// The questions a finding poses: its content, how serious it is, and whatever reopened it. Other words alone do not
+    /// make it a new question.
     fn questions(&self, ids: &[FindingId]) -> Digest {
         let questions: Vec<_> = ids
             .iter()
-            .map(|id| (id, &self.findings[id].finding, &self.findings[id].reopened))
+            .map(|id| {
+                let tracked = &self.findings[id];
+                let seriousness = (tracked.kind(), tracked.severity());
+                (id, &tracked.finding, seriousness, &tracked.reopened)
+            })
             .collect();
         Digest::of(&questions)
     }
@@ -1704,3 +1890,9 @@ impl Run {
 }
 
 struct Incomplete(String);
+
+/// Why a finding that was closed is open again.
+fn again(finding: &Finding) -> Vec<Reference> {
+    let said = Reference::Text(format!("raised again: {}", finding.summary));
+    [said].into_iter().chain(finding.evidence.clone()).collect()
+}

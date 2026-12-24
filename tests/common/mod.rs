@@ -168,11 +168,12 @@ impl Mirror {
                     runtime: "synthetic".into(),
                     model: None,
                 }),
-                result: result.clone(),
+                result: Some(result.clone()),
                 flags: flags.clone(),
                 notes: notes(self.sent),
                 summary: None,
                 executions: Vec::new(),
+                kept: BTreeMap::new(),
                 merge: None,
             }),
             _ => None,
@@ -247,6 +248,9 @@ pub fn judgment(lasting_consequences: bool) -> Judgment {
         selected: "The smaller change".into(),
         confidence: Confidence::Low,
         lasting_consequences,
+        alternatives: vec!["The larger change".into()],
+        consequences: None,
+        correction: Some("Revert it".into()),
     }
 }
 
@@ -262,12 +266,24 @@ pub fn finding(summary: &str) -> Finding {
         kind: FindingKind::Ordinary,
         severity: Severity::High,
         summary: summary.into(),
+        behavior: None,
+        evidence: Vec::new(),
     }
 }
 
+/// Reports all findings as new ones.
 pub fn review(findings: Vec<Finding>, rechecks: Vec<(u32, Recheck)>) -> StageResult {
+    let new = findings.into_iter().map(|f| (f, Relation::New));
+    review_of(new.collect(), rechecks)
+}
+
+pub fn review_of(findings: Vec<(Finding, Relation)>, rechecks: Vec<(u32, Recheck)>) -> StageResult {
+    let raised = findings.into_iter().map(|(finding, relation)| Raised {
+        finding,
+        relation: Some(relation),
+    });
     StageResult::Review(Review {
-        findings,
+        findings: raised.collect(),
         assessments: BTreeMap::new(),
         rechecks: rechecks
             .into_iter()

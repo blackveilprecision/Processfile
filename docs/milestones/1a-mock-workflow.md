@@ -40,11 +40,11 @@ The full obligation loop with every stage of §1, trusted snapshots, isolated wo
 1. **Runtime adapter:** `capabilities()` (resume, structured output, research, usage, cost, read-only mode, limit reset time), `prepare(request)` (command, input files, environment) and `interpret(files)` (outcome, session, output, usage, cost, limit).
 2. **Supervisor:** takes an attempt directory; leaves output files, a lock while alive, an atomic exit record.
 3. **Engine:** `Run::next()` returns work to start, `Await` (work under way), `ReadTarget`, `Refresh`, `CheckMerge` or `Wait`. `Run::apply(run, event)` records what happened, or refuses it and changes nothing. The caller stores `Started` before it launches the work, and reports the end once all its processes are gone. The engine performs no I/O and reads no clock.
-4. **Artifacts:** an envelope (kind, schema version, run, stage, attempt, runtime, model, candidate, base, snapshot, inputs) around one of these bodies: `task`, `plan`, `plan_check`, `implementation_summary`, `test_inventory`, `check_report`, `review`, `challenge`, `arbitration`, `merge_result`. Verdicts and approvals are decision records. Any agent may add notes. Findings and evidence use structured references (file and lines, commit, check or attempt), and a finding names the earlier one it continues.
+4. **Artifacts:** an envelope (kind, schema version, run, stage, attempt, runtime, model, candidate, base, snapshot, inputs) around one of these bodies: `task`, `plan`, `plan_check`, `implementation_summary`, `test_inventory`, `check_report`, `review`, `challenge`, `arbitration`, `merge_result`. Verdicts and approvals are decision records. Any agent may add notes. Findings and evidence use structured references, and a finding names the earlier one it continues (§7).
 
 A `plan` holds the problem, acceptance criteria, cited facts with source paths, proposed changes, reuse considered, project rules, risks, test strategy, and assumptions. A `plan_check` reports on **facts** (where each is stored, owned, read and written, and whether the plan is right), **reach** (dependents, interfaces, invalidated assumptions) and **rules** (examples tried, observed and expected results, or why one could not be run).
 
-**Mock runtime.** A hidden mode of the executable, started through the supervisor like any agent. A script maps a stage and turn to actions: write, delete, commit, leave files uncommitted, return a given or malformed artifact, or exit with a code; later also report a usage limit, or wait for a file.
+**Mock runtime.** A hidden mode of the executable, started through the supervisor like any agent. A script maps a stage and turn to actions: write, delete, commit, leave files uncommitted, return a given or malformed artifact, run a command, or exit with a code; later also report a usage limit, or wait for a file.
 
 ## Increments
 
@@ -113,7 +113,7 @@ Also: no two roles share a session; of two `resume` commands at once, one is ref
 
 ## Demonstration
 
-A script shows, in a temporary repository, with `status` and `inspect` after each part: (1) a successful run; (2) rejection, replanning and human approval; (3) a dispute that ends in a provisional decision without waiting for a person; (4) a kill during implementation and another during the merge; (5) a base change; (6) a candidate that tries to disable a required check. Two executions must produce the same sequence of events, ignoring identifiers and times.
+A script shows, in temporary repositories: (1) a successful run; (2) rejection, replanning and human approval; (3) a dispute that ends in a provisional decision, which only the merge waits for; (4) a kill during implementation and another during the merge; (5) a base change; (6) a candidate that tries to disable a required check. Two executions must produce the same sequence of events, ignoring identifiers and times.
 
 ## Exit criteria
 

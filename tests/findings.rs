@@ -316,7 +316,7 @@ fn settled_decision_is_kept_only_if_a_later_review_confirms_it() {
 
     let unconfirmed = Recheck::Holds { evidence: vec![] };
     let changed = Recheck::Reopened {
-        evidence: vec![Reference::Text("a new caller reaches it".into())],
+        evidence: evidence(),
     };
     for recheck in [unconfirmed, changed] {
         let mut sim = next_review(recheck);
@@ -337,7 +337,7 @@ fn reopened_finding_is_challenged_again_even_for_the_same_candidate() {
     sim.decide(Action::Repeat(Review, "look closer".into()))
         .unwrap();
     let reopened = Recheck::Reopened {
-        evidence: vec![Reference::Text("reproduced".into())],
+        evidence: evidence(),
     };
     sim.returns(Review, review(vec![], vec![(1, reopened)]));
     sim.returns(Challenge, challenge(vec![(1, Conclusion::Confirmed)]));
@@ -421,4 +421,135 @@ fn minor_finding_is_recorded_but_not_challenged() {
     sim.returns(Review, review(vec![minor], vec![]));
     assert_eq!(sim.drive()[4..], [Review, PreMerge, Merge]);
     assert_eq!(sim.disposition(1), Disposition::Minor);
+}
+
+/// A loss in the same place, for this reason.
+fn lost(reason: &str, recheck: Recheck) -> StageResult {
+    let StageResult::Review(mut review) = lost_validation(vec![(1, recheck)]) else {
+        unreachable!()
+    };
+    let lost = Assessment::ValidationLost(reason.into());
+    review.assessments.insert("Cargo.toml".into(), lost);
+    StageResult::Review(review)
+}
+
+/// A run in which a fix of finding 1 is about to be reviewed.
+fn after_a_fix() -> Sim {
+    let mut sim = Sim::new();
+    sim.returns(Implement, with_inventory("one", "v1"));
+    sim.returns(Review, lost_validation(vec![]));
+    sim.returns(Challenge, challenge(vec![(1, Conclusion::Confirmed)]));
+    for commit in ["two", "three"] {
+        sim.returns(Implement, with_inventory(commit, "v1"));
+    }
+    sim.until(Review);
+    sim.step();
+    sim.until(Review);
+    sim
+}
+
+#[test]
+fn another_loss_in_the_same_item_is_the_same_finding() {
+    let mut sim = after_a_fix();
+    let fixed = || Recheck::Fixed {
+        evidence: evidence(),
+    };
+    sim.returns(Review, lost("now it only runs one test", fixed()));
+    sim.returns(Challenge, challenge(vec![(1, Conclusion::Refuted)]));
+    sim.step();
+    let tracked = &sim.run.findings()[&FindingId(1)];
+    assert_eq!(tracked.disposition, Disposition::Open);
+    assert_eq!((tracked.restated.len(), tracked.reopened.len()), (1, 1));
+    assert_eq!(sim.run.findings().len(), 1);
+    // It is challenged again, although it was confirmed before.
+    sim.trace.clear();
+    assert_eq!(sim.drive(), [Challenge, PreMerge]);
+
+    // The same loss, although it was settled and still is, is not asked about again.
+    sim.decide(Action::Fix("rename it".into())).unwrap();
+    sim.returns(Review, lost("now it only runs one test", holds()));
+    assert_eq!(sim.drive(), [Implement, Test, Review, PreMerge]);
+    assert_eq!(sim.disposition(1), Disposition::Rejected);
+
+    // What was settled says nothing about yet another loss.
+    sim.decide(Action::Fix("again".into())).unwrap();
+    sim.returns(Review, lost("now it runs none", holds()));
+    sim.returns(Challenge, challenge(vec![(1, Conclusion::Refuted)]));
+    assert_eq!(sim.drive(), [Implement, Test, Review, Challenge, PreMerge]);
+
+    // Nor is a loss fixed that is still reported.
+    let mut sim = after_a_fix();
+    sim.returns(Review, lost("suite no longer runs", fixed()));
+    sim.step();
+    assert_eq!(sim.disposition(1), Disposition::Open);
+}
+
+#[test]
+fn other_words_can_make_a_finding_more_severe_but_never_less() {
+    let with = |severity| Finding {
+        severity,
+        ..finding(&format!("{severity:?}"))
+    };
+    let continues = |severity| {
+        let raised = (with(severity), Relation::Continues(FindingId(1)));
+        review_of(vec![raised], vec![])
+    };
+    // Too harmless to be challenged at first.
+    let mut sim = Sim::new();
+    sim.returns(Review, review(vec![with(Severity::Low)], vec![]));
+    sim.returns(Review, continues(Severity::High));
+    sim.returns(Challenge, challenge(vec![(1, Conclusion::Uncertain)]));
+    sim.until(PreMerge);
+    assert_eq!(sim.disposition(1), Disposition::Minor);
+    sim.decide(Action::Repeat(Review, "look closer".into()))
+        .unwrap();
+    sim.until(Arbitrate);
+    assert_eq!(sim.disposition(1), Disposition::Disputed);
+    // Calling it harmless does not end the dispute.
+    sim.decide(Action::Repeat(Review, "again".into())).unwrap();
+    sim.returns(Review, continues(Severity::Medium));
+    sim.until(Arbitrate);
+    let tracked = &sim.run.findings()[&FindingId(1)];
+    assert_eq!(tracked.severity(), Severity::High);
+    assert_eq!(tracked.finding, with(Severity::Low));
+    assert_eq!(sim.run.findings().len(), 1);
+}
+
+#[test]
+fn same_words_about_another_place_are_another_finding() {
+    let at = |path: &str| Finding {
+        evidence: vec![Reference::File {
+            path: path.into(),
+            lines: None,
+        }],
+        ..finding("may panic")
+    };
+    let mut sim = Sim::new();
+    sim.returns(
+        Review,
+        review(vec![at("a.rs"), at("b.rs"), at("a.rs")], vec![]),
+    );
+    sim.until(Challenge);
+    assert_eq!(sim.run.findings().len(), 2);
+}
+
+#[test]
+fn explanation_alone_supports_nothing() {
+    let text = Reference::Text("I am sure".into());
+    let missing = Reference::Unresolved {
+        claimed: Box::new(Reference::Attempt(9)),
+        reason: "no such attempt".into(),
+    };
+    assert!(!supported(&[]));
+    assert!(!supported(&[text.clone(), missing.clone()]));
+    assert!(supported(&[text, missing, Reference::Attempt(1)]));
+}
+
+#[test]
+fn answer_about_an_unknown_finding_is_no_answer() {
+    let mut sim = Sim::new();
+    sim.returns(Review, review(vec![], vec![(7, holds())]));
+    assert_eq!(sim.drive()[4..], [Review, Review, PreMerge, Merge]);
+    let failure = &sim.run.failures()[&5];
+    assert!(failure.contains("does not exist"), "{failure}");
 }

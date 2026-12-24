@@ -355,19 +355,17 @@ fn with_checks(checks: &[(&str, &str, bool, &str)]) -> Project {
 /// What the engine's clone keeps of the files that an execution left behind.
 fn kept(project: &Project, run: &str, name: &str) -> Option<String> {
     let inspected = project.inspect(run);
-    let mut executions = inspected["events"]
+    let mut kept = inspected["events"]
         .as_array()
         .unwrap()
         .iter()
         .flat_map(|event| {
-            let executions = event["content"]["Output"]["executions"].as_array();
-            executions.cloned().unwrap_or_default()
+            let kept = event["content"]["Output"]["kept"].as_object();
+            kept.cloned().unwrap_or_default()
         });
-    let execution = executions.find(|e| e["name"] == name).unwrap();
-    let commit = execution["kept"].as_str()?;
-    let clones = fs::read_dir(project.home().join("repositories")).unwrap();
-    let clone = clones.last().unwrap().unwrap().path();
-    Some(project.git_in(&clone, &["show", "--format=", commit]))
+    let (_, commit) = kept.find(|(place, _)| place.ends_with(name))?;
+    let commit = commit.as_str().unwrap();
+    Some(project.clone(&["show", "--format=", commit]))
 }
 
 #[test]

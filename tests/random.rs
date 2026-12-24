@@ -154,12 +154,21 @@ impl Random {
                     } else {
                         FindingKind::Ordinary
                     };
-                    Finding {
+                    let finding = Finding {
                         kind,
                         ..finding(&format!("f{n}"))
-                    }
+                    };
+                    // Mostly an earlier one, and sometimes one that does not exist.
+                    let known = run.findings().len() as u64;
+                    let id = FindingId(self.below(known + 1) as u32 + u32::from(!self.one_in(20)));
+                    let relation = match self.below(6) {
+                        0 | 1 => Relation::Continues(id),
+                        2 => Relation::CausedByFixOf(id),
+                        _ => Relation::New,
+                    };
+                    (finding, relation)
                 });
-                review(raised.collect(), rechecks)
+                review_of(raised.collect(), rechecks)
             }
             Stage::Challenge => {
                 let ids = run.findings().keys();
@@ -350,7 +359,8 @@ impl World {
     }
 
     /// Follows an event that the engine accepted.
-    fn follow(&mut self, event: &Event) {
+    /// `usable` says whether the result refers only to what exists.
+    fn follow(&mut self, event: &Event, usable: bool) {
         match event {
             Event::Started(work) => {
                 self.issued = work.attempt;
@@ -372,7 +382,7 @@ impl World {
                 if let End::Completed { result, flags } = end {
                     assert_eq!(result.stage(), flight.stage);
                     self.flags.extend(flags);
-                    self.follow_result(result, flight.superseded);
+                    self.follow_result(result, flight.superseded, usable);
                 }
             }
             Event::Refreshed {
@@ -397,7 +407,7 @@ impl World {
         }
     }
 
-    fn follow_result(&mut self, result: &StageResult, superseded: bool) {
+    fn follow_result(&mut self, result: &StageResult, superseded: bool, usable: bool) {
         match result {
             StageResult::Plan(plan) if !superseded => {
                 self.lasting = plan.assumptions.iter().any(|a| a.lasting_consequences);
@@ -409,7 +419,7 @@ impl World {
                 let checked = self.checked(result.stage());
                 self.results.insert(checked, results.clone());
             }
-            StageResult::Review(_) => {
+            StageResult::Review(_) if usable => {
                 let version = (self.commit(), self.process.base.clone());
                 self.reviewed.insert(version);
             }
@@ -483,7 +493,27 @@ impl Walk {
             mirror.follow(&before, &event, result, &self.run);
         }
         if result.is_ok() {
-            self.world.follow(&event);
+            let usable = names_known_findings(&before, &event);
+            self.world.follow(&event, usable);
+            check_identity(&before, &self.run, usable);
+            if !usable {
+                self.count("wrong reference");
+            }
+            let caused = |(_, t): &(_, &TrackedFinding)| t.caused_by.is_some();
+            if self.run.findings().iter().filter(caused).count()
+                > before.findings().iter().filter(caused).count()
+            {
+                self.count("caused by a fix");
+            }
+            let restated = |run: &Run| {
+                run.findings()
+                    .values()
+                    .map(|t| t.restated.len())
+                    .sum::<usize>()
+            };
+            if restated(&self.run) > restated(&before) {
+                self.count("restated");
+            }
             self.events.push(event);
         } else {
             assert_eq!(self.run, before, "a refused event changed the run");
@@ -779,6 +809,7 @@ fn random_runs_never_break_the_rules() {
         "alternative plan",
         "approval",
         "cancelled during a merge",
+        "caused by a fix",
         "completed",
         "delivered twice",
         "limit",
@@ -789,6 +820,7 @@ fn random_runs_never_break_the_rules() {
         "paused",
         "plan deadlock",
         "request during work",
+        "restated",
         "retried",
         "stopped",
         "stored",
@@ -797,10 +829,60 @@ fn random_runs_never_break_the_rules() {
         "unclear merge did not happen",
         "unclear merge happened",
         "unknown outcome",
+        "wrong reference",
         "wrong stage",
     ] {
         let count = total.get(what).copied().unwrap_or(0);
         assert!(count >= 20, "{what}: {count}");
+    }
+}
+
+fn names_known_findings(run: &Run, event: &Event) -> bool {
+    let Event::Finished {
+        end:
+            End::Completed {
+                result: StageResult::Review(review),
+                ..
+            },
+        ..
+    } = event
+    else {
+        return true;
+    };
+    review.findings.iter().all(|raised| match raised.relation {
+        Some(Relation::Continues(id)) => run.findings().contains_key(&id),
+        Some(Relation::CausedByFixOf(id)) => {
+            let commit = &run.candidate().unwrap().commit;
+            let earlier = run.findings().get(&id);
+            earlier.is_some_and(|earlier| earlier.raised_in != *commit)
+        }
+        Some(Relation::New) => true,
+        None => run.findings().is_empty(),
+    })
+}
+
+/// Nothing is ever forgotten about a finding, and what refers to nothing changes none.
+fn check_identity(before: &Run, after: &Run, usable: bool) {
+    let reviewed = before
+        .under_way()
+        .is_some_and(|work| work.stage == Stage::Review);
+    if !usable {
+        assert_eq!(before.findings(), after.findings());
+    }
+    for (id, old) in before.findings() {
+        let new = &after.findings()[id];
+        assert_eq!(
+            (&new.finding, &new.caused_by, &new.raised_in),
+            (&old.finding, &old.caused_by, &old.raised_in)
+        );
+        assert!(new.restated.starts_with(&old.restated));
+        assert!(new.reopened.starts_with(&old.reopened));
+        assert!(new.severity() >= old.severity());
+        // Only a reason lets a review open a closed finding again. A repeated challenge can end differently.
+        let closed =
+            |t: &TrackedFinding| t.disposition.settled() || t.disposition == Disposition::Fixed;
+        let open = |t: &TrackedFinding| !closed(t);
+        assert!(!(reviewed && closed(old) && open(new)) || new.reopened.len() > old.reopened.len());
     }
 }
 

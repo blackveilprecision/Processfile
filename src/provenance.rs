@@ -1,7 +1,7 @@
 //! What the engine decided in one step, and why (§12). Derived from the run before and after an event, so the engine does
 //! not have to know about it.
 
-use crate::engine::{AttemptState, Run, StageResult, Validity};
+use crate::engine::{AttemptState, Run, StageResult, TrackedFinding, Validity};
 use crate::model::{Limit, Stage};
 use crate::policy::Disposition;
 use serde::{Deserialize, Serialize};
@@ -62,14 +62,22 @@ pub fn decisions(before: Option<&Run>, after: &Run) -> Vec<Decision> {
     if let Some(work) = ended {
         let state = after.attempt(work.attempt);
         if state != AttemptState::Completed(Validity::Valid) {
-            let reason = json!({ "stage": work.stage, "attempt": work.attempt });
+            let failure = after.failures().get(&work.attempt);
+            let reason =
+                json!({ "stage": work.stage, "attempt": work.attempt, "failure": failure });
             add(Kind::Attempt, json!(state), reason, new.clone());
         }
     }
     for (id, tracked) in after.findings() {
         let earlier = before.and_then(|run| run.findings().get(id));
-        if earlier.map(|t| t.disposition) != Some(tracked.disposition) {
-            let outcome = json!({ "finding": id, "disposition": tracked.disposition });
+        let state = |t: &TrackedFinding| (t.disposition, t.restated.len(), t.reopened.len());
+        if earlier.map(state) != Some(state(tracked)) {
+            let outcome = json!({
+                "finding": id,
+                "disposition": tracked.disposition,
+                "restated": tracked.restated.len(),
+                "reopened": tracked.reopened.len(),
+            });
             add(Kind::Finding, outcome, json!(tracked.basis), new.clone());
         }
     }

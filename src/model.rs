@@ -179,7 +179,7 @@ pub enum Severity {
     Critical,
 }
 
-/// The part of a decision record (§8) that the engine itself needs. The full record belongs to the stored artifact.
+/// A decision under uncertainty (§8). No rule depends on the parts that are optional.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Judgment {
     pub question: String,
@@ -187,6 +187,13 @@ pub struct Judgment {
     pub confidence: Confidence,
     /// Whether consequences would remain after the code change itself is reverted.
     pub lasting_consequences: bool,
+    #[serde(default)]
+    pub alternatives: Vec<String>,
+    #[serde(default)]
+    pub consequences: Option<String>,
+    /// How the decision could be reversed later, and at what cost.
+    #[serde(default)]
+    pub correction: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -268,6 +275,31 @@ pub struct Finding {
     pub kind: FindingKind,
     pub severity: Severity,
     pub summary: String,
+    /// What goes wrong because of it, and when.
+    #[serde(default)]
+    pub behavior: Option<String>,
+    /// Where it is, and what shows it.
+    #[serde(default)]
+    pub evidence: Vec<Reference>,
+}
+
+/// A finding as a review reports it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Raised {
+    pub finding: Finding,
+    /// Has to be said as soon as there are earlier findings. Whether two texts mean the same defect is a judgment, which
+    /// is not made by comparing them.
+    #[serde(default)]
+    pub relation: Option<Relation>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Relation {
+    New,
+    /// The same defect as this earlier finding, whatever words describe it now.
+    Continues(FindingId),
+    /// Another defect, which came with an attempt to fix this earlier one.
+    CausedByFixOf(FindingId),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -279,15 +311,17 @@ pub enum FindingKind {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Review {
-    pub findings: Vec<Finding>,
+    pub findings: Vec<Raised>,
     pub assessments: BTreeMap<String, Assessment>,
-    /// One answer for every earlier finding that is open or was settled without a fix.
+    /// One answer for every earlier finding that is open or was settled without a fix, unless it is raised again.
     pub rechecks: BTreeMap<FindingId, Recheck>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Assessment {
     Sound,
+    /// What it validated is now validated elsewhere, by at least one check that passed on this candidate.
+    Equivalent(Vec<Reference>),
     ValidationLost(String),
 }
 
@@ -346,7 +380,8 @@ pub enum Flag {
     BrokenCompatibility,
 }
 
-/// Points to what supports a conclusion. Whether the target exists is checked from milestone 1a.4 on.
+/// Points to what supports a conclusion. The engine only gets to see references whose target was found. The others arrive
+/// as `Unresolved`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Reference {
     File {
@@ -362,17 +397,17 @@ pub enum Reference {
     },
     Attempt(u32),
     Artifact(Digest),
-    /// Anything else, such as the observed output of an example.
+    /// An explanation. It supports nothing by itself, because nobody can look it up.
     Text(String),
+    /// A reference that does not lead anywhere, and why.
+    Unresolved {
+        claimed: Box<Reference>,
+        reason: String,
+    },
 }
 
-/// Evidence needs at least one reference that says something.
+/// Evidence needs at least one reference that can be followed. Whether it proves the point is for the next participant.
 pub fn supported(evidence: &[Reference]) -> bool {
-    evidence.iter().any(|reference| match reference {
-        Reference::File { path: text, .. }
-        | Reference::Commit(text)
-        | Reference::Check { name: text, .. }
-        | Reference::Text(text) => !text.trim().is_empty(),
-        Reference::Attempt(_) | Reference::Artifact(_) => true,
-    })
+    let followed = |r: &Reference| !matches!(r, Reference::Text(_) | Reference::Unresolved { .. });
+    evidence.iter().any(followed)
 }

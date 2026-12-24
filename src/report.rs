@@ -1,10 +1,12 @@
 //! What `status` and `inspect` show.
 
-use processfile::artifact::{Body, Checkout, Output};
-use processfile::engine::{Action, End, Event, Next, PauseReason, Run, StageResult, Status, Wait};
+use processfile::artifact::{Body, Checkout, Output, Research};
+use processfile::engine::{
+    Action, End, Event, Next, PauseReason, Run, StageResult, Status, Subject, TrackedFinding, Wait,
+};
 use processfile::executor::{self, Outside};
 use processfile::git::Failure;
-use processfile::model::{PathReason, Stage};
+use processfile::model::{Finding, FindingId, PathReason, Reference, Stage};
 use processfile::policy::ApprovalReason;
 use processfile::store::{Entry, Recorded, Store};
 use processfile::workspace::clone_directory;
@@ -297,14 +299,54 @@ pub fn inspect(store: &Store, home: &Path, id: &str, as_json: bool) -> Result<()
     for stage in Stage::ORDER {
         println!("  {:<14} {:?}", stage.name(), run.validity(stage));
     }
+    if !run.requests().is_empty() {
+        println!("\nRequests to repeat a stage");
+    }
+    for request in run.requests() {
+        println!(
+            "  {} {}: {:?}",
+            request.number,
+            request.stage.name(),
+            request.cause
+        );
+    }
     if !run.findings().is_empty() {
         println!("\nFindings");
     }
     for (id, tracked) in run.findings() {
+        show_finding(*id, tracked);
+    }
+    if !run.decisions().is_empty() {
+        println!("\nProvisional decisions");
+    }
+    for decision in run.decisions() {
+        let judgment = &decision.judgment;
+        let about = match &decision.subject {
+            Subject::Finding(id) => format!("finding {}", id.0),
+            Subject::Plan(_) => "a plan".into(),
+        };
         println!(
-            "  {} [{:?}] {:?}: {}",
-            id.0, tracked.finding.severity, tracked.disposition, tracked.finding.summary
+            "  About {about}: {} -> {}",
+            judgment.question, judgment.selected
         );
+        println!(
+            "    confidence {:?}, lasting consequences: {}",
+            judgment.confidence, judgment.lasting_consequences
+        );
+        if !judgment.alternatives.is_empty() {
+            println!("    instead of: {}", judgment.alternatives.join("; "));
+        }
+        for (what, text) in [
+            ("consequences", &judgment.consequences),
+            ("correction", &judgment.correction),
+        ] {
+            if let Some(text) = text {
+                println!("    {what}: {text}");
+            }
+        }
+        for reference in &decision.evidence {
+            println!("    evidence: {}", cite(reference));
+        }
     }
     println!("\nEvents");
     for recorded in &history {
@@ -323,6 +365,11 @@ pub fn inspect(store: &Store, home: &Path, id: &str, as_json: bool) -> Result<()
             Some(Err(flaw)) => println!("        ! {flaw}"),
             None => {}
         }
+        if let Entry::Event(Event::Finished { attempt, .. }) = &recorded.entry
+            && let Some(failure) = run.failures().get(attempt)
+        {
+            println!("        no usable result: {failure}");
+        }
         for decision in &recorded.decisions {
             println!("        -> {:?}: {}", decision.kind, decision.outcome);
         }
@@ -330,11 +377,61 @@ pub fn inspect(store: &Store, home: &Path, id: &str, as_json: bool) -> Result<()
     Ok(())
 }
 
+fn show_finding(id: FindingId, tracked: &TrackedFinding) {
+    let Finding {
+        summary, behavior, ..
+    } = &tracked.finding;
+    println!(
+        "  {} [{:?}] {:?}: {summary}",
+        id.0,
+        tracked.severity(),
+        tracked.disposition
+    );
+    if let Some(behavior) = behavior {
+        println!("      {behavior}");
+    }
+    println!(
+        "      raised in {}, last seen in {}",
+        tracked.raised_in, tracked.seen_in
+    );
+    if let Some(earlier) = tracked.caused_by {
+        println!("      introduced by the fix of finding {}", earlier.0);
+    }
+    for form in &tracked.restated {
+        println!("      also described as: {}", form.summary);
+    }
+    for reason in &tracked.reopened {
+        let reason: Vec<_> = reason.iter().map(cite).collect();
+        println!("      reopened: {}", reason.join(", "));
+    }
+    for reference in tracked.finding.evidence.iter().chain(&tracked.basis) {
+        println!("      evidence: {}", cite(reference));
+    }
+}
+
+fn cite(reference: &Reference) -> String {
+    match reference {
+        Reference::File { path, lines: None } => path.clone(),
+        Reference::File {
+            path,
+            lines: Some((first, last)),
+        } => format!("{path}:{first}-{last}"),
+        Reference::Commit(id) => format!("commit {id}"),
+        Reference::Check { name, attempt } => format!("check `{name}` in attempt {attempt}"),
+        Reference::Attempt(attempt) => format!("attempt {attempt}"),
+        Reference::Artifact(digest) => format!("artifact {}", digest.as_str()),
+        Reference::Text(text) => format!("\"{text}\""),
+        Reference::Unresolved { claimed, reason } => {
+            format!("{} (NOT FOUND: {reason})", cite(claimed))
+        }
+    }
+}
+
 fn show_output(output: &Output) {
     if let Some(summary) = &output.summary {
         println!("        {summary}");
     }
-    if let StageResult::Test(checks) | StageResult::PreMerge(checks) = &output.result {
+    if let Some(StageResult::Test(checks) | StageResult::PreMerge(checks)) = &output.result {
         for (name, status) in checks {
             println!("        {name}: {status:?}");
         }
@@ -349,6 +446,28 @@ fn show_output(output: &Output) {
             execution.stderr.file
         );
     }
+    for (name, commit) in &output.kept {
+        println!("        files that {name} left behind are kept in commit {commit}");
+    }
+    for Research {
+        question,
+        conclusions,
+        sources,
+        ..
+    } in &output.notes.research
+    {
+        let sources: Vec<_> = sources.iter().map(|s| s.location.as_str()).collect();
+        println!(
+            "        research: {question} {conclusions} ({})",
+            sources.join(", ")
+        );
+    }
+    for feedback in &output.notes.feedback {
+        println!(
+            "        feedback: {}: {}",
+            feedback.category, feedback.observation
+        );
+    }
 }
 
 fn describe(entry: &Entry) -> String {
@@ -361,6 +480,7 @@ fn describe(entry: &Entry) -> String {
             End::Completed { result, .. } => {
                 format!("finished {attempt} {}", result.stage().name())
             }
+            End::Incomplete(_) | End::FailedToStart(_) => format!("finished {attempt}"),
             end => format!("finished {attempt} without a result: {end:?}"),
         },
         Entry::Event(Event::TargetRead { moved, .. }) => match moved {

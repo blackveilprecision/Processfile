@@ -28,7 +28,11 @@ review:
         result:
           Review:
             findings:
-              - { kind: Ordinary, severity: High, summary: A name with a space is cut off. }
+              - finding:
+                  kind: Ordinary
+                  severity: High
+                  summary: A name with a space is cut off.
+                  evidence: [File: { path: greet.sh, lines: [2, 3] }]
             assessments: { tests/name.sh: Sound }
             rechecks: {}
 challenge:

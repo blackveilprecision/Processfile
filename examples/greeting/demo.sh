@@ -1,5 +1,6 @@
 #!/bin/sh
-# Two complete runs in temporary repositories: a change that is merged automatically, and one that a person approves.
+# Three complete runs in temporary repositories: a change that is merged automatically, one that a person approves, and
+# one that fails a check, is rejected by the review and leaves a question for the arbiter.
 # Prints every command, and fails if the merged program does not do what the task asked for.
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
@@ -42,6 +43,20 @@ merged() {
     expect "only my own file is uncommitted" "$(git status --porcelain)" "?? notes.txt"
 }
 
+# Works until a person has to approve the merge.
+until_approval() {
+    processfile run --input "$here/$(basename "$PWD").md" | tee "$place/output" || true
+    run=$(sed -n 's/^Run \([0-9a-f]*\) on.*/\1/p' "$place/output")
+    approval=$(sed -n 's/^ *processfile \(decide .* approve .*\)$/\1/p' "$place/output")
+    expect "target before the approval" "$(git rev-parse main)" "$before"
+}
+approve() {
+    processfile inspect "$run"
+    # shellcheck disable=SC2086 # These are the words of the command that `run` suggested.
+    processfile $approval
+    merged
+}
+
 repository automatic
 processfile validate
 processfile run --input "$here/automatic.md"
@@ -49,13 +64,16 @@ merged
 expect "greet.sh" "$(sh greet.sh)" "Hello, everyone"
 
 repository approval
-processfile run --input "$here/approval.md" | tee "$place/output" || true
-run=$(sed -n 's/^Run \([0-9a-f]*\) on.*/\1/p' "$place/output")
-approve=$(sed -n 's/^ *processfile \(decide .* approve .*\)$/\1/p' "$place/output")
-expect "target before the approval" "$(git rev-parse main)" "$before"
-processfile inspect "$run"
-# shellcheck disable=SC2086 # These are the words of the command that `run` suggested.
-processfile $approve
-merged
+until_approval
+approve
 expect "greet.sh Ada" "$(sh greet.sh Ada)" "Hello, Ada"
 expect "greet.sh" "$(sh greet.sh)" "Hello"
+
+repository dispute
+until_approval
+expect "attempts at the implementation" "$(grep -c '^  *[0-9]* implement: candidate' "$place/output")" 3
+processfile inspect "$run" >"$place/output"
+sed -n '/^Requests/,/^Events/p' "$place/output"
+expect "provisional decisions" "$(grep -c '^  About finding 2' "$place/output")" 1
+approve
+expect "greet.sh" "$(sh greet.sh)" "Hello, dear friends"
