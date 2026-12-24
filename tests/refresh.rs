@@ -2,9 +2,14 @@
 
 #[path = "common/cli.rs"]
 mod cli;
-use cli::{Project, completed};
+use cli::{
+    Project, RUN, assert_launched_once, completed, counted, each, let_go, recover, until,
+    with_slow_git,
+};
 use processfile::store::Store;
 use serde_json::{Value, json};
+use std::os::unix::process::ExitStatusExt;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 const PLAN: &str = "return: { result: { Plan: { content: Do it., assumptions: [] } } }";
 const ACCEPT: &str = "return: { result: { CheckPlan: [] } }";
@@ -484,4 +489,296 @@ fn run_waits_for_a_target_that_it_can_continue_on() {
     project.write("greet.sh", &(project.read("greet.sh") + "# checked\n"));
     project.commit("The same");
     assert_stays(&project, &run, 10, "changes nothing compared with the base");
+}
+
+// Interruptions
+
+/// What a run on a moving target goes through, and how it is told to begin.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Way {
+    /// The target moves during the first review, and nothing conflicts.
+    Merges,
+    /// Then, the implementer has to resolve a conflict.
+    Conflicts,
+    /// The target moves while a person decides, who then approves.
+    Approved,
+}
+
+/// Every turn can be repeated, and nothing depends on how often the target was told to move.
+fn moved_during(way: Way) -> Project {
+    let same = match way {
+        Way::Conflicts => "echo 'Hello, you' > messages/greeting.txt;",
+        _ => "",
+    };
+    let once = format!("[ -e other.txt ] || {{ {same} echo 1 > other.txt; {COMMIT} Other; }}");
+    let work = match way {
+        Way::Approved => PROGRAM,
+        _ => GREET,
+    };
+    let review = then(MOVE, PASS);
+    let stages: [(&str, &[&str]); 2] = match way {
+        Way::Approved => [("implement", &[work; 3]), ("review", &[PASS; 3])],
+        _ => [("implement", &[work; 3]), ("review", &[&*review; 3])],
+    };
+    let project = counted(&script(&stages));
+    let place = project.path("");
+    let how = format!("set -e; cd '{}'\n{once}\n", place.display());
+    std::fs::write(project.path("../move.sh"), how).unwrap();
+    project
+}
+
+/// Begins, and returns the arguments of the command that meets the moved target.
+fn begin(project: &Project, way: Way) -> Vec<String> {
+    let arguments = match way {
+        Way::Approved => {
+            let run = project.run(11);
+            project.write("other.txt", "1\n");
+            project.commit("Other");
+            let status = project.status(&run);
+            let point = status["decide_for"].as_str().unwrap();
+            ["decide", &run, "approve", "--for", point].join(" ")
+        }
+        _ => "run --input ../task.md".into(),
+    };
+    arguments.split(' ').map(String::from).collect()
+}
+
+/// Nothing was done twice, nothing that was committed is lost, and only what was examined was merged.
+fn assert_as_expected(project: &Project, run: &str, way: Way, expected: &[String]) {
+    let target = project.git(&["log", "main", "-1", "--format=%H", "--", "other.txt"]);
+    assert_eq!(completed(project, run), expected);
+    assert_launched_once(project);
+    let recorded = refreshes(project, run);
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0]["outcome"]["base"], target.as_str());
+    let status = project.status(run);
+    assert_eq!(status["counters"]["refreshes"], 1);
+    if way == Way::Approved {
+        // The answer was for something else, however often the program has read it.
+        assert_eq!(status["state"], "awaiting_human");
+        assert_eq!(project.main(), target);
+        project.decide(run, "approve", 0);
+    }
+    assert_merged(project, run, &target);
+    let place = |rest: &str| format!("refs/processfile/{run}/{rest}");
+    let names = |rest: &str| project.clone(&["for-each-ref", "--format=%(refname)", &place(rest)]);
+    let refreshed = place(&format!("refreshed-{target}"));
+    let refreshed = if way == Way::Conflicts {
+        ""
+    } else {
+        &refreshed
+    };
+    assert_eq!(names("refreshed-*"), refreshed);
+    assert_eq!(
+        names("kept"),
+        "",
+        "there was nothing that only a worktree had"
+    );
+    let store = Store::open(&project.home()).unwrap();
+    assert_eq!(store.inspect_artifacts().unwrap().flawed, []);
+}
+
+/// Kills the program at every point from the refresh on, and what recovers it as well. Everything before is the same without
+/// one, and killed at every point elsewhere.
+fn killed_at_every_point(way: Way) {
+    let start = || {
+        let project = moved_during(way);
+        let arguments = begin(&project, way);
+        (project, arguments)
+    };
+    let end = if way == Way::Approved { 11 } else { 0 };
+    let (project, arguments) = start();
+    let arguments: Vec<_> = arguments.iter().map(String::as_str).collect();
+    assert_eq!(project.cli(&arguments).code, end);
+    let run = project.latest().unwrap();
+    let expected = completed(&project, &run);
+    assert_as_expected(&project, &run, way, &expected);
+
+    let (project, arguments) = start();
+    let arguments: Vec<_> = arguments.iter().map(String::as_str).collect();
+    let text = project.crash(&arguments, "refresh-begun");
+    let first = text.rsplit_once("(#").unwrap().1.split(')').next().unwrap();
+    let (next, seen) = (
+        AtomicU32::new(first.parse().unwrap()),
+        std::sync::Mutex::new(String::new()),
+    );
+    each(0..6, |_| {
+        loop {
+            let point = next.fetch_add(1, Ordering::SeqCst);
+            let (project, arguments) = start();
+            let arguments: Vec<_> = arguments.iter().map(String::as_str).collect();
+            let mut command = project.command(&arguments);
+            let command = command.env("PROCESSFILE_FAULT", format!("#{point}"));
+            let output = command.output().unwrap();
+            if output.status.signal() != Some(9) {
+                assert_eq!(output.status.code(), Some(end));
+                return;
+            }
+            let run = project.latest().unwrap();
+            let again = [point % 5 + 1, point % 7 + 1, point % 3 + 1].map(|n| format!("#{n}"));
+            recover(&project, &run, &again[..point as usize % 4], end);
+            let killed = String::from_utf8(output.stderr).unwrap();
+            println!("{killed}");
+            assert_as_expected(&project, &run, way, &expected);
+            seen.lock().unwrap().push_str(&killed);
+        }
+    });
+    let seen = seen.into_inner().unwrap();
+    let mut points = vec![
+        "refresh-begun",
+        "refresh-resolved",
+        "refresh-fetched",
+        "refresh-recorded",
+    ];
+    points.extend(match way {
+        Way::Conflicts => ["work-kept", "work-moved"],
+        _ => ["refresh-committed", "refresh-kept"],
+    });
+    for point in points {
+        assert!(
+            seen.contains(&format!("killed at {point} ")),
+            "{point}: {seen}"
+        );
+    }
+}
+
+#[test]
+fn refresh_that_is_killed_at_any_point_happens_once() {
+    killed_at_every_point(Way::Merges);
+}
+
+#[test]
+fn conflict_that_is_killed_at_any_point_is_resolved_once() {
+    killed_at_every_point(Way::Conflicts);
+}
+
+#[test]
+fn approval_of_an_earlier_candidate_never_merges_whatever_is_killed() {
+    killed_at_every_point(Way::Approved);
+}
+
+/// A refresh that was cut off is not continued on a base that is no longer the latest.
+#[test]
+fn target_that_moves_on_during_an_interrupted_refresh_is_read_again() {
+    let points = [
+        "refresh-begun",
+        "refresh-resolved",
+        "refresh-fetched",
+        "refresh-committed",
+        "refresh-kept",
+    ];
+    each(points, |point| {
+        let project = moved_during(Way::Merges);
+        project.crash(&RUN, point);
+        let run = project.latest().unwrap();
+        assert_eq!(project.status(&run)["counters"]["refreshes"], 0);
+        project.write("more.txt", "2");
+        let target = project.commit("More");
+        assert_eq!(project.cli(&["resume", &run]).code, 0);
+        assert_merged(&project, &run, &target);
+        assert_eq!(refreshes(&project, &run).len(), 1);
+        assert_eq!(project.status(&run)["counters"]["refreshes"], 1);
+
+        // Or the target is where it was, and what was approved still is.
+        let project = moved_during(Way::Approved);
+        let arguments = begin(&project, Way::Approved);
+        let arguments: Vec<_> = arguments.iter().map(String::as_str).collect();
+        project.crash(&arguments, point);
+        let run = project.latest().unwrap();
+        project.git(&[
+            "reset",
+            "--quiet",
+            "--hard",
+            &format!("{}^", project.main()),
+        ]);
+        let base = project.main();
+        assert_eq!(project.cli(&["resume", &run]).code, 0);
+        assert_merged(&project, &run, &base);
+        assert_eq!(refreshes(&project, &run).len(), 0);
+    });
+}
+
+/// An implementer that is killed with its supervisor while it resolves a conflict.
+#[test]
+fn resolution_that_was_cut_off_is_continued() {
+    // After a commit of its own, or with a file that it has only just written.
+    for commit in [true, false] {
+        let wait = "run: touch \"$PROCESSFILE_HOME/../waits\"; sleep 60";
+        let resolve =
+            "run: echo 'Hello, all of you' > messages/greeting.txt; echo 1 > messages/note.txt";
+        let first = match commit {
+            true => format!("{resolve}\n    - commit: Resolve\n    - {wait}"),
+            false => format!("{resolve}\n    - {wait}"),
+        };
+        // The next one finds what the first has done, and only commits what is left.
+        let second = "run: grep -q 'all of you' messages/greeting.txt && test -e messages/note.txt && test -e other.txt\n    \
+             - run: git add --all && { test ! -e \"$(git rev-parse --git-path MERGE_HEAD)\" || git commit --quiet -m Resolve; }\n    \
+             - return: { summary: Resolved. }";
+        let moved = format!(
+            "[ -e other.txt ] || {{ echo 'Hello, you' > messages/greeting.txt; echo 1 > other.txt; {COMMIT} Other; }}"
+        );
+        let review = then(MOVE, PASS);
+        let stages: [(&str, &[&str]); 2] = [
+            ("implement", &[GREET, &first, second]),
+            ("review", &[&review]),
+        ];
+        let project = moving(&stages, &moved);
+        let mut engine = project.start(&RUN);
+        until("the implementer", || project.path("../waits").exists());
+        let run = project.latest().unwrap();
+        let earlier = project.status(&run)["candidate"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let attempt = project.status(&run)["under_way"]["attempt"].to_string();
+        let child = project
+            .home()
+            .join("runs")
+            .join(&run)
+            .join("attempts")
+            .join(&attempt);
+        let child = std::fs::read(child.join("implementer/child")).unwrap();
+        let child: Value = serde_json::from_slice(&child).unwrap();
+        for process in [engine.id().to_string(), child["supervisor"].to_string()] {
+            let kill = format!("kill -s KILL {process}");
+            let status = std::process::Command::new("sh")
+                .args(["-c", &kill])
+                .status();
+            assert!(status.unwrap().success());
+        }
+        engine.wait().unwrap();
+        let result = project.cli(&["resume", &run]);
+        assert_eq!(result.code, 0, "{}", result.text);
+        let target = project.git(&["rev-parse", "main^1"]);
+        let candidate = assert_merged(&project, &run, &target);
+        assert!(contains(&project, &candidate, &earlier));
+        assert_eq!(project.read("messages/note.txt"), "1\n");
+        let merges = [
+            "rev-list",
+            "--count",
+            "--merges",
+            &format!("{earlier}..{candidate}"),
+        ];
+        assert_eq!(project.git(&merges), "1");
+        assert_eq!(project.status(&run)["counters"]["interruptions"], 1);
+    }
+}
+
+/// A person cancels while the program is still merging the new base.
+#[test]
+fn run_that_is_cancelled_during_a_refresh_does_not_go_on() {
+    let project = moved_during(Way::Merges);
+    let mut engine = with_slow_git(&project, "merge-tree");
+    let run = project.latest().unwrap();
+    let before = project.status(&run);
+    let main = project.main();
+    project.decide(&run, "cancel", 0);
+    let_go(&project);
+    assert_eq!(engine.wait().unwrap().code(), Some(12));
+    let status = project.status(&run);
+    assert_eq!(status["state"], "stopped");
+    assert_eq!(status["candidate"], before["candidate"]);
+    assert_eq!(status["counters"]["refreshes"], 0);
+    assert_eq!(project.main(), main);
+    assert_eq!(completed(&project, &run), FIRST);
 }

@@ -21,7 +21,7 @@ pub fn point(name: &str) {
         false => REACHED.fetch_add(1, Ordering::SeqCst) + 1,
     };
     if wanted == name || wanted == format!("#{number}") {
-        eprintln!("killed at {name}");
+        eprintln!("killed at {name} (#{number})");
         let process = std::process::id().to_string();
         let _ = std::process::Command::new("kill")
             .args(["-s", "KILL", &process])
