@@ -2,7 +2,9 @@
 
 mod common;
 use common::*;
-use processfile::config::{Snapshot, WorkingCopy};
+use processfile::config::{self, Snapshot, WorkingCopy};
+use processfile::executor;
+use processfile::git::{self, Git};
 use processfile::model::*;
 use std::fs;
 use std::process::{Command, Output};
@@ -42,24 +44,69 @@ fn valid_definition_becomes_a_process() {
     );
 }
 
+/// The example is a complete definition of a project that has the files it names. Only its agents cannot run yet.
 #[test]
-fn documented_example_is_valid() {
-    let text = fs::read_to_string("docs/architecture.md").unwrap();
-    let example = text.split("```yaml").nth(1).unwrap();
-    let mut files = valid().with("Processfile.yaml", example.split("```").next().unwrap());
-    for name in [
-        "plan",
-        "check-plan",
-        "implement",
-        "review",
-        "challenge",
-        "arbitrate",
-    ] {
-        files = files.with(&format!(".processfile/{name}.md"), "Do it.");
+fn example_with_real_agents_is_valid() {
+    let example = fs::read_to_string("examples/rust-project/Processfile.yaml").unwrap();
+    let kept = [
+        ".processfile/arbitrate.md",
+        ".processfile/challenge.md",
+        ".processfile/check-plan.md",
+        ".processfile/implement.md",
+        ".processfile/plan.md",
+        ".processfile/review.md",
+        "Processfile.yaml",
+        "lint.sh",
+    ];
+    let mut files = Files(Default::default()).with("Cargo.toml", "[package]");
+    for path in kept {
+        files = files.with(path, "Some content.");
     }
-    files = files.with("Cargo.toml", "[package]");
-    let snapshot = Snapshot::resolve(&files).unwrap();
-    assert!(snapshot.config().unwrap().research);
+    let files = files.with("Processfile.yaml", &example);
+
+    // As a person would check it: committed to the target, with the program itself.
+    let directory = write(&files);
+    let user = Git::at(directory.path());
+    let author = [
+        "-c",
+        "user.name=Owner",
+        "-c",
+        "user.email=owner@localhost",
+        "-c",
+        "commit.gpgSign=false",
+    ];
+    for arguments in [
+        &["init", "--quiet", "--initial-branch=main"][..],
+        &["add", "--all"],
+        &[&author[..], &["commit", "--quiet", "-m", "Initial"]].concat(),
+    ] {
+        user.run(arguments).unwrap();
+    }
+    let output = processfile(&directory, &["validate"]);
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(0), "{error}");
+
+    let definition = git::definition(&user, Some("main")).unwrap();
+    let files_kept: Vec<_> = definition.snapshot.files().keys().collect();
+    assert_eq!(files_kept, kept);
+    // It says that these are the defaults.
+    assert_eq!(definition.config.limits, config::Limits::default());
+    let process = definition.snapshot.process("base", environment()).unwrap();
+    assert!(process.checks.values().all(|check| check.required));
+
+    // Every file that it names is needed.
+    for path in files.0.keys() {
+        let mut without = files.clone();
+        without.0.remove(path);
+        let problems = Snapshot::resolve(&without).unwrap_err();
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        let expected = format!("`{path}` does not exist");
+        assert_eq!(problems[0].message, expected);
+    }
+
+    // Valid does not mean that it can run here. This changes with the adapters of milestone 1b.
+    let unusable = executor::usable(&user, &definition).unwrap_err();
+    assert!(unusable.contains("runtimes.claude"), "{unusable}");
 }
 
 #[test]
@@ -245,7 +292,9 @@ fn only_what_a_change_affects_gets_another_digest() {
 fn write(files: &Files) -> tempfile::TempDir {
     let directory = tempfile::tempdir().unwrap();
     for (path, content) in &files.0 {
-        fs::write(directory.path().join(path), content).unwrap();
+        let path = directory.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
     }
     directory
 }
@@ -254,6 +303,7 @@ fn processfile(directory: &tempfile::TempDir, arguments: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_processfile"))
         .args(arguments)
         .current_dir(directory.path())
+        .env("PROCESSFILE_HOME", directory.path().join("state"))
         .output()
         .unwrap()
 }

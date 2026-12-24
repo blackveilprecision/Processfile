@@ -1,0 +1,51 @@
+# A process for a Rust project with two runtimes. It is valid, but cannot run before milestone 1b, which brings them.
+# docs/architecture.md says what the settings mean and what applies without them.
+# The prompts in .processfile/, lint.sh and Cargo.toml belong to the project and have to exist there.
+version: 1
+target: main
+research: true
+
+runtimes:
+  codex:  { type: codex }
+  claude: { type: claude-code }
+
+# Here, the other runtime checks each result.
+roles:
+  planner:      { runtime: claude, prompt: .processfile/plan.md, timeout: 30m }
+  plan_checker: { runtime: codex,  prompt: .processfile/check-plan.md }
+  implementer:  { runtime: codex,  prompt: .processfile/implement.md, timeout: 2h }
+  reviewer:     { runtime: claude, prompt: .processfile/review.md }
+  challenger:   { runtime: codex,  prompt: .processfile/challenge.md }
+  arbiter:      { runtime: claude, prompt: .processfile/arbitrate.md, timeout: 45m }
+
+checks:
+  unit:
+    command: cargo test
+    run_on: [post_implementation]
+    required: true
+    shared_files: [Cargo.toml]  # Part of the product, but it also decides what is tested
+  lint:
+    command: ./lint.sh
+    run_on: [pre_merge]
+    required: true
+    trusted_files: [lint.sh]    # Always the version of the base commit, never the candidate's
+
+# Which files are tests, by path or by content
+tests:
+  paths: ["tests/**"]
+  content: ['#\[(test|ignore)']
+
+review:
+  blocking_severity: high
+
+approval:
+  automatic_paths: ["docs/**"]
+  human_paths: ["migrations/**"]
+
+# These are defaults. There are more limits
+limits:
+  validation_repairs: 3
+  review_rejections: 2
+  replans: 2
+  stage_attempts: 40
+  feedback: 3

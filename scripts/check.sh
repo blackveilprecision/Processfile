@@ -9,4 +9,6 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --locked --all-features
 sh examples/greeting/demo.sh >/dev/null
+# Last, so that a warning is not lost in the output of the tests.
+sh scripts/word-budget.sh
 echo "All checks passed on $(uname -s)."

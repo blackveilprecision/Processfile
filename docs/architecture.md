@@ -29,29 +29,9 @@ One Rust executable, no daemon. `engine` and `policy` make every decision, witho
 
 ## 3. Configuration
 
-```yaml
-version: 1
-target: main
-research: true
-runtimes: { codex: { type: codex }, claude: { type: claude-code } }
-roles:
-  planner:      { runtime: claude, prompt: .processfile/plan.md, timeout: 30m }
-  plan_checker: { runtime: codex,  prompt: .processfile/check-plan.md }
-  implementer:  { runtime: codex,  prompt: .processfile/implement.md, timeout: 2h }
-  reviewer:     { runtime: claude, prompt: .processfile/review.md }
-  challenger:   { runtime: codex,  prompt: .processfile/challenge.md }
-  arbiter:      { runtime: claude, prompt: .processfile/arbitrate.md, timeout: 45m }
-checks:
-  unit: { command: cargo test, run_on: [post_implementation], required: true,
-          shared_files: [Cargo.toml] }
-  lint: { command: ./lint.sh, run_on: [pre_merge], required: true, trusted_files: [lint.sh] }
-tests:    { paths: ["tests/**"], content: ['#\[(test|ignore)'] }
-review:   { blocking_severity: high }
-approval: { automatic_paths: ["docs/**"], human_paths: ["migrations/**"] }
-limits:   { validation_repairs: 3, review_rejections: 2, replans: 2, stage_attempts: 40, feedback: 3 }
-```
+`Processfile.yaml` sets the format `version`, the `target` branch, named `runtimes` (`type: codex` or `claude-code`), the `runtime` and `prompt` of all `roles` (`planner`, `plan_checker`, `implementer`, `reviewer`, `challenger`, `arbiter`), and the `checks`, each with its `command`, `run_on` (§9) and whether it is `required`. Optional are `research`, `tests`, `review`, `approval`, `limits` (§4) and every `timeout`. The [example](../examples/rust-project/Processfile.yaml) shows them in use.
 
-Unknown or repeated settings are errors. Without `allow_no_required_checks`, at least one check must be required. Limits go to 100 (`stage_attempts` 1000), timeouts to 24h (default 30m).
+Unknown or repeated settings are errors. Without `allow_no_required_checks`, at least one check must be required. Limits go to 100 (`stage_attempts` 1000), timeouts to 24h (default 30m). `blocking_severity` is `high` by default, and `feedback`, the feedback items kept per attempt, 3.
 
 **Trusted resolution.** `Processfile.yaml` and every file it names come from the base commit, never a worktree, and are stored as an immutable snapshot. A person chooses the target, by checkout or `--target`; the definition there must name it too, and Git decides which names are valid. A check may list `trusted_files`, such as its script, which replace the candidate's copies while it runs.
 
@@ -134,11 +114,11 @@ Approval is automatic only if **every** changed path matches `automatic_paths` a
 
 **Invariant:** the target commit is an ancestor of the candidate, so the merged tree is the validated tree.
 
-**Refreshes are lazy.** The engine reads the target only before the final checks, before approval and in the merge, so many base changes lead to one refresh. It takes the new snapshot from the target alone, and merges the target into the candidate (needs Git 2.38) without moving a branch, so an interrupted refresh is repeated. Then all but plan and implementation repeat, and these only if the plan is rejected. The run records what changed in the process, what became stale, and why.
+**Refreshes are lazy.** The engine reads the target only before the final checks, before approval and in the merge, so many base changes lead to one refresh. It takes the new snapshot from the target alone, and merges the target into the candidate (needs Git 2.38) without moving a branch, so an interrupted refresh is repeated. Then all but plan and implementation repeat, and these only if the plan is rejected. The run records what changed in the process, what became stale, and why. If the target is back at the recorded base before a refresh is accepted, none is counted, and otherwise valid evidence and approval stay valid.
 
-**Conflicts** go to the implementer, as a merge begun in `work`, once the plan is accepted on the new base. The next candidate must contain both sides. What it drops is recorded, and lost tests assessed.
+**Conflicts** go to the implementer, as a merge begun in `work`, once the plan is accepted on the new base. The resolved candidate must descend from both the new base and the previous candidate. It may drop changes, but these are recorded, and lost tests assessed.
 
-**An unusable target** pauses the run, unchanged, until `resume` finds it usable: its definition is invalid or names another target, its history was rewritten, or it already has the whole change.
+**An unusable target** pauses the run unchanged, consuming no limit, until `resume` finds it usable: its definition is invalid or names another target or an unavailable runtime, its history was rewritten, or it already has the whole change.
 
 The **merge**:
 
