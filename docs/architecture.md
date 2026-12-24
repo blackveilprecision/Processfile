@@ -116,9 +116,9 @@ Approval is automatic only if **every** changed path matches `automatic_paths` a
 
 **Refreshes are lazy.** The engine reads the target only before the final checks, before approval and in the merge, so many base changes lead to one refresh. It takes the new snapshot from the target alone, and merges the target into the candidate (needs Git 2.38) without moving a branch, so an interrupted refresh is repeated. Then all but plan and implementation repeat, and these only if the plan is rejected. The run records what changed in the process, what became stale, and why. If the target is back at the recorded base before a refresh is accepted, none is counted, and otherwise valid evidence and approval stay valid.
 
-**Conflicts** go to the implementer, as a merge begun in `work`, once the plan is accepted on the new base. The resolved candidate must descend from both the new base and the previous candidate. It may drop changes, but these are recorded, and lost tests assessed.
+**Conflicts** go to the implementer, as a merge begun in `work`, once the plan is accepted on the new base. The resolved candidate must descend from both the new base and the previous candidate. It may discard changes from either side, but these must be recorded and exposed for review, including partial changes within a file. Lost validation must be assessed.
 
-**An unusable target** pauses the run unchanged, consuming no limit, until `resume` finds it usable: its definition is invalid or names another target or an unavailable runtime, its history was rewritten, or it already has the whole change.
+**An unusable target** pauses the run unchanged, consuming no limit, until `resume` finds it usable: its definition is invalid or names another target or an unavailable runtime, its history was rewritten, it uses unsupported repository features (§12), or it already has the whole change.
 
 The **merge**:
 

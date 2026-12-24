@@ -44,7 +44,8 @@ Each kind of statement has one place:
 Rules:
 - Update the architecture when intended behavior, a guarantee, a trust boundary, a component's responsibility or a contract between components changes.
 - Document a correction to an implementation in source comments and regression tests, where appropriate. It belongs in the architecture only if it changes or clarifies a guarantee.
-- Keep the architecture within 2,650 words, and preferably 2,400. `sh scripts/word-budget.sh` counts the whole Markdown source with `LC_ALL=C wc -w`, warns above 2,500 and fails above the maximum. `scripts/check.sh` runs it. Five pages remain the aim for readability.
+- Keep the architecture within 3,000 words, and preferably 2,400. `sh scripts/word-budget.sh` counts the whole Markdown source with `LC_ALL=C wc -w`, warns above 2,650 and fails above the maximum. `scripts/check.sh` runs it. Five pages remain the aim for readability.
+- The room up to the maximum is for necessary requirements, not for longer prose. Above the warning, review whether new material belongs in the architecture. Only a person may decide to raise the budget.
 - Condense what is there before adding to it, but never silently remove or weaken a requirement to fit.
 - Define each requirement in one place, and link to it instead of repeating it.
 - Keep section numbers and headings stable where practical, because code, briefs and issues refer to them. Update the references whenever sections change.

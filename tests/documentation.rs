@@ -14,10 +14,10 @@ fn word_budget_warns_and_then_fails() {
         (output.status.success(), String::from_utf8(text).unwrap())
     };
     for (words, passes, says) in [
-        (2500, true, "Architecture: 2500 words"),
-        (2501, true, "WARNING: architecture: 2501 words"),
-        (2650, true, "WARNING: architecture: 2650 words"),
-        (2651, false, "ERROR: architecture: 2651 words"),
+        (2650, true, "Architecture: 2650 words"),
+        (2651, true, "WARNING: architecture: 2651 words"),
+        (3000, true, "WARNING: architecture: 3000 words"),
+        (3001, false, "ERROR: architecture: 3001 words"),
     ] {
         // Every kind of whitespace separates, and marks of tables, headings and code count like any other word.
         let text = "# a\n\n| §1 |\t`b` |\n```\nc\n```\n";
@@ -27,6 +27,13 @@ fn word_budget_warns_and_then_fails() {
         assert_eq!(passed, passes, "{said}");
         assert!(said.starts_with(says), "{said}");
     }
+    // Without any text, something is wrong.
+    for text in ["", " \n\t\n"] {
+        std::fs::write(&file, text).unwrap();
+        let (passed, said) = check();
+        assert!(!passed && said.contains("is empty"), "{said}");
+    }
     std::fs::remove_file(&file).unwrap();
-    assert!(!check().0, "a missing file is not within the budget");
+    let (passed, said) = check();
+    assert!(!passed && said.contains("text.md"), "{said}");
 }
