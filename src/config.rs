@@ -12,14 +12,14 @@ use std::path::{Path, PathBuf};
 pub const FILE: &str = "Processfile.yaml";
 const VERSION: u32 = 1;
 /// The largest file that a process definition may name.
-const MAX_BYTES: usize = 1024 * 1024;
+pub const MAX_BYTES: usize = 1024 * 1024;
 const MAX_SECONDS: u32 = 24 * 60 * 60;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub version: u32,
-    /// The branch that candidates are merged into.
+    /// The branch that candidates are merged into. Whether it is a valid name is up to Git (see `git::define`).
     pub target: String,
     #[serde(default)]
     pub research: bool,
@@ -27,6 +27,10 @@ pub struct Config {
     pub roles: Roles,
     #[serde(default)]
     pub checks: BTreeMap<String, Check>,
+    /// Without a required check, nothing but opinions stands between a candidate and the target. This has to be wanted,
+    /// and a person then approves every merge.
+    #[serde(default)]
+    pub allow_no_required_checks: bool,
     #[serde(default)]
     pub tests: Tests,
     #[serde(default)]
@@ -42,6 +46,9 @@ pub struct Config {
 pub struct Runtime {
     #[serde(rename = "type")]
     pub kind: RuntimeKind,
+    /// What the mock runtime does. Other runtimes have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,6 +56,8 @@ pub struct Runtime {
 pub enum RuntimeKind {
     Codex,
     ClaudeCode,
+    /// Follows a script. For tests and demonstrations.
+    Mock,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -256,6 +265,8 @@ impl fmt::Display for Problem {
     }
 }
 
+impl std::error::Error for Problem {}
+
 /// The files of one revision. A run only ever uses a trusted one, the base commit.
 pub trait Source {
     /// Returns `None` if there is no such file.
@@ -308,6 +319,11 @@ impl Snapshot {
         for (name, role) in config.roles.all() {
             reader.keep(&format!("roles.{name}.prompt"), &role.prompt);
         }
+        for (name, runtime) in &config.runtimes {
+            if let Some(script) = &runtime.script {
+                reader.keep(&format!("runtimes.{name}.script"), script);
+            }
+        }
         for (name, check) in &config.checks {
             for path in &check.trusted_files {
                 reader.keep(&format!("checks.{name}.trusted_files"), path);
@@ -337,7 +353,8 @@ impl Snapshot {
         parse(self.file(FILE))
     }
 
-    fn file(&self, path: &str) -> &str {
+    /// The content of a file that the snapshot keeps.
+    pub fn file(&self, path: &str) -> &str {
         self.files.get(path).map_or("", String::as_str)
     }
 
@@ -347,7 +364,10 @@ impl Snapshot {
         // Timeouts are left out: a stage that ended in time is not affected by them.
         let role = |name: &str, role: &Role| {
             let runtime = config.runtimes.get(&role.runtime);
-            Digest::of(&(name, self.file(&role.prompt), runtime, artifact::VERSION))
+            let script = runtime.and_then(|r| r.script.as_deref());
+            let script = script.map(|path| self.file(path));
+            let prompt = self.file(&role.prompt);
+            Digest::of(&(name, prompt, runtime, script, artifact::VERSION))
         };
         let checks = config.checks.iter().map(|(name, check)| {
             let trusted: Vec<_> = check
@@ -475,11 +495,16 @@ impl Config {
     fn problems(&self) -> Vec<Problem> {
         let mut problems = Vec::new();
         let mut problem = |at: String, message: String| problems.push(Problem { at, message });
-        if !is_branch(&self.target) {
-            problem(
-                "target".into(),
-                format!("`{}` is not a branch name", self.target),
-            );
+        if !self.allow_no_required_checks && !self.checks.values().any(|c| c.required) {
+            let message = "no check is required, so nothing would have to validate a candidate. Set \
+                           `allow_no_required_checks: true` if that is intended; a person then approves every merge";
+            problem("checks".into(), message.into());
+        }
+        for (name, runtime) in &self.runtimes {
+            if (runtime.kind == RuntimeKind::Mock) != runtime.script.is_some() {
+                let message = "is needed for the type `mock`, and only there";
+                problem(format!("runtimes.{name}.script"), message.into());
+            }
         }
         for (section, names) in [
             ("runtimes", self.runtimes.keys().collect::<Vec<_>>()),
@@ -521,7 +546,7 @@ impl Config {
             ("approval.human_paths", &self.approval.human_paths),
         ] {
             for pattern in patterns {
-                if let Err(e) = globset::Glob::new(pattern) {
+                if let Err(e) = glob(pattern) {
                     problem(at.into(), e.to_string());
                 } else if pattern.is_empty() {
                     problem(at.into(), "a pattern is empty".into());
@@ -529,7 +554,7 @@ impl Config {
             }
         }
         for pattern in &self.tests.content {
-            if let Err(e) = regex::Regex::new(pattern) {
+            if let Err(e) = regex::bytes::Regex::new(pattern) {
                 problem("tests.content".into(), e.to_string());
             }
         }
@@ -550,19 +575,12 @@ fn is_name(name: &str) -> bool {
     (1..=64).contains(&name.len()) && name.bytes().all(allowed)
 }
 
-/// The rules of `git check-ref-format --branch`.
-fn is_branch(name: &str) -> bool {
-    let forbidden = |c: char| c.is_control() || " ~^:?*[\\".contains(c);
-    !name.is_empty()
-        && name != "@"
-        && !name.starts_with('-')
-        && !name.ends_with('.')
-        && !name.contains(forbidden)
-        && !name.contains("..")
-        && !name.contains("@{")
-        && name
-            .split('/')
-            .all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"))
+/// As in Git, `*` stays within a directory and `**` does not.
+pub fn glob(pattern: &str) -> Result<globset::GlobMatcher, globset::Error> {
+    let glob = globset::GlobBuilder::new(pattern)
+        .literal_separator(true)
+        .build()?;
+    Ok(glob.compile_matcher())
 }
 
 /// Paths are written as Git writes them, relative to the root of the repository.

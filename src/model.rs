@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Read};
 
 /// A digest of content. Run, attempt, time and identifiers are never part of the content (§1).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -14,12 +15,28 @@ impl Digest {
     }
 
     pub fn of_bytes(bytes: &[u8]) -> Self {
-        Digest(
-            Sha256::digest(bytes)
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect(),
-        )
+        Self::finish(Sha256::new_with_prefix(bytes))
+    }
+
+    /// The digest of something that may be large, and its length.
+    pub fn of_reader(mut reader: impl Read) -> io::Result<(u64, Self)> {
+        let (mut hash, mut length) = (Sha256::new(), 0);
+        let mut buffer = vec![0; 64 * 1024];
+        loop {
+            match reader.read(&mut buffer) {
+                Ok(0) => return Ok((length, Self::finish(hash))),
+                Ok(count) => {
+                    hash.update(&buffer[..count]);
+                    length += count as u64;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn finish(hash: Sha256) -> Self {
+        Digest(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
     }
 
     /// Reads back what `as_str` returned.
@@ -64,6 +81,18 @@ impl Stage {
         Stage::Approve,
         Stage::Merge,
     ];
+
+    /// The name in the documentation, in scripts and on the command line, such as `check_plan`.
+    pub fn name(self) -> String {
+        let mut name = String::new();
+        for letter in format!("{self:?}").chars() {
+            if letter.is_ascii_uppercase() && !name.is_empty() {
+                name.push('_');
+            }
+            name.push(letter.to_ascii_lowercase());
+        }
+        name
+    }
 }
 
 /// The trusted snapshot, as far as decisions depend on it. It always comes from the base commit.

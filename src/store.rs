@@ -21,9 +21,13 @@ use std::{collections::BTreeSet, fmt};
 /// Marks the database as ours ("PrFi").
 const APPLICATION: i32 = 0x5072_4669;
 /// The version of the stored form of `Run`. Raise it with every change that older state cannot be read with.
-const STATE_VERSION: u32 = 1;
+const STATE_VERSION: u32 = 2;
 /// The schema, one step per version. Steps are only ever added.
-const MIGRATIONS: [&str; 1] = [include_str!("schema.sql")];
+const MIGRATIONS: [&str; 2] = [
+    include_str!("schema.sql"),
+    // The Git repository that the run works for. Simulated runs have none.
+    "ALTER TABLE runs ADD COLUMN repository TEXT;",
+];
 
 pub struct Store {
     db: Connection,
@@ -39,7 +43,8 @@ pub struct Delivery {
     /// Chosen by the sender, and never used for anything else. Repeating a delivery with the same identifier is safe.
     pub id: String,
     pub event: Event,
-    /// The complete result, if the event reports one.
+    /// The complete result. Every completed attempt has one, whether an agent, a check or a merge. Nothing else does:
+    /// an attempt that failed has no result, and what the engine or a person decides is in the event and its decisions.
     pub output: Option<Output>,
 }
 
@@ -52,7 +57,7 @@ pub struct Applied {
 }
 
 /// An entry of a run's history.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Recorded {
     pub sequence: u32,
     pub id: String,
@@ -98,6 +103,8 @@ pub enum Error {
     OtherProcess,
     /// The output does not belong to the event.
     OtherOutput,
+    /// An attempt was reported as completed without its output.
+    NoOutput,
     Artifact(Digest, Flaw),
     /// Recorded by other rules, so that this program cannot repeat the decisions.
     OtherRules {
@@ -132,6 +139,7 @@ impl fmt::Display for Error {
             Self::NoSuchRun(id) => write!(f, "there is no run `{id}`"),
             Self::NoSuchSnapshot(id) => write!(f, "there is no snapshot {}", id.as_str()),
             Self::OtherProcess => write!(f, "the process does not follow from its snapshot"),
+            Self::NoOutput => write!(f, "a completed attempt needs its complete output"),
             Self::OtherOutput => write!(f, "the output does not belong to the event"),
             Self::Artifact(id, flaw) => write!(f, "artifact {} is {flaw:?}", id.as_str()),
             Self::OtherRules { sequence, rules } => write!(
@@ -221,7 +229,13 @@ impl Store {
 
     // Runs
 
-    pub fn create(&mut self, run: &str, task: &str, process: Process) -> Result<Run, Error> {
+    pub fn create(
+        &mut self,
+        run: &str,
+        task: &str,
+        process: Process,
+        repository: Option<&str>,
+    ) -> Result<Run, Error> {
         let artifact = Artifact {
             version: artifact::VERSION,
             run: run.into(),
@@ -242,8 +256,9 @@ impl Store {
         }
         check_process(&tx, &process)?;
         tx.execute(
-            "INSERT INTO runs (id, state_version, sequence, state) VALUES (?1, ?2, 1, ?3)",
-            params![run, STATE_VERSION, json(&state)],
+            "INSERT INTO runs (id, state_version, sequence, state, repository)
+             VALUES (?1, ?2, 1, ?3, ?4)",
+            params![run, STATE_VERSION, json(&state), repository],
         )?;
         let entry = Entry::Created {
             task: artifact.0.clone(),
@@ -253,6 +268,23 @@ impl Store {
         record(&tx, 1, &id, &entry, Some(&artifact), None, &state)?;
         tx.commit()?;
         Ok(state)
+    }
+
+    /// All runs, the latest first, with the repository of each.
+    pub fn runs(&self) -> Result<Vec<(String, Option<String>)>, Error> {
+        let mut query = self
+            .db
+            .prepare("SELECT id, repository FROM runs ORDER BY rowid DESC")?;
+        let runs = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(runs.collect::<Result<_, _>>()?)
+    }
+
+    /// A run with its repository, and the number of its last event.
+    pub fn open_run(&self, run: &str) -> Result<(Run, Option<String>, u32), Error> {
+        let (state, sequence) = read_run(&self.db, run)?;
+        let repository = "SELECT repository FROM runs WHERE id = ?1";
+        let repository = self.db.query_row(repository, [run], |row| row.get(0))?;
+        Ok((state, repository, sequence))
     }
 
     pub fn load(&self, run: &str) -> Result<Run, Error> {
@@ -294,11 +326,11 @@ impl Store {
             Some((_, false)) => return Err(Error::IdReused(delivery.id.clone())),
             None => {}
         }
+        // A run is only continued by the rules that it was decided by so far. It can still be read.
+        check_rules(&tx, run, last)?;
         let mut after = before.clone();
         after.apply(run, delivery.event.clone())?;
-        if let Some(output) = &delivery.output {
-            check_output(&before, &delivery.event, output)?;
-        }
+        check_output(&before, &delivery.event, delivery.output.as_ref())?;
         if let Event::Refreshed { process, .. } = &delivery.event {
             check_process(&tx, process)?;
         }
@@ -366,6 +398,8 @@ impl Store {
     /// Repeats all decisions of a run and compares the result with the stored state. This is only possible with the
     /// rules that made them. What other rules would have decided is a different question, which this does not answer.
     pub fn replay(&self, run: &str) -> Result<Run, Error> {
+        // Events that others add meanwhile are not seen, neither in the history nor in the state.
+        let _snapshot = self.db.unchecked_transaction()?;
         let mut replayed: Option<Run> = None;
         for recorded in self.history(run)? {
             if recorded.rules != engine::RULES {
@@ -376,10 +410,7 @@ impl Store {
             }
             match (recorded.entry, &mut replayed) {
                 (Entry::Created { task, process }, None) => {
-                    let Body::Task(text) = self.artifact(&task)?.body else {
-                        return Err(Error::Damaged("the task is something else".into()));
-                    };
-                    replayed = Some(Run::new(run, &text, *process));
+                    replayed = Some(Run::new(run, &self.read_task(&task)?, *process));
                 }
                 (Entry::Event(event), Some(replayed)) => {
                     replayed.apply(run, event).map_err(|_| Error::Diverged)?;
@@ -392,6 +423,21 @@ impl Store {
             return Err(Error::Diverged);
         }
         Ok(replayed)
+    }
+
+    /// The task as it was given.
+    pub fn task(&self, run: &str) -> Result<String, Error> {
+        match self.history(run)?.into_iter().next().map(|r| r.entry) {
+            Some(Entry::Created { task, .. }) => self.read_task(&task),
+            _ => Err(Error::Damaged("the history has no beginning".into())),
+        }
+    }
+
+    fn read_task(&self, digest: &Digest) -> Result<String, Error> {
+        match self.artifact(digest)?.body {
+            Body::Task(text) => Ok(text),
+            Body::Output(_) => Err(Error::Damaged("the task is something else".into())),
+        }
     }
 
     // Artifacts
@@ -517,14 +563,29 @@ fn check_process(db: &Connection, process: &Process) -> Result<(), Error> {
     Ok(())
 }
 
-/// The output says what the event says, about the attempt that is under way.
-fn check_output(run: &Run, event: &Event, output: &Output) -> Result<(), Error> {
-    let Event::Finished {
-        end: End::Completed { result, flags },
-        ..
-    } = event
-    else {
-        return Err(Error::OtherOutput);
+fn check_rules(db: &Connection, run: &str, sequence: u32) -> Result<(), Error> {
+    let rules = "SELECT rules FROM events WHERE run = ?1 AND sequence = ?2";
+    let rules = db.query_row(rules, params![run, sequence], |row| row.get(0))?;
+    if rules != engine::RULES {
+        return Err(Error::OtherRules { sequence, rules });
+    }
+    Ok(())
+}
+
+/// A completed attempt has an output that says what the event says. Other events have none.
+fn check_output(run: &Run, event: &Event, output: Option<&Output>) -> Result<(), Error> {
+    let completed = match event {
+        Event::Finished {
+            end: End::Completed { result, flags },
+            ..
+        } => Some((result, flags)),
+        _ => None,
+    };
+    let ((result, flags), output) = match (completed, output) {
+        (Some(completed), Some(output)) => (completed, output),
+        (None, None) => return Ok(()),
+        (Some(_), None) => return Err(Error::NoOutput),
+        (None, Some(_)) => return Err(Error::OtherOutput),
     };
     let process = run.process();
     let same = run.under_way() == Some(&output.work)

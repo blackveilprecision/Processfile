@@ -134,7 +134,7 @@ impl Mirror {
         let mut store = open(directory.path()).unwrap();
         store.save_snapshot(snapshot).unwrap();
         let process = snapshot.process(base, environment()).unwrap();
-        let created = store.create(run, "task", process).unwrap();
+        let created = store.create(run, "task", process, None).unwrap();
         let mirror = Mirror {
             directory,
             store,
@@ -171,6 +171,9 @@ impl Mirror {
                 result: result.clone(),
                 flags: flags.clone(),
                 notes: notes(self.sent),
+                summary: None,
+                executions: Vec::new(),
+                merge: None,
             }),
             _ => None,
         };
@@ -502,6 +505,11 @@ impl Sim {
         work
     }
 
+    pub fn start_and_keep(&mut self, stage: Stage) -> Run {
+        self.start(stage);
+        self.run.clone()
+    }
+
     pub fn decide(&mut self, action: Action) -> Result<(), Refused> {
         self.apply(self.decision(action))
     }
@@ -509,15 +517,14 @@ impl Sim {
     /// A decision on what the run shows now.
     pub fn decision(&self, action: Action) -> Event {
         Event::Decided {
-            revision: self.run.revision(),
-            evidence: self.run.evidence_id(),
+            at: self.run.decision_point(),
             action,
         }
     }
 
     pub fn resume(&mut self) -> Result<(), Refused> {
-        let revision = self.run.revision();
-        self.apply(Event::Resumed { revision })
+        let at = self.run.decision_point();
+        self.apply(Event::Resumed { at })
     }
 
     pub fn wait(&self) -> &Wait {

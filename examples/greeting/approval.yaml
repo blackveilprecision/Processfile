@@ -1,0 +1,47 @@
+# Changes the program, which needs a person. The reviewer is wrong about something, and the challenger refutes it.
+plan:
+  - - return:
+        result:
+          Plan:
+            content: Let greet.sh accept a name, and add a test.
+            assumptions: []
+check_plan:
+  - - return: { result: { CheckPlan: [] } }
+implement:
+  - - write:
+        path: greet.sh
+        content: |
+          #!/bin/sh
+          if [ -n "$1" ]; then
+              printf 'Hello, %s\n' "$1"
+          else
+              cat messages/greeting.txt
+          fi
+    - write:
+        path: tests/name.sh
+        content: |
+          test "$(sh greet.sh 'Ada Lovelace')" = 'Hello, Ada Lovelace'
+    - commit: Greet by name
+    - return: { summary: greet.sh accepts a name. A test covers a name with a space. }
+review:
+  - - return:
+        result:
+          Review:
+            findings:
+              - { kind: Ordinary, severity: High, summary: A name with a space is cut off. }
+            assessments: { tests/name.sh: Sound }
+            rechecks: {}
+challenge:
+  - - return:
+        result:
+          Challenge:
+            "1":
+              conclusion: Refuted
+              evidence:
+                - File: { path: greet.sh, lines: [3, 3] }
+                - Text: The argument is quoted, and tests/name.sh passes with a space.
+        notes:
+          feedback:
+            - category: tooling
+              observation: A shell linter would have settled this finding.
+              evidence: []

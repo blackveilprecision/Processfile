@@ -493,11 +493,8 @@ impl Walk {
     }
 
     fn decide(&mut self, action: Action) -> Result<(), Refused> {
-        self.apply(Event::Decided {
-            revision: self.run.revision(),
-            evidence: self.run.evidence_id(),
-            action,
-        })
+        let at = self.run.decision_point();
+        self.apply(Event::Decided { at, action })
     }
 
     /// Delivers an event that must be refused.
@@ -539,12 +536,16 @@ impl Walk {
             }
             5 => {
                 let evidence = Digest::of("earlier evidence");
-                let event = Event::Decided {
-                    revision: self.run.revision(),
-                    evidence,
-                    action: self.random.action(),
-                };
-                ("outdated decision", event)
+                // Something else than what the run waits for now, or another run that waits for the same.
+                let mut at = self.run.decision_point();
+                match self.random.below(4) {
+                    0 => at.evidence = evidence,
+                    1 => at.revision += 1,
+                    2 => at.status = Status::Stopped,
+                    _ => at.run = "other".into(),
+                }
+                let action = self.random.action();
+                ("outdated decision", Event::Decided { at, action })
             }
             _ => {
                 if self.events.is_empty() {
@@ -651,8 +652,8 @@ impl Walk {
             Next::Wait => match self.run.status().clone() {
                 Status::Paused { .. } => {
                     self.count("paused");
-                    let revision = self.run.revision();
-                    Event::Resumed { revision }
+                    let at = self.run.decision_point();
+                    Event::Resumed { at }
                 }
                 Status::AwaitingHuman(wait) => {
                     self.count(match wait {
@@ -673,8 +674,7 @@ impl Walk {
                         return None;
                     }
                     Event::Decided {
-                        revision: self.run.revision(),
-                        evidence: self.run.evidence_id(),
+                        at: self.run.decision_point(),
                         action: Action::Approve,
                     }
                 }

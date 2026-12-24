@@ -31,7 +31,7 @@ pub enum Input {
 
 /// The version of the decision rules. Raise it with every change that could make recorded events lead to other decisions,
 /// so that a run is only replayed by the rules that it was decided by.
-pub const RULES: u32 = 1;
+pub const RULES: u32 = 2;
 
 pub type Inputs = BTreeMap<Input, Digest>;
 
@@ -260,16 +260,33 @@ pub enum Event {
         attempt: u32,
         found: MergeFound,
     },
-    /// Answers the pause that `Run::revision` numbered.
+    /// Continues a paused run.
     Resumed {
-        revision: u32,
+        at: DecisionPoint,
     },
-    /// A person's decision, made in view of this evidence and as an answer to the wait with this revision.
+    /// A person's decision.
     Decided {
-        revision: u32,
-        evidence: Digest,
+        at: DecisionPoint,
         action: Action,
     },
+}
+
+/// What a person saw when they gave a command. The command is accepted for exactly this and nothing else: not for another
+/// run that is in the same situation, and not for a later wait in view of the same evidence.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecisionPoint {
+    pub run: String,
+    pub revision: u32,
+    pub evidence: Digest,
+    /// What the run was waiting for.
+    pub status: Status,
+}
+
+impl DecisionPoint {
+    /// A short form for people to copy.
+    pub fn id(&self) -> String {
+        Digest::of(self).as_str()[..12].into()
+    }
 }
 
 /// What the target shows about a merge attempt whose outcome was not reported.
@@ -503,6 +520,16 @@ impl Run {
         self.revision
     }
 
+    /// What a command has to name to be accepted now.
+    pub fn decision_point(&self) -> DecisionPoint {
+        DecisionPoint {
+            run: self.id.clone(),
+            revision: self.revision,
+            evidence: self.evidence_id(),
+            status: self.status.clone(),
+        }
+    }
+
     /// The attempt that was started and has not been reported as ended.
     pub fn under_way(&self) -> Option<&Work> {
         self.under_way.as_ref()
@@ -634,10 +661,8 @@ impl Run {
                 self.new_plan_dispute();
             }
             Event::MergeChecked { attempt, found } => self.merge_checked(attempt, found)?,
-            Event::Resumed { revision } => {
-                if revision != self.revision {
-                    return Err(Refused::Answered);
-                }
+            Event::Resumed { at } => {
+                self.check_point(&at)?;
                 let Status::Paused { stage, .. } = self.status else {
                     return Err(Refused::NotApplicable);
                 };
@@ -647,11 +672,7 @@ impl Run {
                 self.counters.failures_in_a_row = 0;
                 self.status = Status::Running;
             }
-            Event::Decided {
-                revision,
-                evidence,
-                action,
-            } => self.decide(revision, &evidence, action)?,
+            Event::Decided { at, action } => self.decide(&at, action)?,
         }
         self.advance();
         // Nothing but a command is accepted while the run waits, so a run that waits now has only just begun to.
@@ -1082,13 +1103,20 @@ impl Run {
 
     // Human decisions
 
-    fn decide(&mut self, revision: u32, evidence: &Digest, action: Action) -> Result<(), Refused> {
-        if *evidence != self.evidence_id() {
-            return Err(Refused::Stale);
+    fn check_point(&self, at: &DecisionPoint) -> Result<(), Refused> {
+        if at.run != self.id {
+            Err(Refused::WrongRun)
+        } else if at.evidence != self.evidence_id() {
+            Err(Refused::Stale)
+        } else if *at != self.decision_point() {
+            Err(Refused::Answered)
+        } else {
+            Ok(())
         }
-        if revision != self.revision {
-            return Err(Refused::Answered);
-        }
+    }
+
+    fn decide(&mut self, at: &DecisionPoint, action: Action) -> Result<(), Refused> {
+        self.check_point(at)?;
         if self.cancelled && !matches!(action, Action::Cancel | Action::Retry) {
             return Err(Refused::NotApplicable);
         }
@@ -1487,6 +1515,9 @@ impl Run {
         reasons.extend(self.findings.iter().filter_map(|(id, tracked)| {
             policy::finding_reason(*id, tracked.finding.kind, tracked.disposition)
         }));
+        if !self.process.checks.values().any(|check| check.required) {
+            reasons.insert(ApprovalReason::NoRequiredChecks);
+        }
         let plan = Subject::Plan(self.plan_digest());
         if self
             .decisions

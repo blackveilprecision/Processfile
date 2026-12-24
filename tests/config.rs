@@ -90,10 +90,11 @@ fn mistakes_are_refused_and_explained() {
         ("  replans: 2", "  replan: 2", "unknown field `replan`"),
         ("required: true", "requird: true", "unknown field `requird`"),
         (
-            "target: main",
-            "target: -f",
-            "target: `-f` is not a branch name",
+            "type: codex",
+            "type: codex, script: plan.md",
+            "runtimes.a.script: is needed for the type `mock`, and only there",
         ),
+        ("type: codex", "type: mock", "runtimes.a.script: is needed"),
         ("type: codex", "type: other", "unknown variant `other`"),
         (
             "runtime: a",
@@ -288,13 +289,12 @@ fn validate_checks_the_working_copy() {
 
 #[test]
 fn validate_does_not_pass_off_the_working_copy_as_the_target() {
+    // There is no target outside of a repository, however good the files are.
     let output = processfile(&write(&valid()), &["validate"]);
     assert_eq!(output.status.code(), Some(2));
-    assert!(
-        String::from_utf8(output.stderr)
-            .unwrap()
-            .contains("--worktree")
-    );
+    assert!(output.stdout.is_empty());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("not a git repository"), "{error}");
 }
 
 #[cfg(unix)]

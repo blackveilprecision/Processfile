@@ -93,6 +93,8 @@ pub enum ApprovalReason {
     ProvisionallyAllowed(FindingId),
     /// A provisional decision about the plan whose consequences outlast reverting the code.
     LastingConsequences,
+    /// The process explicitly allows candidates that no required check has validated.
+    NoRequiredChecks,
 }
 
 pub fn finding_reason(

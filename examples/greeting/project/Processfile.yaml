@@ -1,0 +1,16 @@
+version: 1
+target: main
+runtimes: { mock: { type: mock, script: .processfile/mock.yaml } }
+roles:
+  planner:      { runtime: mock, prompt: .processfile/prompt.md, timeout: 1m }
+  plan_checker: { runtime: mock, prompt: .processfile/prompt.md, timeout: 1m }
+  implementer:  { runtime: mock, prompt: .processfile/prompt.md, timeout: 1m }
+  reviewer:     { runtime: mock, prompt: .processfile/prompt.md, timeout: 1m }
+  challenger:   { runtime: mock, prompt: .processfile/prompt.md, timeout: 1m }
+  arbiter:      { runtime: mock, prompt: .processfile/prompt.md, timeout: 1m }
+checks:
+  behavior: { command: sh test.sh, run_on: [post_implementation], required: true, timeout: 1m,
+              trusted_files: [test.sh] }
+  syntax:   { command: sh -n greet.sh, run_on: [pre_merge], required: true, timeout: 1m }
+tests:    { paths: ["tests/**"] }
+approval: { automatic_paths: ["messages/**"] }

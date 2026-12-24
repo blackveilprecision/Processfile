@@ -97,13 +97,12 @@ fn repeated_review_is_a_full_review_and_keeps_independent_evidence() {
     let mut sim = Sim::new();
     sim.returns(Implement, needing_approval("c"));
     sim.drive();
-    let approval_for = sim.run.evidence_id();
+    let approval_for = sim.run.decision_point();
     sim.decide(Action::Repeat(Review, "look again".into()))
         .unwrap();
     // A second person, who decided on the same evidence at the same time, is refused.
     let second = Event::Decided {
-        revision: sim.run.revision(),
-        evidence: approval_for.clone(),
+        at: approval_for.clone(),
         action: Action::Fix("me too".into()),
     };
     assert_eq!(sim.apply(second), Err(Refused::Stale));
@@ -115,8 +114,7 @@ fn repeated_review_is_a_full_review_and_keeps_independent_evidence() {
     assert_eq!(sim.run.validity(PreMerge), Validity::Valid);
     // Approving what was shown before the repetition is refused, although the candidate is the same.
     let old = Event::Decided {
-        revision: sim.run.revision(),
-        evidence: approval_for,
+        at: approval_for,
         action: Action::Approve,
     };
     assert_eq!(sim.apply(old), Err(Refused::Stale));
@@ -694,10 +692,10 @@ fn late_copy_of_a_command_does_nothing() {
         sim.then(Plan, End::Incomplete("malformed".into()));
     }
     sim.drive();
-    let revision = sim.run.revision();
-    sim.apply(Event::Resumed { revision }).unwrap();
+    let at = sim.run.decision_point();
+    sim.apply(Event::Resumed { at: at.clone() }).unwrap();
     sim.drive();
-    refused(&mut sim, Event::Resumed { revision }, Refused::Answered);
+    refused(&mut sim, Event::Resumed { at }, Refused::Answered);
     sim.resume().unwrap();
 }
 

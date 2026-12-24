@@ -25,12 +25,12 @@ We accept occasional rework in exchange for progress, but never failed validatio
 - **Explicit and deterministic.** The same recorded inputs lead to the same decision, and the engine can explain it.
 - **Software checks what software can.** Prefer deterministic verification wherever a reliable executable rule exists. Use agent judgment for interpretation, investigation and tradeoffs, and never trade correctness for determinism.
 - **Evidence over assertion.** A finished stage is not a passing one. Missing or malformed evidence never counts as success.
-- **The candidate never writes its own rules.** Process definitions come from the trusted base revision.
+- **The candidate never writes its own rules.** Definitions come from the trusted base revision.
 - **Protect the user's work.** Nothing uncommitted is discarded, and no work is lost by replanning or interruption.
 - **Recoverable.** Every run can stop at any moment and continue from a known state.
 - **Local first.** No hosted service or permanent server is required.
 - **Automatic merging is earned.** Human approval is the default.
-- **Measure outcomes and overhead.** The process must justify its own cost, especially for small changes.
+- **Measure outcomes and overhead.** The process must justify its cost, especially for small changes.
 
 ## Relationship to Work Distributor
 
@@ -40,10 +40,10 @@ We accept occasional rework in exchange for progress, but never failed validatio
 
 - **Whole lifecycle:** from task to release, with defects traced back to the run that introduced them.
 - **Configurable workflows** that need no programming language.
-- **Interchangeable participants:** any agent, local model, script or person can fill a role.
+- **Interchangeable participants:** any agent, model, script or person can fill a role.
 - **Research:** agents consult documentation, source code, issue trackers and standards when the repository does not hold the answer.
 - **Reuse:** find existing functionality and record why it was or was not used.
-- **Learning from every run:** agents may report what slowed them down or had to be checked by hand, in failed runs too. Together with measurements and outcomes, this shows which judgments recur and which can be relied on. Recurring ones are turned into tests, static checks, scripts or documentation that have proved reliable. The system proposes such changes and never edits its own trusted policy.
+- **Learning from every run:** agents may report what slowed them down or needed checking by hand. Wrong commands, repeated help requests and recurring corrections are implicit feedback. With measurements and outcomes, this shows which judgments recur, and whether to improve the CLI, documentation, prompts, repository instructions, context, adapters or functionality. Recurring judgments become reliable tests, static checks or scripts. The system proposes changes, never edits its own trusted policy, and adds no command just because an agent guessed at it.
 - **Integrations:** issues, CI and releases, always optional.
 
 **Testing.** Unit, integration, snapshot/expect, golden, property-based, fuzz, mutation, model-based, contract and differential tests all run through one subsystem. Domain-specific acceptance criteria are never optimized away.

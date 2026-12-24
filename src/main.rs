@@ -1,10 +1,28 @@
-use clap::{Parser, Subcommand};
-use processfile::config::{self, Snapshot, WorkingCopy};
+mod report;
+
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use processfile::config;
+use processfile::diagnostics;
+use processfile::engine::{Action, Event, Run, Status};
+use processfile::executor::{self, Stop};
+use processfile::git::{self, Definition, Failure, Git};
+use processfile::model::{Digest, Stage};
+use processfile::runtime;
+use processfile::store::{Delivery, Error, Store};
+use processfile::supervisor;
+use processfile::workspace;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::SystemTime;
 
 /// Development Process as Code
 #[derive(Parser)]
-#[command(version)]
+#[command(
+    version,
+    after_help = "Exit codes: 0 completed or successful, 1 internal error, 2 usage or configuration \
+    error, 10 paused, 11 waiting for a person, 12 stopped"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -12,59 +30,440 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Check the process definition of the project in the current directory
+    /// Check the process definition of the repository in the current directory
     Validate {
         /// Check the files as they are on disk, instead of those that are committed at the target
-        #[arg(long)]
+        #[arg(long, conflicts_with = "target")]
         worktree: bool,
+        /// The target branch, if it is not the one that is checked out
+        #[arg(long)]
+        target: Option<String>,
         /// Print the resolved definition with all defaults
         #[arg(long)]
         json: bool,
     },
+    /// Start a run, and work on it until it completes, pauses or needs a person
+    Run {
+        /// The file that describes the task
+        #[arg(long)]
+        input: PathBuf,
+        /// The target branch, if it is not the one that is checked out
+        #[arg(long)]
+        target: Option<String>,
+    },
+    /// Show where runs stand, and which commands are possible now
+    Status {
+        /// Show only this run
+        run: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show everything that is recorded about a run
+    Inspect {
+        run: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Continue a run that is paused, or that no process works on
+    Resume { run: String },
+    /// Decide what a run waits for, and continue it
+    Decide {
+        run: String,
+        action: Choice,
+        /// What the decision is about, as `status` shows it. It is refused if anything has changed since
+        #[arg(long = "for")]
+        point: String,
+        /// The stage to repeat
+        #[arg(long)]
+        stage: Option<String>,
+        /// What to do differently, for `fix`, `replan` and `repeat`
+        #[arg(long)]
+        message: Option<String>,
+    },
+    #[command(name = supervisor::COMMAND, hide = true)]
+    Supervise { directory: PathBuf },
+    #[command(name = runtime::COMMAND, hide = true)]
+    Mock {
+        script: PathBuf,
+        output: PathBuf,
+        stage: String,
+        turn: usize,
+    },
 }
 
-/// A usage or configuration error. Internal errors have code 1, like a panic.
+#[derive(Clone, Copy, ValueEnum)]
+enum Choice {
+    Approve,
+    Fix,
+    Replan,
+    Repeat,
+    Retry,
+    Cancel,
+}
+
+/// The exit codes of the brief. Internal errors have code 1, like a panic.
+const FAILED: u8 = 1;
 const INVALID: u8 = 2;
+const PAUSED: u8 = 10;
+const AWAITING: u8 = 11;
+const STOPPED: u8 = 12;
+
+/// Something the caller has to correct.
+struct Invalid(String);
+
+enum Trouble {
+    Invalid(String),
+    Internal(Failure),
+}
+
+impl From<Invalid> for Trouble {
+    fn from(Invalid(message): Invalid) -> Self {
+        Self::Invalid(message)
+    }
+}
+
+impl From<Failure> for Trouble {
+    fn from(failure: Failure) -> Self {
+        Self::Internal(failure)
+    }
+}
+
+impl From<Error> for Trouble {
+    fn from(error: Error) -> Self {
+        match error {
+            Error::NoSuchRun(_) | Error::OtherRules { .. } | Error::Unsupported(_) => {
+                Self::Invalid(error.to_string())
+            }
+            error => Self::Internal(error.into()),
+        }
+    }
+}
 
 fn main() -> ExitCode {
-    match Cli::parse().command {
-        Command::Validate { worktree, json } => validate(worktree, json),
+    let arguments: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|argument| argument.to_string_lossy().into())
+        .collect();
+    let command = match Cli::try_parse() {
+        Ok(cli) => cli.command,
+        Err(error) => {
+            observe(&arguments, Some(format!("{:?}", error.kind())), None);
+            error.exit()
+        }
+    };
+    let internal = matches!(command, Command::Supervise { .. } | Command::Mock { .. });
+    let code = match execute(command) {
+        Ok(code) => code,
+        Err(Trouble::Invalid(message)) => {
+            eprintln!("{message}");
+            INVALID
+        }
+        Err(Trouble::Internal(failure)) => {
+            eprintln!("error: {failure}");
+            FAILED
+        }
+    };
+    if !internal {
+        observe(&arguments, None, Some(code));
+    }
+    ExitCode::from(code)
+}
+
+/// For later improvement of the command line. Whether it works makes no difference to the command.
+fn observe(arguments: &[String], failure: Option<String>, code: Option<u8>) {
+    if let Ok(home) = home() {
+        let usage = diagnostics::usage(&Cli::command(), arguments);
+        diagnostics::record(&home, usage, failure, code);
     }
 }
 
-fn validate(worktree: bool, json: bool) -> ExitCode {
-    if !worktree {
-        eprintln!(
-            "Reading the target branch is not possible yet. Use --worktree to check the files on disk."
-        );
-        return ExitCode::from(INVALID);
+fn execute(command: Command) -> Result<u8, Trouble> {
+    match command {
+        Command::Validate {
+            worktree,
+            target,
+            json,
+        } => validate(worktree, target.as_deref(), json),
+        Command::Run { input, target } => run(&input, target.as_deref()),
+        Command::Status { run, json } => status(run.as_deref(), json),
+        Command::Inspect { run, json } => {
+            let home = home()?;
+            let store = Store::open(&home)?;
+            report::inspect(&store, &home, &run, json)?;
+            Ok(0)
+        }
+        Command::Resume { run } => resume(&run),
+        Command::Decide {
+            run,
+            action,
+            point,
+            stage,
+            message,
+        } => decide(&run, choice(action, stage, message)?, &point),
+        Command::Supervise { directory } => {
+            supervisor::supervise(&directory)?;
+            Ok(0)
+        }
+        Command::Mock {
+            script,
+            output,
+            stage,
+            turn,
+        } => {
+            let code = runtime::mock(&script, &output, &stage, turn)?;
+            Ok(u8::try_from(code).unwrap_or(FAILED))
+        }
     }
-    let resolved = Snapshot::resolve(&WorkingCopy(".".into())).and_then(|snapshot| {
-        let config = snapshot.config().map_err(|problem| vec![problem])?;
-        Ok((snapshot, config))
+}
+
+/// Where all state is, outside of every repository.
+fn home() -> Result<PathBuf, Invalid> {
+    let variable = |name| std::env::var_os(name).filter(|value| !value.is_empty());
+    // The same place on every platform. Many build tools fail in the path that macOS recommends, because of its space.
+    let home = variable("PROCESSFILE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| variable("XDG_STATE_HOME").map(|p| PathBuf::from(p).join("processfile")))
+        .or_else(|| variable("HOME").map(|p| PathBuf::from(p).join(".local/state/processfile")));
+    let home = home.ok_or_else(|| Invalid("set PROCESSFILE_HOME to a directory".into()))?;
+    std::path::absolute(home).map_err(|e| Invalid(e.to_string()))
+}
+
+/// Agents and checks may look, but not steer the process that they are part of.
+fn outside_of_stages() -> Result<(), Invalid> {
+    match std::env::var_os(executor::RUN) {
+        Some(_) => Err(Invalid(
+            "refused: this command was given from inside a stage of a run".into(),
+        )),
+        None => Ok(()),
+    }
+}
+
+fn definition(target: Option<&str>) -> Result<(Git, Definition), Trouble> {
+    let git = Git::at(".");
+    let directory = git.run(&["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+    let directory = directory.map_err(|e| Invalid(e.to_string()))?;
+    let found = git::definition(&git, target);
+    Ok((Git::at(directory), found.map_err(explain)?))
+}
+
+fn explain(problems: Vec<config::Problem>) -> Invalid {
+    let mut lines: Vec<_> = problems.iter().map(|p| p.to_string()).collect();
+    lines.push(format!("{} is not valid.", config::FILE));
+    Invalid(lines.join("\n"))
+}
+
+fn validate(worktree: bool, target: Option<&str>, json: bool) -> Result<u8, Trouble> {
+    let found = if worktree {
+        git::working_definition(Path::new(".")).map_err(explain)?
+    } else {
+        definition(target)?.1
+    };
+    let Definition {
+        snapshot,
+        config,
+        base,
+    } = found;
+    if json {
+        let files: Vec<_> = snapshot.files().keys().collect();
+        let output = serde_json::json!({
+            "snapshot": snapshot.id(),
+            "commit": base,
+            "files": files,
+            "process": config,
+        });
+        println!("{output:#}");
+        return Ok(0);
+    }
+    match &base {
+        Some(_) => println!("{} on `{}` is valid.", config::FILE, config.target),
+        None => println!("{} in the working copy is valid.", config::FILE),
+    }
+    if let Some(base) = &base {
+        println!("Commit:   {base}");
+    }
+    println!("Snapshot: {}", snapshot.id().as_str());
+    if !config.checks.values().any(|check| check.required) {
+        println!("Note: no check is required, so a person has to approve every merge.");
+    }
+    Ok(0)
+}
+
+fn run(input: &Path, target: Option<&str>) -> Result<u8, Trouble> {
+    outside_of_stages()?;
+    let mut task = String::new();
+    let read = std::fs::File::open(input).and_then(|file| {
+        let limit = config::MAX_BYTES as u64 + 1;
+        file.take(limit).read_to_string(&mut task)
     });
-    match resolved {
-        Ok((snapshot, config)) if json => {
-            let files: Vec<_> = snapshot.files().keys().collect();
-            let output = serde_json::json!({
-                "snapshot": snapshot.id(),
-                "files": files,
-                "process": config,
-            });
-            println!("{output:#}");
-            ExitCode::SUCCESS
+    read.map_err(|e| Invalid(format!("{}: {e}", input.display())))?;
+    if task.trim().is_empty() || task.len() > config::MAX_BYTES {
+        let message = format!("{}: the task is empty or too large", input.display());
+        return Err(Invalid(message).into());
+    }
+    let (git, definition) = definition(target)?;
+    let base = definition.base.ok_or_else(|| Invalid("no base".into()))?;
+    for (name, runtime) in &definition.config.runtimes {
+        if !runtime::is_available(runtime.kind) {
+            let message = "real agents follow in milestone 1b. Only the type `mock` can run so far";
+            return Err(Invalid(format!("runtimes.{name}: {message}")).into());
         }
-        Ok((snapshot, _)) => {
-            println!("{} is valid.", config::FILE);
-            println!("Snapshot: {}", snapshot.id().as_str());
-            ExitCode::SUCCESS
-        }
-        Err(problems) => {
-            for problem in &problems {
-                eprintln!("{problem}");
+    }
+    workspace::check_supported(&git, &base).map_err(|e| Invalid(e.to_string()))?;
+    let environment = Digest::of(&(std::env::consts::OS, std::env::consts::ARCH));
+    let process = definition.snapshot.process(&base, environment);
+    let process = process.map_err(|problem| explain(vec![problem]))?;
+    let repository = git.directory().to_string_lossy();
+
+    let home = home()?;
+    let mut store = Store::open(&home)?;
+    store.save_snapshot(&definition.snapshot)?;
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    let unique = Digest::of(&(now.unwrap_or_default().as_nanos(), std::process::id()));
+    let id = unique.as_str()[..8].to_string();
+    let hold = executor::hold(&home, &id)?.ok_or_else(|| Error::RunExists(id.clone()))?;
+    store.create(&id, &task, process, Some(&repository))?;
+    println!("Run {id} on `{}` at {base}", definition.config.target);
+    proceed(&mut store, &home, &id, &hold)
+}
+
+/// Works on the run, and then says where it stands.
+fn proceed(
+    store: &mut Store,
+    home: &Path,
+    run: &str,
+    hold: &executor::Hold,
+) -> Result<u8, Trouble> {
+    let mut report = |line: &str| println!("  {line}");
+    let (state, stop) = executor::work(store, home, run, &mut report, hold)?;
+    if let Stop::NotSupported(what) = stop {
+        println!("Cannot continue: {what}.");
+    }
+    report::status(store, home, &state)?;
+    Ok(code(&state))
+}
+
+fn code(run: &Run) -> u8 {
+    match run.status() {
+        Status::Completed => 0,
+        Status::AwaitingHuman(_) => AWAITING,
+        Status::Stopped => STOPPED,
+        // A run that nobody can continue at the moment is as good as paused.
+        Status::Paused { .. } | Status::Running => PAUSED,
+    }
+}
+
+fn status(run: Option<&str>, json: bool) -> Result<u8, Trouble> {
+    let home = home()?;
+    let store = Store::open(&home)?;
+    let mut runs = Vec::new();
+    match run {
+        Some(run) => runs.push(store.load(run)?),
+        None => {
+            for (id, _) in store.runs()? {
+                match store.load(&id) {
+                    Ok(run) => runs.push(run),
+                    Err(e) => eprintln!("{id}: {e}"),
+                }
             }
-            eprintln!("{} is not valid.", config::FILE);
-            ExitCode::from(INVALID)
+        }
+    }
+    if json {
+        let mut output = Vec::new();
+        for run in &runs {
+            output.push(report::status_json(&store, &home, run)?);
+        }
+        match run {
+            Some(_) => println!("{:#}", output.remove(0)),
+            None => println!("{:#}", serde_json::Value::from(output)),
+        }
+    } else {
+        for run in &runs {
+            report::status(&store, &home, run)?;
+        }
+    }
+    Ok(0)
+}
+
+fn busy(run: &str) -> Invalid {
+    Invalid(format!("another process works on run {run}"))
+}
+
+fn resume(id: &str) -> Result<u8, Trouble> {
+    outside_of_stages()?;
+    let home = home()?;
+    let mut store = Store::open(&home)?;
+    let run = store.load(id)?;
+    let hold = executor::hold(&home, id)?.ok_or_else(|| busy(id))?;
+    if matches!(run.status(), Status::Paused { .. }) {
+        let at = run.decision_point();
+        store.apply(&Delivery {
+            run: id.into(),
+            id: format!("{id}/{}/resume", at.id()),
+            event: Event::Resumed { at },
+            output: None,
+        })?;
+    }
+    proceed(&mut store, &home, id, &hold)
+}
+
+fn choice(
+    action: Choice,
+    stage: Option<String>,
+    message: Option<String>,
+) -> Result<Action, Invalid> {
+    let invalid = |text: &str| Err(Invalid(text.into()));
+    let message = message.filter(|m| !m.trim().is_empty());
+    let stage = match stage {
+        None => None,
+        Some(name) => match Stage::ORDER.into_iter().find(|s| s.name() == name) {
+            Some(stage) => Some(stage),
+            None => return invalid("--stage: there is no such stage"),
+        },
+    };
+    Ok(match (action, stage, message) {
+        (Choice::Repeat, Some(stage), Some(message)) => Action::Repeat(stage, message),
+        (Choice::Repeat, ..) => return invalid("`repeat` needs --stage and --message"),
+        (_, Some(_), _) => return invalid("only `repeat` has a --stage"),
+        (Choice::Fix, _, Some(message)) => Action::Fix(message),
+        (Choice::Replan, _, Some(message)) => Action::Replan(message),
+        (Choice::Fix | Choice::Replan, ..) => return invalid("this action needs a --message"),
+        (_, _, Some(_)) => return invalid("only `fix`, `replan` and `repeat` have a --message"),
+        (Choice::Approve, ..) => Action::Approve,
+        (Choice::Retry, ..) => Action::Retry,
+        (Choice::Cancel, ..) => Action::Cancel,
+    })
+}
+
+fn decide(id: &str, action: Action, point: &str) -> Result<u8, Trouble> {
+    outside_of_stages()?;
+    let home = home()?;
+    let mut store = Store::open(&home)?;
+    let run = store.load(id)?;
+    let at = run.decision_point();
+    if at.id() != point {
+        let message = format!(
+            "refused: `{point}` is not what run {id} waits for now. See `processfile status {id}`"
+        );
+        return Err(Invalid(message).into());
+    }
+    let delivery = Delivery {
+        run: id.into(),
+        id: format!("{id}/{}/{}", at.id(), &Digest::of(&action).as_str()[..12]),
+        event: Event::Decided { at, action },
+        output: None,
+    };
+    match store.apply(&delivery) {
+        Ok(_) => {}
+        Err(Error::Refused(why)) => {
+            return Err(Invalid(format!("refused: {why:?}. See `processfile status {id}`")).into());
+        }
+        Err(e) => return Err(e.into()),
+    }
+    match executor::hold(&home, id)? {
+        Some(hold) => proceed(&mut store, &home, id, &hold),
+        None => {
+            println!("Recorded. The process that works on run {id} goes on from there.");
+            Ok(0)
         }
     }
 }

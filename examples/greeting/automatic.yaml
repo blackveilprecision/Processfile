@@ -1,0 +1,11 @@
+# Changes only a message, which the policy allows to be merged automatically.
+plan:
+  - - return: { result: { Plan: { content: Change messages/greeting.txt., assumptions: [] } } }
+check_plan:
+  - - return: { result: { CheckPlan: [] } }
+implement:
+  - - write: { path: messages/greeting.txt, content: "Hello, everyone\n" }
+    - commit: Greet everyone
+    - return: { summary: The greeting now addresses everyone. }
+review:
+  - - return: { result: { Review: { findings: [], assessments: {}, rechecks: {} } } }

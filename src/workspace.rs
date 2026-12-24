@@ -1,0 +1,357 @@
+//! Where the work of a run happens (§6), and what a candidate changes (§7, §10).
+//!
+//! The engine owns a bare clone per project. Nothing that a run executes gets to see the user's repository.
+
+use crate::config::{self, Config, Snapshot};
+use crate::git::{self, Change, Failure, Git};
+use crate::model::{Candidate, Digest, PathReason};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Commits that the engine or an agent makes carry this name, not the user's.
+const NAME: &str = "Processfile";
+const EMAIL: &str = "processfile@localhost";
+
+#[derive(Debug)]
+pub struct Workspace {
+    pub clone: Git,
+    /// Where the implementer works, on the branch of the run.
+    pub work: Git,
+    /// Where everything is examined, detached at one commit.
+    pub check: Git,
+    /// The full reference of the branch in the clone.
+    branch: String,
+    base: String,
+}
+
+/// Projects that need more than Git itself to be checked out are refused.
+pub fn check_supported(git: &Git, commit: &str) -> Result<(), Failure> {
+    let files = git.run(&["ls-tree", "-r", "-z", "--full-tree", commit])?;
+    let mut attributes = Vec::new();
+    for file in files.split_terminator('\0') {
+        let (head, path) = file.split_once('\t').ok_or("unexpected git ls-tree")?;
+        if head.starts_with("160000") {
+            return Err(format!("submodules are not supported: {path}").into());
+        }
+        if path.rsplit('/').next() == Some(".gitattributes") {
+            attributes.extend(head.rsplit(' ').next());
+        }
+    }
+    let lfs = |content: &Vec<u8>| String::from_utf8_lossy(content).contains("filter=lfs");
+    if git.blobs(&attributes)?.iter().any(lfs) {
+        return Err("Git LFS is not supported".into());
+    }
+    Ok(())
+}
+
+impl Workspace {
+    /// Creates what does not exist yet, and leaves alone what does.
+    pub fn prepare(
+        user: &Git,
+        clone: &Path,
+        directory: &Path,
+        run: &str,
+        base: &str,
+    ) -> Result<Self, Failure> {
+        if !clone.exists() {
+            create_clone(user, clone)?;
+        }
+        let clone = Git::at(clone);
+        let kept = format!("refs/processfile/{run}/base");
+        if clone.commit(&kept)?.is_none() {
+            clone.fetch(user.directory(), base, &kept)?;
+        }
+        let name = format!("processfile/{run}");
+        let (work, check) = (directory.join("work"), directory.join("check"));
+        let add = |path: &Path, options: &[&str]| -> Result<(), Failure> {
+            if path.exists() {
+                return Ok(());
+            }
+            let path = path.to_str().ok_or("the state directory is not UTF-8")?;
+            let arguments = [
+                &["worktree", "add", "--quiet"],
+                options,
+                &["--", path, base],
+            ];
+            clone.run(&arguments.concat()).map(|_| ())
+        };
+        add(&work, &["-b", &name])?;
+        add(&check, &["--detach"])?;
+        Ok(Workspace {
+            clone,
+            work: Git::at(work),
+            check: Git::at(check),
+            branch: git::branch(&name),
+            base: base.into(),
+        })
+    }
+
+    /// Puts exactly this commit into `check`, without anything that an earlier stage left there.
+    pub fn show(&self, commit: &str) -> Result<(), Failure> {
+        self.check
+            .run(&["checkout", "--quiet", "--force", "--detach", commit])?;
+        self.check.run(&["clean", "-ffdxq"]).map(|_| ())
+    }
+
+    /// Replaces files in `check` by their version in the base, or removes them if the base has none, and returns the tree
+    /// that is there now. Git does it, so that nothing is written through a link that the candidate contains.
+    pub fn overlay<'a>(
+        &self,
+        commit: &str,
+        files: impl IntoIterator<Item = &'a String>,
+    ) -> Result<String, Failure> {
+        let directory = tempfile::tempdir()?;
+        let scratch = self.check.with_index(directory.path().join("index"));
+        scratch.run(&["read-tree", commit])?;
+        for path in files {
+            let entry = self.clone.entry(&self.base, path)?;
+            let entry = entry.ok_or_else(|| format!("the base has no file {path}"))?;
+            let info = format!("{},{},{path}", entry.mode, entry.object);
+            scratch.run(&["update-index", "--add", "--replace", "--cacheinfo", &info])?;
+        }
+        let tree = scratch.run(&["write-tree"])?;
+        self.check.run(&["read-tree", "--reset", "-u", &tree])?;
+        Ok(tree)
+    }
+
+    /// Why `check` is no longer what it was, apart from ignored files.
+    pub fn disturbed(&self, commit: &str, tree: &str) -> Result<Option<String>, Failure> {
+        if self.check.run(&["rev-parse", "HEAD"])? != commit {
+            return Ok(Some("another commit was checked out".into()));
+        }
+        uncommitted(&self.check, tree)
+    }
+
+    /// The result of the implementer: a commit, never a dirty tree. The inner error says why there is none.
+    pub fn candidate(
+        &self,
+        snapshot: &Snapshot,
+        config: &Config,
+    ) -> Result<Result<Candidate, String>, Failure> {
+        let refuse = |reason: &str| Ok(Err(reason.to_string()));
+        let head = self
+            .work
+            .run(&["rev-parse", "--symbolic-full-name", "HEAD"])?;
+        if head != self.branch {
+            return refuse("the implementer left the branch of the run");
+        }
+        let Some(commit) = self.clone.commit(&self.branch)? else {
+            return refuse("the branch of the run is gone");
+        };
+        if let Some(reason) = uncommitted(&self.work, &self.clone.tree(&commit)?)? {
+            return Ok(Err(format!("not everything was committed: {reason}")));
+        }
+        let ancestor = ["merge-base", "--is-ancestor", &self.base, &commit];
+        if !self.clone.ask(&ancestor)? {
+            return refuse("the candidate does not contain the base");
+        }
+        let changes = self.clone.changes(&self.base, &commit)?;
+        if changes.is_empty() {
+            return refuse("nothing was changed");
+        }
+        if changes.iter().any(|change| change.new.is_submodule()) {
+            return refuse("submodules are not supported");
+        }
+        Ok(Ok(Candidate {
+            inventory: inventory(&self.clone, config, &changes)?,
+            path_reasons: path_reasons(snapshot, config, &changes)?,
+            commit,
+        }))
+    }
+}
+
+fn create_clone(user: &Git, clone: &Path) -> Result<(), Failure> {
+    let parent = clone.parent().ok_or("no directory")?;
+    fs::create_dir_all(parent)?;
+    // It gets its name when it is complete.
+    let new = tempfile::tempdir_in(parent)?;
+    let git = Git::at(new.path());
+    let format = user.run(&["rev-parse", "--show-object-format"])?;
+    let format = format!("--object-format={format}");
+    git.run(&["init", "--quiet", "--bare", &format, "."])?;
+    for (name, value) in [
+        ("user.name", NAME),
+        ("user.email", EMAIL),
+        ("commit.gpgSign", "false"),
+        ("core.hooksPath", "/dev/null"),
+        ("gc.auto", "0"),
+        ("maintenance.auto", "false"),
+    ] {
+        git.run(&["config", name, value])?;
+    }
+    fs::rename(new.keep(), clone)?;
+    Ok(())
+}
+
+/// How the files in a worktree differ from a tree. The worktree's own index is not trusted, because it can hide changes.
+fn uncommitted(worktree: &Git, tree: &str) -> Result<Option<String>, Failure> {
+    let directory = tempfile::tempdir()?;
+    let scratch = worktree.with_index(directory.path().join("index"));
+    scratch.run(&["read-tree", tree])?;
+    scratch.run(&["add", "--all"])?;
+    let changes = worktree.changes(tree, &scratch.run(&["write-tree"])?)?;
+    if changes.is_empty() {
+        return Ok(None);
+    }
+    let paths: Vec<_> = changes.iter().map(|c| c.path.as_str()).collect();
+    let more = if paths.len() > 5 { ", ..." } else { "" };
+    Ok(Some(format!(
+        "changed files: {}{more}",
+        paths[..paths.len().min(5)].join(", ")
+    )))
+}
+
+/// §7: changed tests, by path or content, before or after the change, and shared files.
+fn inventory(
+    git: &Git,
+    config: &Config,
+    changes: &[Change],
+) -> Result<BTreeMap<String, Digest>, Failure> {
+    let globs = globs(&config.tests.paths)?;
+    let content = regex::bytes::RegexSet::new(&config.tests.content)?;
+    let shared = shared_files(config);
+    let mut inventory = BTreeMap::new();
+    let mut unclear = Vec::new();
+    for change in changes {
+        let digest = Digest::of(&(&change.old, &change.new));
+        if shared.contains(&change.path) || matches(&globs, &change.path) {
+            inventory.insert(change.path.clone(), digest);
+        } else if !content.is_empty() {
+            for entry in [&change.old, &change.new] {
+                if entry.exists() && !entry.is_submodule() {
+                    unclear.push((entry.object.as_str(), change, digest.clone()));
+                }
+            }
+        }
+    }
+    let objects: Vec<_> = unclear.iter().map(|(object, ..)| *object).collect();
+    for (blob, (_, change, digest)) in git.blobs(&objects)?.iter().zip(unclear) {
+        if content.is_match(blob) {
+            inventory.insert(change.path.clone(), digest);
+        }
+    }
+    Ok(inventory)
+}
+
+/// §10: why the changed paths need a person.
+fn path_reasons(
+    snapshot: &Snapshot,
+    config: &Config,
+    changes: &[Change],
+) -> Result<BTreeSet<PathReason>, Failure> {
+    let automatic = globs(&config.approval.automatic_paths)?;
+    let human = globs(&config.approval.human_paths)?;
+    let shared = shared_files(config);
+    let mut reasons = BTreeSet::new();
+    for Change { path, .. } in changes {
+        for (reason, applies) in [
+            (PathReason::Unclassified, !matches(&automatic, path)),
+            (PathReason::HumanPath, matches(&human, path)),
+            (PathReason::TrustedFile, snapshot.files().contains_key(path)),
+            (PathReason::SharedFile, shared.contains(path)),
+        ] {
+            if applies {
+                reasons.insert(reason);
+            }
+        }
+    }
+    Ok(reasons)
+}
+
+fn shared_files(config: &Config) -> BTreeSet<&String> {
+    let checks = config.checks.values();
+    checks.flat_map(|check| &check.shared_files).collect()
+}
+
+fn globs(patterns: &[String]) -> Result<Vec<globset::GlobMatcher>, Failure> {
+    let globs = patterns.iter().map(|pattern| config::glob(pattern));
+    Ok(globs.collect::<Result<_, _>>()?)
+}
+
+fn matches(globs: &[globset::GlobMatcher], path: &str) -> bool {
+    globs.iter().any(|glob| glob.is_match(path))
+}
+
+/// The clone that belongs to a repository of the user.
+pub fn clone_directory(home: &Path, repository: &str) -> PathBuf {
+    let name = Digest::of(repository);
+    home.join("repositories")
+        .join(format!("{}.git", &name.as_str()[..16]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git::definition;
+
+    #[test]
+    fn candidate_is_a_commit_on_the_branch_of_the_run_that_contains_the_base() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = |name: &str| directory.path().join(name);
+        fs::create_dir(path("user")).unwrap();
+        let user = Git::at(path("user"));
+        user.run(&["init", "--quiet", "--initial-branch=main"])
+            .unwrap();
+        for (name, content) in [
+            (
+                "Processfile.yaml",
+                include_str!("../examples/greeting/project/Processfile.yaml"),
+            ),
+            (".processfile/prompt.md", "Do it."),
+            (".processfile/mock.yaml", "{}"),
+            ("test.sh", "true"),
+        ] {
+            let file = path("user").join(name);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, content).unwrap();
+        }
+        let commit = |git: &Git, message: &str| {
+            git.run(&["add", "--all"]).unwrap();
+            let name = ["-c", "user.name=Owner", "-c", "user.email=owner@localhost"];
+            let commit = ["commit", "--quiet", "--allow-empty", "-m", message];
+            git.run(&[&name[..], &commit].concat()).unwrap();
+            git.run(&["rev-parse", "HEAD"]).unwrap()
+        };
+        let older = commit(&user, "One");
+        let base = commit(&user, "Two");
+        let found = definition(&user, None).unwrap();
+        let (clone, runs) = (path("clone.git"), path("run"));
+        let workspace = Workspace::prepare(&user, &clone, &runs, "run", &base).unwrap();
+        let refused = || {
+            let candidate = workspace.candidate(&found.snapshot, &found.config);
+            candidate.unwrap().unwrap_err()
+        };
+        let work = &workspace.work;
+        fs::write(work.directory().join("new"), "new").unwrap();
+        assert!(refused().contains("not everything was committed: changed files: new"));
+        // Hiding a change from the worktree's own index does not help.
+        fs::remove_file(work.directory().join("new")).unwrap();
+        work.run(&["update-index", "--assume-unchanged", "test.sh"])
+            .unwrap();
+        fs::write(work.directory().join("test.sh"), "false").unwrap();
+        assert!(refused().contains("changed files: test.sh"));
+        work.run(&["update-index", "--no-assume-unchanged", "test.sh"])
+            .unwrap();
+        // A commit elsewhere does not count.
+        work.run(&["checkout", "--quiet", "--detach"]).unwrap();
+        commit(work, "Elsewhere");
+        assert!(refused().contains("left the branch"));
+        // Nor does one that would undo what happened on the target.
+        let branch = "processfile/run";
+        work.run(&["checkout", "--quiet", "-B", branch, &older])
+            .unwrap();
+        fs::write(work.directory().join("new"), "new").unwrap();
+        commit(work, "From an older base");
+        assert!(refused().contains("does not contain the base"));
+        work.run(&["checkout", "--quiet", "-B", branch, &base])
+            .unwrap();
+        fs::write(work.directory().join("new"), "new").unwrap();
+        let good = commit(work, "Good");
+        let candidate = workspace.candidate(&found.snapshot, &found.config);
+        assert_eq!(candidate.unwrap().unwrap().commit, good);
+        // None of this is seen in the user's repository.
+        assert_eq!(user.commit("refs/heads/main").unwrap(), Some(base));
+        assert!(user.run(&["cat-file", "-e", &good]).is_err());
+    }
+}

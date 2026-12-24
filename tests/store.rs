@@ -45,8 +45,12 @@ fn restart(sim: &mut Sim) -> Run {
 }
 
 fn send(sim: &mut Sim, id: &str, event: Event) -> Result<Applied, Error> {
+    send_to(sim, "run", id, event)
+}
+
+fn send_to(sim: &mut Sim, run: &str, id: &str, event: Event) -> Result<Applied, Error> {
     let delivery = Delivery {
-        run: "run".into(),
+        run: run.into(),
         id: id.into(),
         event,
         output: None,
@@ -68,7 +72,7 @@ fn new_run_is_there_after_a_restart() {
     assert_eq!(task.unwrap().body, Body::Task("task".into()));
 
     let process = run.process().clone();
-    let again = sim.store().create("run", "other task", process);
+    let again = sim.store().create("run", "other task", process, None);
     assert!(matches!(again, Err(Error::RunExists(_))));
     assert_eq!(sim.store().load("run").unwrap(), run);
     assert!(matches!(
@@ -257,8 +261,7 @@ fn repeated_retry_grants_only_once() {
     assert_eq!(granted(&mut sim), 5);
     // A person who looks at the run now and decides again gets another grant.
     let separate = Event::Decided {
-        revision: run.revision(),
-        evidence: run.evidence_id(),
+        at: run.decision_point(),
         action: Action::Retry,
     };
     send(&mut sim, "retry 3", separate).unwrap();
@@ -269,7 +272,7 @@ fn repeated_retry_grants_only_once() {
 fn deliveries_are_tied_to_their_run() {
     let mut sim = stored();
     let process = sim.run.process().clone();
-    sim.store().create("other", "task", process).unwrap();
+    sim.store().create("other", "task", process, None).unwrap();
     let before = sim.run.clone();
     let event = Event::Started(sim.until(Plan));
     let delivery = mirror(&mut sim).delivery(&before, &event);
@@ -283,6 +286,120 @@ fn deliveries_are_tied_to_their_run() {
     assert!(matches!(result, Err(Error::IdReused(_))));
     let other = sim.store().load("other").unwrap();
     assert_eq!(other.attempt(1), AttemptState::NotIssued);
+}
+
+#[test]
+fn decision_for_one_run_never_authorizes_another() {
+    // Two runs of the same task wait for the same approval in view of the same evidence.
+    let mut sim = stored();
+    let process = sim.run.process().clone();
+    let created = sim.store().create("other", "task", process, None);
+    let mut other = created.unwrap();
+    sim.returns(Implement, needing_approval("c"));
+    while !matches!(sim.run.next(), Next::Wait) {
+        let before = sim.run.clone();
+        sim.step_once();
+        let event = sim.last.clone().unwrap();
+        let mut delivery = mirror(&mut sim).delivery(&before, &event);
+        delivery.run = "other".into();
+        delivery.id = format!("other {}", delivery.id);
+        other = sim.store().apply(&delivery).unwrap().run;
+    }
+    assert_eq!(other.evidence_id(), sim.run.evidence_id());
+    assert_eq!(other.revision(), sim.run.revision());
+    assert_eq!(other.status(), sim.run.status());
+    assert_ne!(other.decision_point().id(), sim.run.decision_point().id());
+    // The approval of one was never delivered before, and arrives at the other under a new identifier.
+    let approve = sim.decision(Action::Approve);
+    let result = send_to(&mut sim, "other", "new", approve.clone());
+    assert!(matches!(result, Err(Error::Refused(Refused::WrongRun))));
+    assert_eq!(sim.store().load("other").unwrap(), other);
+    send(&mut sim, "new", approve).unwrap();
+}
+
+#[test]
+fn completed_attempt_needs_its_output_and_nothing_else_has_one() {
+    let mut sim = stored();
+    // Agents, checks and merges alike.
+    for stage in [Plan, Test, Merge] {
+        let work = sim.start(stage);
+        let before = sim.run.clone();
+        let mirror = sim.mirror.take();
+        sim.step_once();
+        let event = sim.last.clone().unwrap();
+        (sim.run, sim.mirror) = (before.clone(), mirror);
+        let omitted = send(&mut sim, &format!("omitted {stage:?}"), event.clone());
+        assert!(matches!(omitted, Err(Error::NoOutput)), "{stage:?}");
+        assert_eq!(restart(&mut sim).under_way(), Some(&work));
+        sim.apply(event).unwrap();
+    }
+    assert_eq!(sim.run.status(), &Status::Completed);
+
+    // An attempt without a result has no output, and must not claim one.
+    let mut sim = stored();
+    let before = sim.start_and_keep(Plan);
+    let end = done(plan("p"));
+    let completed = Event::Finished { attempt: 1, end };
+    let output = mirror(&mut sim).delivery(&before, &completed).output;
+    let interrupted = |output| Delivery {
+        run: "run".into(),
+        id: "interrupted".into(),
+        event: Event::Finished {
+            attempt: 1,
+            end: End::Interrupted,
+        },
+        output,
+    };
+    let result = sim.store().apply(&interrupted(output));
+    assert!(matches!(result, Err(Error::OtherOutput)));
+    sim.store().apply(&interrupted(None)).unwrap();
+}
+
+#[test]
+fn run_decided_by_other_rules_can_be_read_but_not_continued() {
+    let mut sim = stored();
+    let next = Event::Started(sim.until(Test));
+    let database = database(&mut sim);
+    let rules = "DROP TRIGGER events_keep; UPDATE events SET rules = 0;";
+    database.execute_batch(rules).unwrap();
+    let result = send(&mut sim, "next", next);
+    assert!(matches!(result, Err(Error::OtherRules { rules: 0, .. })));
+    let run = restart(&mut sim);
+    assert_eq!(sim.store().history("run").unwrap()[0].rules, 0);
+    let at = run.decision_point();
+    let action = Action::Cancel;
+    let result = send(&mut sim, "cancel", Event::Decided { at, action });
+    assert!(matches!(result, Err(Error::OtherRules { .. })));
+}
+
+#[test]
+fn replay_is_not_confused_by_events_that_are_added_meanwhile() {
+    let mut sim = Sim::stored(Limits {
+        validation_repairs: 100,
+        stage_attempts: 1000,
+        ..Limits::default()
+    });
+    for _ in 0..20 {
+        sim.returns(Test, StageResult::Test(checks("unit", CheckStatus::Failed)));
+    }
+    let directory = mirror(&mut sim).directory.path().to_path_buf();
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let order = std::sync::atomic::Ordering::SeqCst;
+    let replays = std::thread::scope(|scope| {
+        let reader = scope.spawn(|| {
+            let store = Store::open(&directory).unwrap();
+            let mut replays = 0;
+            while !done.load(order) {
+                store.replay("run").unwrap();
+                replays += 1;
+            }
+            replays
+        });
+        sim.drive();
+        done.store(true, order);
+        reader.join().unwrap()
+    });
+    assert!(replays > 20, "{replays}");
 }
 
 #[test]
@@ -375,7 +492,9 @@ fn programs_can_open_a_new_state_directory_together() {
                 let snapshot = snapshot(&Limits::default());
                 store.save_snapshot(&snapshot).unwrap();
                 let process = snapshot.process("base", environment()).unwrap();
-                store.create(&format!("run {n}"), "task", process).unwrap();
+                store
+                    .create(&format!("run {n}"), "task", process, None)
+                    .unwrap();
             });
         }
     });
@@ -493,11 +612,11 @@ fn snapshot_and_history_never_change() {
     // A run cannot follow a process that no snapshot stands for.
     let mut lenient = process.clone();
     lenient.checks.clear();
-    let result = sim.store().create("lenient", "task", lenient);
+    let result = sim.store().create("lenient", "task", lenient, None);
     assert!(matches!(result, Err(Error::OtherProcess)));
     let mut unknown = process;
     unknown.snapshot = Digest::of("nothing");
-    let result = sim.store().create("unknown", "task", unknown);
+    let result = sim.store().create("unknown", "task", unknown, None);
     assert!(matches!(result, Err(Error::NoSuchSnapshot(_))));
 
     sim.drive();
@@ -695,7 +814,7 @@ fn stored_form_does_not_change_unnoticed() {
     let artifact = sim.store().artifact(&digest).unwrap();
     let stored = json!({ "state": sim.run, "events": entries, "artifact": artifact });
     let stored = format!("{stored:#}\n");
-    let file = "tests/fixtures/stored-v1.json";
+    let file = "tests/fixtures/stored-v2.json";
     if std::env::var_os("PROCESSFILE_WRITE_FIXTURE").is_some() {
         fs::write(file, &stored).unwrap();
     }

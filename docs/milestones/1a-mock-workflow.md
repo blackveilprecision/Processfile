@@ -16,23 +16,24 @@ The full obligation loop with every stage of §1, trusted snapshots, isolated wo
 
 | Command | Purpose |
 |---|---|
-| `processfile validate` | Check the process at the target, or with `--worktree` in the working copy |
+| `processfile validate` | Check the process at the target (§3), or with `--worktree` in the working copy |
 | `processfile run --input task.md` | Start a run and work until it completes, pauses or needs authorization |
 | `processfile status [run]` | State, reason, counters, and the commands valid now |
 | `processfile inspect <run>` | Attempts, evidence and its validity, findings, decisions, follow-ups, defects, events |
 | `processfile resume <run>` | Continue a run that is paused, or has no owner after a crash |
-| `processfile decide <run> <action> --for <id>` | Record a human decision (§4), with `--stage` or `--message` |
+| `processfile decide <run> <action> --for <id>` | Record a human decision (§4) and continue; also `--stage`, `--message` |
 | `processfile defect add <run> --message text` | Record a defect found after the merge |
 
 `status` and `inspect` accept `--json`. Exit codes: 0 completed or successful, 1 internal error, 2 usage or configuration error, 10 paused, 11 awaiting a human, 12 stopped.
 
 ## Technical decisions
 
-- **Crates:** `clap`, `serde`, `serde_json`, `schemars`, `jsonschema`, `rusqlite` with bundled SQLite, a SHA-256 crate, and a maintained YAML crate. `serde-saphyr` reads YAML and rejects duplicate keys. Schemas (`schemars`, `jsonschema`) come with the first agent output.
+- **Crates:** `clap`, `serde`, `serde_json`, `schemars`, `jsonschema`, `rusqlite` with bundled SQLite, `sha2`, and `serde-saphyr`, which rejects duplicate YAML keys. Schemas (`schemars`, `jsonschema`) come with the first real agent.
 - **No async runtime** or Git library. Use threads and the `git` command, without hooks or prompts.
-- **SQLite:** WAL mode, one short transaction per outcome, numbered migrations from the first commit. Create each table in the increment that first uses it.
-- **State directory:** the platform's per-user location, or `PROCESSFILE_HOME`, which tests always set.
-- **Fault injection:** a Cargo feature, absent from release builds, aborts the engine at a named point.
+- **SQLite:** WAL mode, one short transaction per outcome, numbered migrations from the first commit.
+- **State directory:** the same on every platform (§2), as macOS paths with a space break build tools.
+- **Diagnostics:** apart from all run data, the CLI notes which commands and option names were used or guessed, the kind of error, exit code, run and attempt, never values.
+- **Fault injection:** a Cargo feature aborts the engine at a named point.
 
 ## Interfaces
 
@@ -43,11 +44,11 @@ The full obligation loop with every stage of §1, trusted snapshots, isolated wo
 
 A `plan` holds the problem, acceptance criteria, cited facts with source paths, proposed changes, reuse considered, project rules, risks, test strategy, and assumptions. A `plan_check` reports on **facts** (where each is stored, owned, read and written, and whether the plan is right), **reach** (dependents, interfaces, invalidated assumptions) and **rules** (examples tried, observed and expected results, or why one could not be run).
 
-**Mock runtime.** A hidden mode of the executable, started through the supervisor like any agent. A script maps a stage and attempt number to actions: write, delete, commit, leave files uncommitted, return a given or malformed artifact, exit with a code, report a usage limit, or wait for a file to appear. Research entries are fixed synthetic data. A script that lacks an entry for a requested attempt fails the test.
+**Mock runtime.** A hidden mode of the executable, started through the supervisor like any agent. A script maps a stage and turn to actions: write, delete, commit, leave files uncommitted, return a given or malformed artifact, or exit with a code; later also report a usage limit, or wait for a file.
 
 ## Increments
 
-Each is reviewed separately. Outcomes that are not yet handled pause the run and never pass.
+Each is reviewed separately. Outcomes that are not handled yet never pass.
 
 | Increment | Contents | Show |
 |---|---|---|
@@ -108,7 +109,7 @@ Kill the engine at each point, then `resume`:
 | After a merge is intended, before or after the branch moves | Target inspected before any repetition; merged exactly once; checkout updated, or left pending on a collision |
 | Branch at an unexpected commit | No action; stale base or human decision |
 
-Also: a stale ignored build file cannot make a later candidate pass; no two roles share a session; of two `resume` commands at once, one is refused; a write from an old epoch is refused; and a usage limit pauses with and without a reset time.
+Also: no two roles share a session; of two `resume` commands at once, one is refused; a write from an old epoch is refused; and a usage limit pauses with and without a reset time.
 
 ## Demonstration
 
@@ -116,7 +117,7 @@ A script shows, in a temporary repository, with `status` and `inspect` after eac
 
 ## Exit criteria
 
-- Every scenario and recovery case passes in CI on macOS or Linux, with formatting and lint checks and without network access. The other platform is required by the end of 1b.
+- Every scenario and recovery case passes with `scripts/check.sh`, on our own macOS and Linux machines, with format and lint checks, and without network or hosted services.
 - The demonstration works from a clean checkout by following a new README.
 - Every pause and human decision names its reason and next command; `inspect` explains all evidence.
 - Deviations are written back into architecture.md before 1b starts.

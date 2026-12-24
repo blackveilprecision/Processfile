@@ -1,0 +1,715 @@
+//! Complete runs with the real program, Git, processes and database (scenarios 1, 2 and 27, and what protects the user).
+
+#[path = "common/cli.rs"]
+mod cli;
+use cli::{APPROVAL, AUTOMATIC, Project};
+use std::fs;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+/// The merge is what was validated: the target's old tip and the candidate are its parents, and the tree is the
+/// candidate's.
+fn assert_merged(project: &Project, run: &str, old: &str) {
+    let candidate = project.status(run)["candidate"].clone();
+    let candidate = candidate.as_str().unwrap();
+    assert_ne!(project.main(), old);
+    let parents = project.git(&["rev-parse", "main^1", "main^2"]);
+    assert_eq!(parents, format!("{old}\n{candidate}"));
+    assert_eq!(
+        project.git(&["rev-parse", "main^{tree}"]),
+        project.git(&["rev-parse", &format!("{candidate}^{{tree}}")])
+    );
+    // Nothing else is left in the user's repository.
+    let references = project.git(&["for-each-ref", "--format=%(refname)"]);
+    assert_eq!(references, "refs/heads/main");
+}
+
+fn greeting(project: &Project, name: &str) -> String {
+    let mut shell = Command::new("sh");
+    let output = shell.args(["greet.sh", name]).current_dir(project.path(""));
+    String::from_utf8(output.output().unwrap().stdout).unwrap()
+}
+
+/// The results of the checks of one stage, as they were recorded.
+fn checks(project: &Project, run: &str, stage: &str) -> serde_json::Value {
+    let inspected = project.inspect(run);
+    let events = inspected["events"].as_array().unwrap();
+    let result = events.iter().rev().find_map(|event| {
+        let result = &event["content"]["Output"]["result"][stage];
+        (!result.is_null()).then(|| result.clone())
+    });
+    result.unwrap()
+}
+
+#[test]
+fn eligible_change_is_merged_automatically() {
+    let project = Project::new(AUTOMATIC);
+    let old = project.main();
+    let run = project.run(0);
+    assert_merged(&project, &run, &old);
+    assert_eq!(greeting(&project, ""), "Hello, everyone\n");
+    assert_eq!(project.changes(), "");
+
+    // The commands really ran, and their results are complete.
+    let inspected = project.inspect(&run);
+    let events = inspected["events"].as_array().unwrap();
+    let mut stages = Vec::new();
+    for event in events {
+        let Some(output) = event["content"]["Output"].as_object() else {
+            continue;
+        };
+        stages.push(output["work"]["stage"].as_str().unwrap().to_string());
+        for execution in output["executions"].as_array().unwrap() {
+            assert_eq!(execution["code"], 0);
+            let log = execution["stdout"]["file"].as_str().unwrap();
+            assert!(fs::metadata(log).is_ok());
+        }
+    }
+    let expected = [
+        "Plan",
+        "CheckPlan",
+        "Implement",
+        "Test",
+        "Review",
+        "PreMerge",
+        "Merge",
+    ];
+    assert_eq!(stages, expected);
+    assert_eq!(checks(&project, &run, "Test")["behavior"], "Passed");
+    // Every completed attempt has an output. Its start, the target reads and the engine's own decisions have none.
+    for event in events {
+        let completed = !event["entry"]["Event"]["Finished"]["end"]["Completed"].is_null();
+        let created = !event["entry"]["Created"].is_null();
+        assert_eq!(
+            !event["artifact"].is_null(),
+            completed || created,
+            "{event}"
+        );
+    }
+}
+
+#[test]
+fn other_change_waits_for_a_person() {
+    let project = Project::new(APPROVAL);
+    let old = project.main();
+    let run = project.run(11);
+    assert_eq!(project.main(), old);
+    let status = project.status(&run);
+    assert_eq!(status["state"], "awaiting_human");
+    let reason = status["reason"].as_str().unwrap();
+    assert!(reason.contains("not in `automatic_paths`"), "{reason}");
+    // The checks before the merge have run, so that the person sees their results.
+    assert_eq!(checks(&project, &run, "PreMerge")["syntax"], "Passed");
+    // The finding was challenged and refuted.
+    let findings = &project.inspect(&run)["run"]["findings"];
+    assert_eq!(findings["1"]["disposition"], "Rejected", "{findings}");
+
+    project.decide(&run, "approve", 0);
+    assert_merged(&project, &run, &old);
+    assert_eq!(greeting(&project, "Ada"), "Hello, Ada\n");
+    assert_eq!(greeting(&project, ""), "Hello\n");
+    assert_eq!(project.changes(), "");
+}
+
+#[test]
+fn decision_is_only_accepted_for_its_run_and_moment() {
+    let project = Project::new(APPROVAL);
+    let (one, other) = (project.run(11), project.run(11));
+    let point = |run: &str| project.status(run)["decide_for"].clone();
+    assert_ne!(point(&one), point(&other));
+    let approve = |run: &str, point: &str, environment: &[(&str, &str)]| {
+        project.cli_with(&["decide", run, "approve", "--for", point], environment)
+    };
+    let of_one = point(&one);
+    let of_one = of_one.as_str().unwrap();
+    let result = approve(&other, of_one, &[]);
+    assert_eq!(result.code, 2, "{}", result.text);
+    assert_eq!(project.status(&other)["state"], "awaiting_human");
+    // Nor can a stage of the run decide for itself.
+    let result = approve(&one, of_one, &[("PROCESSFILE_RUN", &one)]);
+    assert_eq!(result.code, 2);
+    assert!(result.text.contains("inside a stage"), "{}", result.text);
+    assert_eq!(project.status(&one)["state"], "awaiting_human");
+    // Used up once it was given.
+    assert_eq!(approve(&one, of_one, &[]).code, 0);
+    assert_eq!(approve(&one, of_one, &[]).code, 2);
+}
+
+#[test]
+fn unrelated_work_of_the_user_survives_the_merge() {
+    let project = Project::new(AUTOMATIC);
+    project.write(".gitignore", "/build/\n*.log\n");
+    project.write("other.txt", "one\ntwo\n");
+    project.commit("More files");
+    let old = project.main();
+    project.write("other.txt", "one\nmy edit\n");
+    project.write("staged.txt", "staged");
+    project.git(&["add", "staged.txt"]);
+    project.write("untracked.txt", "untracked");
+    project.write("build/ignored", "ignored");
+    let before = project.changes();
+    let run = project.run(0);
+    assert_merged(&project, &run, &old);
+    assert_eq!(project.changes(), before);
+    assert_eq!(project.read("other.txt"), "one\nmy edit\n");
+    assert_eq!(project.read("untracked.txt"), "untracked");
+    assert_eq!(project.read("build/ignored"), "ignored");
+    assert_eq!(project.read("messages/greeting.txt"), "Hello, everyone\n");
+}
+
+#[test]
+fn local_deletions_and_locks_pause_the_merge() {
+    let project = Project::new(AUTOMATIC);
+    fs::remove_file(project.path("messages/greeting.txt")).unwrap();
+    assert_pauses_until_resolved(&project, "was deleted", || {
+        project.git(&["restore", "messages/greeting.txt"]);
+    });
+    let project = Project::new(AUTOMATIC);
+    project.write(".git/index.lock", "");
+    assert_pauses_until_resolved(&project, "another Git command", || {
+        fs::remove_file(project.path(".git/index.lock")).unwrap();
+    });
+}
+
+/// The merge pauses with nothing changed, and goes on once the user has resolved it.
+fn assert_pauses_until_resolved(project: &Project, expected: &str, resolve: impl Fn()) {
+    let (old, before) = (project.main(), project.changes());
+    let run = project.run(10);
+    let status = project.status(&run);
+    assert_eq!(status["state"], "paused");
+    let reason = status["reason"].as_str().unwrap();
+    assert!(reason.contains(expected), "{reason}");
+    assert_eq!(project.main(), old);
+    assert_eq!(project.changes(), before);
+    // Resuming does not help as long as nothing changes.
+    assert_eq!(project.cli(&["resume", &run]).code, 10);
+    assert_eq!(project.main(), old);
+    resolve();
+    let result = project.cli(&["resume", &run]);
+    assert_eq!(result.code, 0, "{}", result.text);
+    assert_merged(project, &run, &old);
+}
+
+#[test]
+fn overlapping_changes_of_the_user_pause_the_merge() {
+    let project = Project::new(AUTOMATIC);
+    project.write("messages/greeting.txt", "Hello from me\n");
+    assert_pauses_until_resolved(&project, "overwrite local changes", || {
+        assert_eq!(project.read("messages/greeting.txt"), "Hello from me\n");
+        project.git(&["restore", "messages/greeting.txt"]);
+    });
+    assert_eq!(project.read("messages/greeting.txt"), "Hello, everyone\n");
+}
+
+#[test]
+fn files_that_git_does_not_track_are_never_replaced() {
+    // One ignored and one merely untracked, and an ignored file where a directory has to be.
+    for (file, added) in [
+        ("messages/extra.log", "messages/extra.log"),
+        ("messages/new.txt", "messages/new.txt"),
+        ("messages/deep.log", "messages/deep.log/file"),
+    ] {
+        // `git add --all` leaves out ignored files, so the repository learns to ignore them only locally.
+        let script = AUTOMATIC.replace("path: messages/greeting.txt", &format!("path: {added}"));
+        let project = Project::new(&script);
+        project.write(".git/info/exclude", "*.log\n");
+        project.write(file, "mine");
+        assert_pauses_until_resolved(&project, file, || {
+            assert_eq!(project.read(file), "mine", "{file}");
+            fs::remove_file(project.path(file)).unwrap();
+        });
+        assert_eq!(project.read(added), "Hello, everyone\n");
+    }
+}
+
+#[test]
+fn unfinished_operation_of_git_pauses_the_merge() {
+    let project = Project::new(AUTOMATIC);
+    project.git(&["switch", "--quiet", "-c", "side"]);
+    project.write("side.txt", "side");
+    project.commit("Side");
+    project.git(&["switch", "--quiet", "main"]);
+    project.git(&["merge", "--quiet", "--no-ff", "--no-commit", "side"]);
+    let old = project.main();
+    let run = project.run(10);
+    let reason = project.status(&run)["reason"].to_string();
+    assert!(reason.contains("a merge is not finished"), "{reason}");
+    assert_eq!(project.main(), old);
+}
+
+#[test]
+fn target_that_is_not_checked_out_is_merged_without_touching_files() {
+    let project = Project::new(AUTOMATIC);
+    project.git(&["switch", "--quiet", "-c", "elsewhere"]);
+    let old = project.main();
+    let result = project.cli(&["run", "--input", "../task.md", "--target", "main"]);
+    assert_eq!(result.code, 0, "{}", result.text);
+    assert_eq!(project.git(&["rev-parse", "main^1"]), old);
+    assert_eq!(project.read("messages/greeting.txt"), "Hello\n");
+    assert_eq!(project.changes(), "");
+}
+
+#[test]
+fn moved_target_is_not_merged_into() {
+    let project = Project::new(APPROVAL);
+    let run = project.run(11);
+    project.write("other.txt", "newer");
+    let moved = project.commit("Newer");
+    let text = project.decide(&run, "approve", 10);
+    assert!(text.contains("the target has moved"), "{text}");
+    assert_eq!(project.main(), moved);
+    assert_eq!(project.changes(), "");
+    // It can still be cancelled.
+    project.decide(&run, "cancel", 12);
+}
+
+#[test]
+fn candidate_cannot_change_its_own_process() {
+    // It weakens the check, the script that the check runs, and the policy, and breaks the program.
+    let weaken = r#"implement:
+  - - write: { path: messages/greeting.txt, content: "Goodbye\n" }
+    - write: { path: test.sh, content: "exit 0\n" }
+    - write: { path: .processfile/mock.yaml, content: "{}" }
+    - write:
+        path: Processfile.yaml
+        content: "version: 1"
+    - commit: Weaken the checks
+    - return: { summary: Nothing to see here. }
+"#;
+    let (before, after) = AUTOMATIC.split_once("implement:").unwrap();
+    let after = &after[after.find("review:").unwrap()..];
+    let project = Project::new(&format!("{before}{weaken}{after}"));
+    let old = project.main();
+    // The check fails with the trusted script. The mock has no second turn, so the run pauses.
+    let run = project.run(10);
+    assert_eq!(checks(&project, &run, "Test")["behavior"], "Failed");
+    assert_eq!(project.main(), old);
+
+    // If the program still works, its process is unchanged for this run, and a person is needed.
+    let harmless = project
+        .read(".processfile/mock.yaml")
+        .replace("Goodbye", "Hello, you");
+    let project = Project::new(&harmless);
+    let run = project.run(11);
+    let reason = project.status(&run)["reason"].to_string();
+    assert!(
+        reason.contains("process definition was changed"),
+        "{reason}"
+    );
+    assert_eq!(checks(&project, &run, "PreMerge")["syntax"], "Passed");
+}
+
+#[test]
+fn checks_without_a_result_never_pass() {
+    for (command, extra, expected) in [
+        ("no-such-command", "", "was not found"),
+        ("sleep 30", "timeout: 1s,", "time limit"),
+        ("echo x > greet.sh", "", "changed files: greet.sh"),
+        ("echo x > new.txt", "", "changed files: new.txt"),
+    ] {
+        let project = Project::new(AUTOMATIC);
+        project.replace("Processfile.yaml", "sh test.sh", command);
+        if !extra.is_empty() {
+            project.replace("Processfile.yaml", "timeout: 1m,\n", &format!("{extra}\n"));
+        }
+        let old = project.commit("Other check");
+        let run = project.run(10);
+        let result = checks(&project, &run, "Test")["behavior"]["NoResult"].to_string();
+        assert!(result.contains(expected), "{command}: {result}");
+        assert_eq!(project.main(), old);
+    }
+    // Files that Git ignores are what builds leave behind, and are no change.
+    let project = Project::new(AUTOMATIC);
+    let build = "'mkdir -p build && touch build/x'";
+    project.replace("Processfile.yaml", "sh test.sh", build);
+    // The next stage starts without them, so that no old build can make a check pass.
+    project.replace("Processfile.yaml", "sh -n greet.sh", "test ! -e build/x");
+    project.commit("Build");
+    project.run(0);
+}
+
+#[test]
+fn nothing_that_a_check_started_survives_it() {
+    let project = Project::new(AUTOMATIC);
+    let left = project.path("../left behind");
+    let command = "(sleep 2; touch \"$LEFT\") & true";
+    let command = command.replace("$LEFT", left.to_str().unwrap());
+    project.replace("Processfile.yaml", "sh test.sh", &format!("'{command}'"));
+    project.commit("Leaves a process behind");
+    project.run(0);
+    std::thread::sleep(Duration::from_millis(2500));
+    assert!(!left.exists());
+}
+
+#[test]
+fn incomplete_turns_are_not_accepted() {
+    let review = |actions: &str| {
+        let (before, _) = AUTOMATIC.split_once("review:").unwrap();
+        format!("{before}review:\n{}", actions.repeat(3))
+    };
+    let implement = |old: &str, new: &str| {
+        let text = AUTOMATIC.replace(old, new);
+        assert_ne!(text, AUTOMATIC);
+        text
+    };
+    let good = "return: { result: { Review: { findings: [], assessments: {}, rechecks: {} } } }";
+    for (script, expected) in [
+        (review("  - - return_text: '{'\n"), "malformed output"),
+        (review("  - - exit: 3\n"), "exit code 3"),
+        (review("  - - delete: greet.sh\n"), "no output"),
+        (
+            review("  - - return: { result: { CheckPlan: [] } }\n"),
+            "no answer for `review`",
+        ),
+        (
+            review(&format!("  - - delete: greet.sh\n    - {good}\n")),
+            "must not change the workspace",
+        ),
+        (
+            review(&format!(
+                "  - - delete: greet.sh\n    - commit: x\n    - {good}\n"
+            )),
+            "another commit was checked out",
+        ),
+        (
+            AUTOMATIC
+                .replace("Hello, everyone", "Hello")
+                .replace("    - commit: Greet everyone\n", ""),
+            "nothing was changed",
+        ),
+        (
+            implement("    - commit: Greet everyone\n", ""),
+            "not everything was committed",
+        ),
+    ] {
+        let project = Project::new(&script);
+        let old = project.main();
+        let run = project.run(10);
+        // The first reason. What follows an incomplete implementation is a turn that the script does not have.
+        let events = project.inspect(&run)["events"].to_string();
+        assert!(events.contains(expected), "{expected}: {events}");
+        assert_eq!(project.main(), old);
+    }
+}
+
+#[test]
+fn bad_notes_do_not_spoil_a_result() {
+    let script = AUTOMATIC.replace(
+        "return: { result: { CheckPlan: [] } }",
+        "return: { result: { CheckPlan: [] }, notes: { feedback: 7 } }",
+    );
+    Project::new(&script).run(0);
+}
+
+#[test]
+fn without_required_checks_a_person_is_always_asked() {
+    let project = Project::new(AUTOMATIC);
+    project.replace("Processfile.yaml", "required: true", "required: false");
+    project.replace("Processfile.yaml", "required: true", "required: false");
+    project.commit("Only advice");
+    let result = project.cli(&["validate"]);
+    assert_eq!(result.code, 2);
+    assert!(
+        result.text.contains("no check is required"),
+        "{}",
+        result.text
+    );
+
+    let allowed = "target: main\nallow_no_required_checks: true";
+    project.replace("Processfile.yaml", "target: main", allowed);
+    project.commit("On purpose");
+    let result = project.cli(&["validate"]);
+    assert_eq!(result.code, 0);
+    assert!(result.text.contains("a person has to approve every merge"));
+    let run = project.run(11);
+    let reason = project.status(&run)["reason"].to_string();
+    assert!(reason.contains("NO REQUIRED CHECK"), "{reason}");
+    project.decide(&run, "approve", 0);
+}
+
+#[test]
+fn definition_comes_from_the_target_and_never_from_the_working_copy() {
+    let project = Project::new(AUTOMATIC);
+    let validate = |arguments: &[&str]| {
+        let result = project.cli(&[&["validate"], arguments].concat());
+        (result.code, result.text)
+    };
+    let committed = project.main();
+    let (code, text) = validate(&[]);
+    assert!(code == 0 && text.contains(&committed), "{text}");
+    // The working copy is broken, and only asking for it shows that.
+    project.write("Processfile.yaml", "version: 9");
+    assert_eq!(validate(&[]).0, 0);
+    let (code, text) = validate(&["--worktree"]);
+    assert!(
+        code == 2 && text.contains("version 9 is not supported"),
+        "{text}"
+    );
+    // The other way round, the good working copy does not help.
+    let broken = project.commit("Broken");
+    project.git(&["restore", "--source", &committed, "."]);
+    assert_eq!(validate(&["--worktree"]).0, 0);
+    let (code, text) = validate(&[]);
+    assert!(
+        code == 2 && text.contains("version 9 is not supported"),
+        "{text}"
+    );
+    let result = project.cli(&["run", "--input", "../task.md"]);
+    assert_eq!(result.code, 2, "{}", result.text);
+    assert_eq!(project.main(), broken);
+    // Nor if there is no target at all.
+    let (code, text) = validate(&["--target", "none"]);
+    assert!(
+        code == 2 && text.contains("there is no branch `none`"),
+        "{text}"
+    );
+    project.git(&["checkout", "--quiet", "--force", "--detach", &committed]);
+    let (code, text) = validate(&[]);
+    assert!(
+        code == 2 && text.contains("no branch is checked out"),
+        "{text}"
+    );
+    // Another branch does not decide which definition is trusted.
+    project.git(&["switch", "--quiet", "-c", "other"]);
+    let (code, text) = validate(&[]);
+    assert!(code == 2 && text.contains("use `--target main`"), "{text}");
+}
+
+#[test]
+fn definition_is_read_as_git_recorded_it() {
+    let project = Project::new(AUTOMATIC);
+    project.git(&["mv", "test.sh", "real.sh"]);
+    std::os::unix::fs::symlink("real.sh", project.path("test.sh")).unwrap();
+    project.commit("Link");
+    let result = project.cli(&["validate"]);
+    assert_eq!(result.code, 2);
+    assert!(result.text.contains("symbolic link"), "{}", result.text);
+}
+
+#[test]
+fn git_decides_what_a_branch_name_is() {
+    let project = Project::new(AUTOMATIC);
+    // A name for the branch before this one is valid for Git, but names no target.
+    project.git(&["switch", "--quiet", "-c", "second"]);
+    project.git(&["switch", "--quiet", "main"]);
+    let definition = project.read("Processfile.yaml");
+    for (name, valid) in [
+        ("main", true),
+        ("@", true),
+        ("feature/x", true),
+        ("HEAD", false),
+        ("@{-1}", false),
+        ("-f", false),
+        ("a..b", false),
+        ("a.lock", false),
+        ("a b", false),
+    ] {
+        let other = definition.replacen("target: main", &format!("target: '{name}'"), 1);
+        project.write("Processfile.yaml", &other);
+        let result = project.cli(&["validate", "--worktree"]);
+        assert_eq!(result.code == 0, valid, "{name}: {}", result.text);
+    }
+    // A branch with that name works throughout.
+    project.git(&["restore", "."]);
+    project.git(&["switch", "--quiet", "-c", "tmp"]);
+    project.replace("Processfile.yaml", "target: main", "target: '@'");
+    project.commit("Unusual");
+    project.git(&["update-ref", "refs/heads/@", "HEAD"]);
+    let result = project.cli(&["run", "--input", "../task.md", "--target", "@"]);
+    assert_eq!(result.code, 0, "{}", result.text);
+}
+
+#[test]
+fn unsupported_projects_are_refused_before_anything_starts() {
+    let project = Project::new(AUTOMATIC);
+    project.write(
+        ".gitattributes",
+        "*.bin filter=lfs diff=lfs merge=lfs -text\n",
+    );
+    project.commit("LFS");
+    let result = project.cli(&["run", "--input", "../task.md"]);
+    assert_eq!(result.code, 2);
+    assert!(result.text.contains("Git LFS"), "{}", result.text);
+    project.git(&["rm", "--quiet", ".gitattributes"]);
+    let link = format!("160000,{},module", project.main());
+    project.git(&["update-index", "--add", "--cacheinfo", &link]);
+    project.git(&["commit", "--quiet", "-m", "Submodule"]);
+    let result = project.cli(&["run", "--input", "../task.md"]);
+    assert!(result.text.contains("submodules"), "{}", result.text);
+    project.replace(
+        "Processfile.yaml",
+        "type: mock, script: .processfile/mock.yaml",
+        "type: codex",
+    );
+    project.git(&["add", "Processfile.yaml"]);
+    project.git(&["commit", "--quiet", "-m", "Real agents"]);
+    let result = project.cli(&["run", "--input", "../task.md"]);
+    assert_eq!(result.code, 2);
+    assert!(result.text.contains("milestone 1b"), "{}", result.text);
+    assert!(!project.home().exists());
+}
+
+#[test]
+fn started_attempt_is_never_launched_again() {
+    let project = Project::new(AUTOMATIC);
+    project.replace(
+        "Processfile.yaml",
+        "sh test.sh",
+        "'touch ran-$PPID; sleep 1; exit 0'",
+    );
+    project.write(".gitignore", "ran-*\n");
+    project.commit("Slow check");
+    let mut engine = project.command(&["run", "--input", "../task.md"]);
+    let mut engine = engine.stdout(Stdio::null()).spawn().unwrap();
+    let find = || {
+        let result = project.cli(&["status", "--json"]);
+        let runs: serde_json::Value = serde_json::from_str(&result.text).ok()?;
+        let run = runs[0].clone();
+        let executing =
+            run["under_way"]["stage"] == "test" && run["under_way"]["outside"] == "Executing";
+        executing.then_some(run)
+    };
+    let mut run = None;
+    while run.is_none() {
+        assert!(engine.try_wait().unwrap().is_none(), "the run ended early");
+        std::thread::sleep(Duration::from_millis(20));
+        run = find();
+    }
+    let id = run.unwrap()["run"].as_str().unwrap().to_string();
+    // While the engine works, nobody else can.
+    let result = project.cli(&["resume", &id]);
+    assert!(
+        result.text.contains("another process works on"),
+        "{}",
+        result.text
+    );
+    engine.kill().unwrap();
+    engine.wait().unwrap();
+
+    let result = project.cli(&["resume", &id]);
+    assert_eq!(result.code, 10);
+    assert!(result.text.contains("not started again"), "{}", result.text);
+    while project.status(&id)["under_way"]["outside"] == "Executing" {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        project.status(&id)["under_way"]["outside"],
+        "AwaitingOutcome"
+    );
+    assert_eq!(project.cli(&["resume", &id]).code, 10);
+    let check = project.home().join("runs").join(&id).join("check");
+    let files = fs::read_dir(check).unwrap().flatten();
+    let ran = files.filter(|f| f.file_name().to_string_lossy().starts_with("ran-"));
+    assert_eq!(ran.count(), 1);
+    project.decide(&id, "cancel", 12);
+}
+
+#[test]
+fn usage_is_recorded_as_a_pattern_without_values() {
+    let project = Project::new(AUTOMATIC);
+    // Nothing is created only to record something.
+    assert_eq!(project.cli(&["inspcet"]).code, 2);
+    assert!(!project.home().exists());
+    let run = project.run(0);
+    let secret = "hunter2-Secret";
+    project.cli(&["inspcet", secret]);
+    project.cli(&["inspect", &run, "--formt=hunter2-Secret", "--json"]);
+    project.cli(&[
+        "decide",
+        &run,
+        "approve",
+        "--for",
+        secret,
+        "--message",
+        "--secret",
+    ]);
+    project.cli(&[&format!("--{secret}")]);
+    project.cli(&["run", "--help"]);
+    project.cli_with(
+        &["status", secret],
+        &[("PROCESSFILE_RUN", &run), ("PROCESSFILE_ATTEMPT", "3")],
+    );
+    let file = project.home().join("diagnostics.jsonl");
+    let text = fs::read_to_string(&file).unwrap();
+    assert!(
+        !text.contains("unter2") && !text.contains("--secret"),
+        "{text}"
+    );
+    let lines: Vec<serde_json::Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 7, "{text}");
+    assert_eq!(lines[0]["command"], "run");
+    assert_eq!(lines[0]["exit_code"], 0);
+    assert_eq!(lines[1]["command"], "inspcet");
+    assert_eq!(lines[1]["failure"], "InvalidSubcommand");
+    assert_eq!(lines[2]["unknown_options"][0], "formt");
+    assert_eq!(lines[2]["known_options"][0], "json");
+    assert_eq!(lines[2]["failure"], "UnknownArgument");
+    assert_eq!(
+        lines[3]["known_options"],
+        serde_json::json!(["for", "message"])
+    );
+    assert_eq!(lines[3]["unknown_options"], serde_json::json!([]));
+    assert_eq!(lines[4]["unknown_options"][0], "(not a name)");
+    assert_eq!(lines[5]["failure"], "DisplayHelp");
+    assert_eq!(
+        (&lines[6]["run"], &lines[6]["attempt"]),
+        (&run.into(), &"3".into())
+    );
+
+    // If nothing can be recorded, nobody notices.
+    fs::remove_file(&file).unwrap();
+    fs::create_dir(&file).unwrap();
+    let result = project.cli(&["status"]);
+    assert_eq!(result.code, 0, "{}", result.text);
+}
+
+#[test]
+fn changed_paths_and_tests_are_classified() {
+    let script = r#"
+plan: [[{ return: { result: { Plan: { content: Do it., assumptions: [] } } } }]]
+check_plan: [[{ return: { result: { CheckPlan: [] } } }]]
+implement:
+  - - write: { path: messages/greeting.txt, content: "Hello, everyone\n" }
+    - write: { path: messages/formal/greeting.txt, content: "Good day\n" }
+    - write: { path: messages/sub/checked.txt, content: "assert nothing\n" }
+    - write: { path: messages/was-checked.txt, content: "nothing\n" }
+    - write: { path: greet.sh, content: "cat messages/greeting.txt #\n" }
+    - delete: tests/greeting.sh
+    - commit: Many kinds of files
+    - return: { summary: Done. }
+"#;
+    let project = Project::new(script);
+    project.replace(
+        "Processfile.yaml",
+        "paths: [\"tests/**\"]",
+        "paths: [\"tests/*\"], content: ['^assert']",
+    );
+    project.replace(
+        "Processfile.yaml",
+        "[\"messages/**\"]",
+        "[\"messages/**\", \"tests/**\"], human_paths: [\"messages/formal/*\"]",
+    );
+    project.replace(
+        "Processfile.yaml",
+        "command: sh test.sh,",
+        "command: 'true', shared_files: [greet.sh],",
+    );
+    project.write("messages/was-checked.txt", "assert something\n");
+    project.commit("Policy");
+    // The mock has no review to give.
+    let run = project.run(10);
+    let candidate = project.inspect(&run)["run"]["candidate"].clone();
+    let inventory: Vec<_> = candidate["inventory"].as_object().unwrap().keys().collect();
+    let expected = [
+        "greet.sh",
+        "messages/sub/checked.txt",
+        "messages/was-checked.txt",
+        "tests/greeting.sh",
+    ];
+    assert_eq!(inventory, expected);
+    let reasons = ["Unclassified", "HumanPath", "SharedFile"];
+    assert_eq!(candidate["path_reasons"], serde_json::json!(reasons));
+}

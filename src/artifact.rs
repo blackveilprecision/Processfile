@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The version of the format below. Raise it with every change that older files or programs would not understand.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -37,6 +37,53 @@ pub struct Output {
     pub result: StageResult,
     pub flags: BTreeSet<Flag>,
     pub notes: Notes,
+    /// What the implementer says about the candidate.
+    pub summary: Option<String>,
+    /// The processes that ran: the agent, or one for each check.
+    pub executions: Vec<Execution>,
+    /// What a merge did.
+    pub merge: Option<Merge>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Execution {
+    /// The role or the check.
+    pub name: String,
+    pub command: String,
+    /// `None` if a signal ended it.
+    pub code: Option<i32>,
+    pub timed_out: bool,
+    pub milliseconds: u64,
+    /// The logs stay outside the engine and the database, and can be large.
+    pub stdout: Log,
+    pub stderr: Log,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Log {
+    pub file: String,
+    pub bytes: u64,
+    pub digest: Digest,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Merge {
+    pub old: String,
+    pub new: String,
+    pub checkout: Checkout,
+}
+
+/// What happened to the files of a checkout of the target branch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Checkout {
+    /// The branch is not checked out anywhere.
+    None,
+    Updated,
+    /// The branch was moved, but the files were left alone, for this reason.
+    Pending(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

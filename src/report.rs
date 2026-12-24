@@ -1,0 +1,376 @@
+//! What `status` and `inspect` show.
+
+use processfile::artifact::{Body, Checkout, Output};
+use processfile::engine::{Action, End, Event, Next, PauseReason, Run, StageResult, Status, Wait};
+use processfile::executor::{self, Outside};
+use processfile::git::Failure;
+use processfile::model::{PathReason, Stage};
+use processfile::policy::ApprovalReason;
+use processfile::store::{Entry, Recorded, Store};
+use processfile::workspace::clone_directory;
+use serde_json::{Value, json};
+use std::path::Path;
+
+/// What a person can decide now. The engine is asked, instead of repeating its rules here.
+fn possible(run: &Run) -> Vec<&'static str> {
+    let text = || "text".to_string();
+    let repeats = Stage::ORDER
+        .into_iter()
+        .map(|stage| ("repeat", Action::Repeat(stage, text())));
+    let actions = [
+        ("approve", Action::Approve),
+        ("retry", Action::Retry),
+        ("fix", Action::Fix(text())),
+        ("replan", Action::Replan(text())),
+    ];
+    let mut possible = Vec::new();
+    for (name, action) in actions
+        .into_iter()
+        .chain(repeats)
+        .chain([("cancel", Action::Cancel)])
+    {
+        let at = run.decision_point();
+        let accepted = run
+            .clone()
+            .apply(run.id(), Event::Decided { at, action })
+            .is_ok();
+        if accepted && !possible.contains(&name) {
+            possible.push(name);
+        }
+    }
+    possible
+}
+
+fn commands(run: &Run) -> Vec<String> {
+    let mut commands = Vec::new();
+    if matches!(run.status(), Status::Paused { .. }) {
+        commands.push(format!("processfile resume {}", run.id()));
+    }
+    let point = run.decision_point().id();
+    for action in possible(run) {
+        let options = match action {
+            "fix" | "replan" => " --message <text>",
+            "repeat" => " --stage <stage> --message <text>",
+            _ => "",
+        };
+        commands.push(format!(
+            "processfile decide {} {action} --for {point}{options}",
+            run.id()
+        ));
+    }
+    commands
+}
+
+/// The rules that a run was decided by, if this program has others.
+fn other_rules(history: &[Recorded]) -> Option<u32> {
+    let rules = history.last()?.rules;
+    (rules != processfile::engine::RULES).then_some(rules)
+}
+
+/// The state in a word, the reason, and what the outside knows about work under way.
+fn state(run: &Run) -> (&'static str, String) {
+    match run.status() {
+        Status::Running => ("running", String::new()),
+        Status::Completed => ("completed", String::new()),
+        Status::Stopped => ("stopped", String::new()),
+        Status::Paused { stage, reason } => {
+            let reason = match reason {
+                PauseReason::Blocked(reason) => reason.clone(),
+                PauseReason::RetriesExhausted(reason) => format!("no retries left: {reason}"),
+                PauseReason::UsageLimited { resets_at } => match resets_at {
+                    Some(time) => format!("usage limit, until {time}"),
+                    None => "usage limit".into(),
+                },
+            };
+            ("paused", format!("{}: {reason}", stage.name()))
+        }
+        Status::AwaitingHuman(wait) => {
+            let reason = match wait {
+                Wait::Approval(reasons) => {
+                    let reasons: Vec<_> = reasons.iter().map(explain).collect();
+                    format!("approval of the merge, because {}", reasons.join("; "))
+                }
+                Wait::MissingInformation(what) => format!("missing information: {what}"),
+                Wait::PlanDeadlock(points) => {
+                    format!("the plan is still disputed: {}", points.join("; "))
+                }
+                Wait::Limit(limit) => format!("a limit is used up: {limit:?}"),
+                Wait::UnknownMergeOutcome => "it is unknown whether the merge happened".into(),
+            };
+            ("awaiting_human", reason)
+        }
+    }
+}
+
+fn explain(reason: &ApprovalReason) -> String {
+    match reason {
+        ApprovalReason::Path(PathReason::Unclassified) => {
+            "a changed path is not in `automatic_paths`".into()
+        }
+        ApprovalReason::Path(PathReason::HumanPath) => "a changed path is in `human_paths`".into(),
+        ApprovalReason::Path(PathReason::TrustedFile) => {
+            "a file of the process definition was changed".into()
+        }
+        ApprovalReason::Path(PathReason::SharedFile) => {
+            "a file that a check depends on was changed".into()
+        }
+        ApprovalReason::Flag(flag) => format!("an agent flagged {flag:?}"),
+        ApprovalReason::ValidationDisputed(id) => {
+            format!(
+                "finding {} about validation was settled without a fix",
+                id.0
+            )
+        }
+        ApprovalReason::ProvisionallyAllowed(id) => {
+            format!("finding {} was only allowed provisionally", id.0)
+        }
+        ApprovalReason::LastingConsequences => {
+            "a provisional decision of the plan has lasting consequences".into()
+        }
+        ApprovalReason::NoRequiredChecks => {
+            "NO REQUIRED CHECK has validated the candidate, which the process allows".into()
+        }
+    }
+}
+
+struct Facts {
+    target: String,
+    history: Vec<Recorded>,
+    busy: bool,
+    outside: Option<Outside>,
+}
+
+fn facts(store: &Store, home: &Path, run: &Run) -> Result<Facts, Failure> {
+    let snapshot = store.snapshot(&run.process().snapshot)?;
+    let target = snapshot.config().map_err(|problem| problem.to_string())?;
+    Ok(Facts {
+        target: target.target,
+        history: store.history(run.id())?,
+        busy: executor::is_held(home, run.id()),
+        outside: executor::outside(home, run),
+    })
+}
+
+pub fn status_json(store: &Store, home: &Path, run: &Run) -> Result<Value, Failure> {
+    let facts = facts(store, home, run)?;
+    let (state, reason) = state(run);
+    let next = match run.next() {
+        Next::Run(work) => Some(work.stage.name()),
+        _ => None,
+    };
+    let other_rules = other_rules(&facts.history);
+    Ok(json!({
+        "run": run.id(),
+        "state": state,
+        "reason": reason,
+        "target": facts.target,
+        "base": run.process().base,
+        "candidate": run.candidate().map(|c| &c.commit),
+        "ready_to_start": next,
+        "under_way": run.under_way().map(|work| json!({
+            "attempt": work.attempt,
+            "stage": work.stage.name(),
+            "outside": facts.outside,
+        })),
+        "process_works_on_it": facts.busy,
+        "decided_by_other_rules": other_rules,
+        "decide_for": run.decision_point().id(),
+        "commands": if other_rules.is_none() { commands(run) } else { Vec::new() },
+        "counters": run.counters(),
+    }))
+}
+
+pub fn status(store: &Store, home: &Path, run: &Run) -> Result<(), Failure> {
+    let facts = facts(store, home, run)?;
+    let (state, reason) = state(run);
+    println!("Run {}: {state}", run.id());
+    if !reason.is_empty() {
+        println!("  Reason:    {reason}");
+    }
+    println!("  Target:    {} at {}", facts.target, run.process().base);
+    if let Some(candidate) = run.candidate() {
+        println!("  Candidate: {}", candidate.commit);
+        if let (_, Some(repository), _) = store.open_run(run.id())? {
+            let clone = clone_directory(home, &repository);
+            println!(
+                "  Changes:   git --git-dir='{}' diff {} {}",
+                clone.display(),
+                run.process().base,
+                candidate.commit
+            );
+        }
+    }
+    for evidence in run.evidence() {
+        if let StageResult::Merge(result) = &evidence.result {
+            println!("  Merge:     {result:?}");
+        }
+    }
+    if let Some(output) = last_merge(store, &facts.history)
+        && let Some(merge) = output.merge
+    {
+        match merge.checkout {
+            Checkout::None => println!("  Checkout:  the target is not checked out"),
+            Checkout::Updated => println!("  Checkout:  updated"),
+            Checkout::Pending(reason) => {
+                println!("  Checkout:  NOT UPDATED: {reason}");
+                println!(
+                    "             when that is resolved: git read-tree -m -u {} {}",
+                    merge.old, merge.new
+                );
+            }
+        }
+    }
+    if let (Some(work), Some(outside)) = (run.under_way(), facts.outside) {
+        println!(
+            "  Under way: attempt {} ({}), {outside:?}{}",
+            work.attempt,
+            work.stage.name(),
+            if facts.busy {
+                ""
+            } else {
+                ", and no process works on the run"
+            }
+        );
+    }
+    if let Some(rules) = other_rules(&facts.history) {
+        println!(
+            "  Decided by rules {rules}, but this program has rules {}. It can only be inspected.",
+            processfile::engine::RULES
+        );
+        return Ok(());
+    }
+    let commands = commands(run);
+    if !commands.is_empty() {
+        println!("  Possible now:");
+        for command in commands {
+            println!("    {command}");
+        }
+    }
+    Ok(())
+}
+
+fn last_merge(store: &Store, history: &[Recorded]) -> Option<Output> {
+    let digest = history.last()?.artifact.as_ref()?;
+    match store.artifact(digest).ok()?.body {
+        Body::Output(output) => Some(*output),
+        Body::Task(_) => None,
+    }
+}
+
+pub fn inspect(store: &Store, home: &Path, id: &str, as_json: bool) -> Result<(), Failure> {
+    let run = store.load(id)?;
+    let history = store.history(id)?;
+    // An artifact that is missing or damaged is reported in its place.
+    let artifact = |recorded: &Recorded| {
+        let digest = recorded.artifact.as_ref()?;
+        Some(store.artifact(digest).map_err(|e| e.to_string()))
+    };
+    if as_json {
+        let events: Vec<_> = history
+            .iter()
+            .map(|recorded| {
+                let mut event = json!(recorded);
+                event["content"] = match artifact(recorded) {
+                    None => Value::Null,
+                    Some(Ok(artifact)) => json!(artifact.body),
+                    Some(Err(flaw)) => json!({ "flaw": flaw }),
+                };
+                event
+            })
+            .collect();
+        let validity: serde_json::Map<_, _> = Stage::ORDER
+            .into_iter()
+            .map(|stage| (stage.name(), json!(run.validity(stage))))
+            .collect();
+        let output = json!({
+            "status": status_json(store, home, &run)?,
+            "validity": validity,
+            "run": run,
+            "events": events,
+        });
+        println!("{output:#}");
+        return Ok(());
+    }
+    status(store, home, &run)?;
+    println!("\nEvidence");
+    for stage in Stage::ORDER {
+        println!("  {:<14} {:?}", stage.name(), run.validity(stage));
+    }
+    if !run.findings().is_empty() {
+        println!("\nFindings");
+    }
+    for (id, tracked) in run.findings() {
+        println!(
+            "  {} [{:?}] {:?}: {}",
+            id.0, tracked.finding.severity, tracked.disposition, tracked.finding.summary
+        );
+    }
+    println!("\nEvents");
+    for recorded in &history {
+        println!(
+            "  {:>3} {} {}",
+            recorded.sequence,
+            recorded.recorded_at,
+            describe(&recorded.entry)
+        );
+        match artifact(recorded) {
+            Some(Ok(artifact)) => {
+                if let Body::Output(output) = artifact.body {
+                    show_output(&output);
+                }
+            }
+            Some(Err(flaw)) => println!("        ! {flaw}"),
+            None => {}
+        }
+        for decision in &recorded.decisions {
+            println!("        -> {:?}: {}", decision.kind, decision.outcome);
+        }
+    }
+    Ok(())
+}
+
+fn show_output(output: &Output) {
+    if let Some(summary) = &output.summary {
+        println!("        {summary}");
+    }
+    if let StageResult::Test(checks) | StageResult::PreMerge(checks) = &output.result {
+        for (name, status) in checks {
+            println!("        {name}: {status:?}");
+        }
+    }
+    for execution in &output.executions {
+        println!(
+            "        `{}` took {} ms, exit code {:?}, logs {} and {}",
+            execution.command,
+            execution.milliseconds,
+            execution.code,
+            execution.stdout.file,
+            execution.stderr.file
+        );
+    }
+}
+
+fn describe(entry: &Entry) -> String {
+    match entry {
+        Entry::Created { .. } => "created".into(),
+        Entry::Event(Event::Started(work)) => {
+            format!("started {} {}", work.attempt, work.stage.name())
+        }
+        Entry::Event(Event::Finished { attempt, end }) => match end {
+            End::Completed { result, .. } => {
+                format!("finished {attempt} {}", result.stage().name())
+            }
+            end => format!("finished {attempt} without a result: {end:?}"),
+        },
+        Entry::Event(Event::TargetRead { moved, .. }) => match moved {
+            true => "the target has moved".into(),
+            false => "the target is still at the base".into(),
+        },
+        Entry::Event(Event::Refreshed { .. }) => "refreshed the base".into(),
+        Entry::Event(Event::MergeChecked { attempt, found }) => {
+            format!("looked for the merge of attempt {attempt}: {found:?}")
+        }
+        Entry::Event(Event::Resumed { .. }) => "resumed".into(),
+        Entry::Event(Event::Decided { action, .. }) => format!("a person decided: {action:?}"),
+    }
+}
