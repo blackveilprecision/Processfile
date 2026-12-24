@@ -30,3 +30,21 @@ An open milestone issue has exactly one status label: `planned`, `in-progress`, 
 Until the review is done, never use a commit message that closes the issue, such as "fixes" or "closes" with its number. Write "part of" and the number instead.
 
 If GitHub is unavailable, keep working and update the issues later.
+
+## Maintaining the documentation
+
+Each kind of statement has one place:
+- **Vision documents** explain the purpose and goals.
+- **`docs/architecture.md`** defines system behavior, architectural invariants, component responsibilities, trust boundaries and contracts between components.
+- **Milestone briefs** define implementation scope and acceptance scenarios.
+- **Source code and comments** explain mechanisms and decisions that are not obvious.
+- **Automated tests** exercise required behavior and edge cases.
+- **GitHub issues** track progress, deviations, review findings and known limitations.
+
+Rules:
+- Update the architecture when intended behavior, a guarantee, a trust boundary, a component's responsibility or a contract between components changes.
+- Document a correction to an implementation in source comments and regression tests, where appropriate. It belongs in the architecture only if it changes or clarifies a guarantee.
+- Keep the architecture within five pages. Condense what is there before adding to it, but never silently remove or weaken a requirement to fit.
+- Define each requirement in one place, and link to it instead of repeating it.
+- Keep section numbers and headings stable where practical, because code, briefs and issues refer to them. Update the references whenever sections change.
+- If a necessary requirement does not fit, report the conflict and let a person decide.
