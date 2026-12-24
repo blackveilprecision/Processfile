@@ -1,21 +1,24 @@
 //! Carries out what the engine asks for, one step at a time, until the run waits for something.
 //!
-//! An attempt is only launched right after its start was newly recorded, and never because a record of it is found. One
-//! process at a time works on a run. What an earlier process left under way is not touched; reconciling it is part of
-//! milestone 1a.5, and refreshing the base part of 1a.6.
+//! One process at a time works on a run. If it is cut off, the next one carries out the same attempt again, step by step:
+//! whatever was launched is waited for and collected instead of launched a second time, and the workspace is only prepared
+//! for something that was not launched yet. So nothing here may depend on what only this process remembers. Refreshing the
+//! base is part of milestone 1a.6.
 
-use crate::artifact::{Agent, Execution, Output};
+use crate::artifact::{Agent, Ending, Execution, Output};
 use crate::config::{Config, Role, RunOn, Snapshot};
-use crate::engine::{AttemptState, End, Event, MergeResult, Next, Run, StageResult, Work};
+use crate::engine::{AttemptState, End, Event, MergeResult, Next, Run, StageResult, Status, Work};
 use crate::evidence::Sources;
+use crate::fault;
 use crate::git::{Failure, Git, branch};
 use crate::merge;
 use crate::model::{CheckStatus, Digest, Stage};
 use crate::runtime;
 use crate::store::{Delivery, Entry, Store};
-use crate::supervisor::{self, Progress};
+use crate::supervisor::{self, Outcome, Progress, Standing, write_whole};
 use crate::workspace::{Refusal, Workspace, clone_directory};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, TryLockError};
 use std::path::{Path, PathBuf};
@@ -72,7 +75,7 @@ pub enum Outside {
     Executing,
     /// Everything that was launched has ended, but the outcome is not recorded.
     AwaitingOutcome,
-    /// It cannot be told whether something still runs or what it did.
+    /// It cannot be told from here whether something still runs or what it did. `resume` finds out.
     NeedsReconciliation,
 }
 
@@ -132,6 +135,15 @@ struct Executor<'a> {
     epoch: u32,
     /// The last event of the run that this process knows of, to give its own events new identifiers.
     sequence: u32,
+    /// What had to be done for the current attempt because an earlier process was cut off.
+    recovered: RefCell<Vec<String>>,
+}
+
+/// What came of one check, recorded as soon as it is known. The workspace that shows it is used for the next check.
+#[derive(Serialize, Deserialize)]
+struct Judged {
+    status: CheckStatus,
+    execution: Option<Execution>,
 }
 
 /// Works on a run until there is nothing left to do. The caller holds the run.
@@ -144,7 +156,8 @@ pub fn work(
 ) -> Result<(Run, Stop), Failure> {
     let epoch = store.take_over(run)?;
     let (state, repository, sequence) = store.open_run(run)?;
-    if state.next() == Next::Wait {
+    // A cancelled run may still have something to stop.
+    if state.next() == Next::Wait && state.under_way().is_none() {
         return Ok((state, Stop::Waiting));
     }
     if let Some(stop) = unsupported(&state) {
@@ -154,13 +167,16 @@ pub fn work(
     let user = Git::at(&repository).held_by(hold.0.clone());
     let snapshot = store.snapshot(&state.process().snapshot)?;
     let config = snapshot.config()?;
-    let workspace = Workspace::prepare(
+    let workspace = Workspace::of(
         &user,
         &clone_directory(home, &repository),
         &run_directory(home, run),
         run,
         &state.process().base,
-    )?;
+    );
+    if state.status() != &Status::Stopped {
+        workspace.prepare(&user)?;
+    }
     let mut executor = Executor {
         store,
         home,
@@ -171,6 +187,7 @@ pub fn work(
         run: state,
         epoch,
         sequence,
+        recovered: RefCell::default(),
     };
     let stop = executor.drive(report)?;
     Ok((executor.run, stop))
@@ -178,12 +195,9 @@ pub fn work(
 
 fn unsupported(run: &Run) -> Option<Stop> {
     let message = match run.next() {
-        Next::Await(work) => format!(
-            "attempt {} ({}) was started by an earlier process, and its outcome is not recorded. It is not started \
-             again. Collecting it follows in milestone 1a.5; until then, the run can only be cancelled",
-            work.attempt,
-            work.stage.name()
-        ),
+        Next::Await(work) if work.stage == Stage::Merge => {
+            "it is unknown whether the merge happened".into()
+        }
         Next::CheckMerge { attempt } => format!(
             "it is unknown whether merge attempt {attempt} moved the target. Finding out follows in milestone 1a.5"
         ),
@@ -200,29 +214,28 @@ fn unsupported(run: &Run) -> Option<Stop> {
 impl Executor<'_> {
     fn drive(&mut self, report: &mut dyn FnMut(&str)) -> Result<Stop, Failure> {
         loop {
+            if let Some(stop) = unsupported(&self.run) {
+                return Ok(stop);
+            }
             match self.run.next() {
-                Next::Wait => return Ok(Stop::Waiting),
                 Next::Run(work) => {
                     let id = format!("{}/{}/started", self.run.id(), work.attempt);
                     if !self.deliver(id, Event::Started(work.clone()), None)? {
                         return Err("the attempt was started by another process".into());
                     }
+                    fault::point("attempt-started");
                     report(&format!("{} {} ...", work.attempt, work.stage.name()));
-                    let (end, output) = self.attempt(&work)?;
-                    report(&format!(
-                        "{} {}: {}",
-                        work.attempt,
-                        work.stage.name(),
-                        summary(&end)
-                    ));
-                    let id = format!("{}/{}/finished", self.run.id(), work.attempt);
-                    let finished = Event::Finished {
-                        attempt: work.attempt,
-                        end,
-                        flags: output.iter().flat_map(|o| o.flags.clone()).collect(),
-                    };
-                    self.deliver(id, finished, output)?;
+                    self.conclude(&work, report)?;
                 }
+                Next::Await(work) => {
+                    let name = work.stage.name();
+                    report(&format!("{} {name}: continuing ...", work.attempt));
+                    self.conclude(&work, report)?;
+                }
+                Next::Wait => match self.run.under_way().cloned() {
+                    Some(work) => self.conclude(&work, report)?,
+                    None => return Ok(Stop::Waiting),
+                },
                 Next::ReadTarget { evidence } => {
                     let reference = branch(&self.config.target);
                     let now = self.user.commit(&reference)?;
@@ -230,11 +243,38 @@ impl Executor<'_> {
                     let moved = now != self.run.process().base;
                     self.observe(Event::TargetRead { evidence, moved })?;
                 }
-                Next::Await(_) | Next::CheckMerge { .. } | Next::Refresh { .. } => {
-                    return Ok(unsupported(&self.run).unwrap_or(Stop::Waiting));
-                }
+                Next::CheckMerge { .. } | Next::Refresh { .. } => return Ok(Stop::Waiting),
             }
         }
+    }
+
+    /// Carries out an attempt whose start is recorded, and records its end.
+    fn conclude(&mut self, work: &Work, report: &mut dyn FnMut(&str)) -> Result<(), Failure> {
+        let (end, output) = self.attempt(work)?;
+        let name = work.stage.name();
+        report(&format!("{} {name}: {}", work.attempt, summary(&end)));
+        let id = format!("{}/{}/finished", self.run.id(), work.attempt);
+        let finished = Event::Finished {
+            attempt: work.attempt,
+            end,
+            flags: output.iter().flat_map(|o| o.flags.clone()).collect(),
+        };
+        fault::point("attempt-ended");
+        self.deliver(id, finished, output)?;
+        fault::point("attempt-recorded");
+        Ok(())
+    }
+
+    /// Whether this process is still to go on. Fails if another one has taken over.
+    fn standing(&self) -> Result<Standing, Failure> {
+        let run = self.run.id();
+        if self.store.epoch(run)? != self.epoch {
+            return Err(crate::store::Error::NotOwner.into());
+        }
+        Ok(match self.store.load(run)?.status() {
+            Status::Stopped => Standing::Cancelled,
+            _ => Standing::Wanted,
+        })
     }
 
     /// Returns whether the event is new.
@@ -261,20 +301,50 @@ impl Executor<'_> {
         self.deliver(id, event, None)
     }
 
-    /// Fails only if it is unknown what became of the attempt. Its end is then not reported, so nothing repeats it.
+    /// Fails only if it is unknown what became of the attempt. Its end is then not reported, and the next process looks
+    /// again.
     fn attempt(&self, work: &Work) -> Result<Attempted, Failure> {
         let directory = attempt_directory(self.home, self.run.id(), work.attempt);
-        let attempts = directory.parent().ok_or("no directory")?;
-        fs::create_dir_all(attempts)?;
-        // There is one only if this attempt was launched before.
-        fs::create_dir(&directory)?;
-        match work.stage {
-            Stage::Test => self.checks(work, RunOn::PostImplementation, &directory),
-            Stage::PreMerge => self.checks(work, RunOn::PreMerge, &directory),
-            Stage::Merge => self.merge(work, &directory),
-            Stage::Verdict | Stage::Approve => Err("the engine decides this by itself".into()),
-            _ => self.agent(work, &directory),
+        fs::create_dir_all(&directory)?;
+        self.recovered.borrow_mut().clear();
+        let (end, output) = self.carry_out(work, &directory)?;
+        // What is kept was written down in the clone at once, so it includes what an earlier process found.
+        let (kept, recovered) = (self.workspace.kept(work.attempt)?, self.recovered.take());
+        if output.is_none() && kept.is_empty() && recovered.is_empty() {
+            return Ok((end, None));
         }
+        let output = output.unwrap_or_else(|| self.output(work));
+        Ok((
+            end,
+            Some(Output {
+                kept,
+                recovered,
+                ..output
+            }),
+        ))
+    }
+
+    fn carry_out(&self, work: &Work, directory: &Path) -> Result<Attempted, Failure> {
+        match work.stage {
+            Stage::Test => self.checks(work, RunOn::PostImplementation, directory),
+            Stage::PreMerge => self.checks(work, RunOn::PreMerge, directory),
+            Stage::Merge => self.merge(work, directory),
+            Stage::Verdict | Stage::Approve => Err("the engine decides this by itself".into()),
+            _ => self.agent(work, directory),
+        }
+    }
+
+    /// Runs a command, or waits for it if it was launched before. `None` means that it is not wanted any more.
+    fn execute(
+        &self,
+        place: &Path,
+        request: &supervisor::Request,
+    ) -> Result<Option<Outcome>, Failure> {
+        if !place.exists() && self.standing()? == Standing::Cancelled {
+            return Ok(None);
+        }
+        let mut recovered = self.recovered.borrow_mut();
+        supervisor::run(place, request, &|| self.standing(), &mut recovered).map(Some)
     }
 
     /// The commit that a stage is about. Plans are made for the base.
@@ -298,6 +368,7 @@ impl Executor<'_> {
             summary: None,
             executions: Vec::new(),
             kept: BTreeMap::new(),
+            recovered: Vec::new(),
             merge: None,
         }
     }
@@ -319,10 +390,17 @@ impl Executor<'_> {
     fn agent(&self, work: &Work, directory: &Path) -> Result<Attempted, Failure> {
         let mut output = self.output(work);
         let commit = self.commit(work.stage);
-        let tree = match self.prepare(work, commit, &mut output) {
-            Ok(tree) => tree,
-            Err(e) => return Ok(not_started(e)),
-        };
+        let (name, _) = self.role(work.stage);
+        if !directory.join(name).exists() {
+            if self.standing()? == Standing::Cancelled {
+                return Ok((End::Interrupted, None));
+            }
+            if let Err(e) = self.prepare(work, commit) {
+                return Ok(not_started(e));
+            }
+            fault::point("workspace-prepared");
+        }
+        let tree = self.workspace.clone.tree(commit)?;
         let mut returned = self.launch(work, directory, false, &mut output)?;
         if work.stage == Stage::Implement {
             if returned.is_ok() {
@@ -330,8 +408,7 @@ impl Executor<'_> {
             }
         } else {
             // Whatever became of the turn, the next one would remove these files.
-            let disturbed = self.disturbed(work, commit, &tree, &mut output);
-            let (name, _) = self.role(work.stage);
+            let disturbed = self.disturbed(work, commit, &tree, &output);
             if let (Some(reason), Ok(_)) = (disturbed, &returned) {
                 let reason = format!("the {name} must not change the workspace, but it {reason}");
                 returned = Err(End::Incomplete(reason));
@@ -362,17 +439,14 @@ impl Executor<'_> {
         }
     }
 
-    /// Prepares the workspace of a stage. For one that uses `check`, returns the tree that has to be there afterwards.
-    fn prepare(&self, work: &Work, commit: &str, output: &mut Output) -> Result<String, Failure> {
-        if work.stage == Stage::Implement {
-            let last = self.run.candidate().map(|c| c.commit.as_str());
-            let name = format!("{}-work", work.attempt);
-            let kept = self.workspace.repair_work(last.unwrap_or(commit), &name)?;
-            output.kept.extend(kept.map(|commit| (name, commit)));
-        } else {
-            self.workspace.show(commit)?;
+    /// Prepares the workspace of a stage.
+    fn prepare(&self, work: &Work, commit: &str) -> Result<(), Failure> {
+        if work.stage != Stage::Implement {
+            return self.workspace.show(commit);
         }
-        self.workspace.clone.tree(commit)
+        let last = self.run.candidate().map(|c| c.commit.as_str());
+        let name = format!("{}-work", work.attempt);
+        self.workspace.repair_work(last.unwrap_or(commit), &name)
     }
 
     /// Runs the agent once, and adds whatever it returned to the output. The inner error says how the attempt ends if the
@@ -391,11 +465,12 @@ impl Executor<'_> {
             false => ("", ""),
         };
         let file = |name: &str| directory.join(format!("{name}{suffix}"));
-        let (script, returned) = (directory.join("script.yaml"), file("output.json"));
-        fs::write(
-            &script,
-            runtime::mock_script(&self.snapshot, kind.script.as_deref()),
-        )?;
+        let place = file(name);
+        let (script, returned) = (file("script.yaml"), file("output.json"));
+        if !place.exists() {
+            let content = runtime::mock_script(&self.snapshot, kind.script.as_deref());
+            fs::write(&script, content)?;
+        }
         let key = format!("{}{key}", work.stage.name());
         let turn = self.turn(work.stage)?;
         let workspace = match work.stage {
@@ -411,9 +486,10 @@ impl Executor<'_> {
             environment: self.environment(work),
             seconds: role.timeout.seconds,
         };
-        let execution = match supervisor::run(&file(name), &request)? {
-            Ok(execution) => execution,
-            Err(reason) => return Ok(Err(End::FailedToStart(reason))),
+        let execution = match self.execute(&place, &request)? {
+            Some(Outcome::Ran(execution)) => execution,
+            Some(Outcome::NotStarted(reason)) => return Ok(Err(End::FailedToStart(reason))),
+            None => return Ok(Err(End::Interrupted)),
         };
         let runtime::Read {
             answer,
@@ -434,7 +510,7 @@ impl Executor<'_> {
             answer.result
         });
         Ok(match failure {
-            Some(reason) => Err(End::Incomplete(reason)),
+            Some(end) => Err(end),
             None => answer.map_err(End::Incomplete),
         })
     }
@@ -450,7 +526,14 @@ impl Executor<'_> {
             let candidate = self.workspace.candidate(&self.snapshot, &self.config);
             candidate.unwrap_or_else(|e| Err(Refusal::Other(e.to_string())))
         };
-        let mut candidate = examine();
+        let (name, _) = self.role(work.stage);
+        let mut candidate = if directory.join(format!("{name}-follow-up")).exists() {
+            // It was asked already, and may have changed everything since.
+            let reason = "not everything was committed at first";
+            Err(Refusal::Uncommitted(reason.into()))
+        } else {
+            examine()
+        };
         if let Err(Refusal::Uncommitted(first)) = &candidate {
             match self.launch(work, directory, true, output)? {
                 Ok(_) => candidate = examine(),
@@ -478,22 +561,13 @@ impl Executor<'_> {
 
     /// Why the result of the last execution does not count, although its processes ended well. Only an arbiter may change
     /// files, to reproduce a problem. Every change is kept.
-    fn disturbed(
-        &self,
-        work: &Work,
-        commit: &str,
-        tree: &str,
-        output: &mut Output,
-    ) -> Option<String> {
+    fn disturbed(&self, work: &Work, commit: &str, tree: &str, output: &Output) -> Option<String> {
         let last = &output.executions.last()?.name;
         let name = format!("{}-{last}", work.attempt);
         let arbiter = matches!(work.stage, Stage::ArbitratePlan | Stage::Arbitrate);
         match self.workspace.disturbed(commit, tree, &name) {
             Ok(None) => None,
-            Ok(Some(found)) => {
-                output.kept.insert(name, found.commit);
-                (!(arbiter && found.only_files)).then_some(found.reason)
-            }
+            Ok(Some(found)) => (!(arbiter && found.only_files)).then_some(found.reason),
             Err(e) => Some(format!("left a workspace that cannot be examined: {e}")),
         }
     }
@@ -516,32 +590,59 @@ impl Executor<'_> {
 
     fn checks(&self, work: &Work, trigger: RunOn, directory: &Path) -> Result<Attempted, Failure> {
         let commit = self.commit(work.stage);
-        if let Err(e) = self.workspace.show(commit) {
-            return Ok(not_started(e));
+        let checks = self.config.checks.iter();
+        let checks: Vec<_> = checks
+            .filter(|(_, c)| c.run_on.contains(&trigger))
+            .collect();
+        let launched = |name: &String| directory.join(name).exists();
+        if !checks.iter().any(|(name, _)| launched(name)) {
+            if self.standing()? == Standing::Cancelled {
+                return Ok((End::Interrupted, None));
+            }
+            if let Err(e) = self.workspace.show(commit) {
+                return Ok(not_started(e));
+            }
+            fault::point("workspace-prepared");
         }
         let (mut results, mut output) = (BTreeMap::new(), self.output(work));
         // The check that may have left something behind, and why nothing can be examined after it.
         let (mut suspect, mut unusable) = (None::<&String>, None::<String>);
-        for (name, check) in &self.config.checks {
-            if !check.run_on.contains(&trigger) {
+        for (name, check) in checks {
+            let place = directory.join(name);
+            let record = place.join("judged.json");
+            if let Ok(judged) = fs::read(&record) {
+                // The workspace has been used for something else since, but everything about this check is known.
+                let Judged { status, execution } = serde_json::from_slice(&judged)?;
+                output.executions.extend(execution);
+                suspect = (status != CheckStatus::Passed).then_some(name);
+                results.insert(name.clone(), status);
                 continue;
             }
-            if let Some(suspect) = suspect.take().filter(|_| unusable.is_none())
-                && let Err(e) = self.workspace.show(commit)
-            {
-                unusable = Some(format!(
-                    "not run, because the workspace could not be restored after `{suspect}`: {e}"
-                ));
+            let trusted = self.workspace.overlaid(commit, &check.trusted_files);
+            if !launched(name) {
+                if let Some(suspect) = suspect.take().filter(|_| unusable.is_none())
+                    && let Err(e) = self.workspace.show(commit)
+                {
+                    unusable = Some(format!(
+                        "not run, because the workspace could not be restored after `{suspect}`: {e}"
+                    ));
+                }
+                if let Some(reason) = &unusable {
+                    results.insert(name.clone(), CheckStatus::NoResult(reason.clone()));
+                    continue;
+                }
+                let filled = match &trusted {
+                    Ok(tree) => self.workspace.fill(tree).map_err(|e| e.to_string()),
+                    Err(e) => Err(e.to_string()),
+                };
+                match filled {
+                    Ok(()) => {}
+                    Err(e) if output.executions.is_empty() => {
+                        return Ok((End::FailedToStart(e), None));
+                    }
+                    Err(e) => return Ok((End::Incomplete(e), Some(output))),
+                }
             }
-            if let Some(reason) = &unusable {
-                results.insert(name.clone(), CheckStatus::NoResult(reason.clone()));
-                continue;
-            }
-            let tree = match self.workspace.overlay(commit, &check.trusted_files) {
-                Ok(tree) => tree,
-                Err(e) if output.executions.is_empty() => return Ok(not_started(e)),
-                Err(e) => return Ok((End::Incomplete(e.to_string()), Some(output))),
-            };
             let request = supervisor::Request {
                 name: name.clone(),
                 shown: check.command.clone(),
@@ -551,22 +652,34 @@ impl Executor<'_> {
                 environment: self.environment(work),
                 seconds: check.timeout.seconds,
             };
-            let status = match supervisor::run(&directory.join(name), &request)? {
-                Err(reason) => CheckStatus::NoResult(reason),
-                Ok(execution) => {
+            let judged = match self.execute(&place, &request)? {
+                None => return Ok((End::Interrupted, Some(output))),
+                Some(Outcome::NotStarted(reason)) => Judged {
+                    status: CheckStatus::NoResult(reason),
+                    execution: None,
+                },
+                Some(Outcome::Ran(execution)) => {
+                    let interrupted = matches!(failure(&execution), Some(End::Interrupted));
                     let status = check_status(&execution);
-                    output.executions.push(execution);
+                    output.executions.push(execution.clone());
                     // A check that changes what it examines has examined something else.
-                    match self.disturbed(work, commit, &tree, &mut output) {
-                        Some(reason) => CheckStatus::NoResult(format!("it {reason}")),
-                        None => status,
+                    let disturbed = self.disturbed(work, commit, &trusted?, &output);
+                    if interrupted {
+                        return Ok((End::Interrupted, Some(output)));
+                    }
+                    let none = |reason| CheckStatus::NoResult(format!("it {reason}"));
+                    Judged {
+                        status: disturbed.map_or(status, none),
+                        execution: Some(execution),
                     }
                 }
             };
+            write_whole(&record, &judged)?;
+            fault::point("check-judged");
             // What a check left behind must not help the next one to pass. Only a check that passed and changed no file
             // may leave something: ordinary build output, which Git ignores.
-            suspect = (status != CheckStatus::Passed).then_some(name);
-            results.insert(name.clone(), status);
+            suspect = (judged.status != CheckStatus::Passed).then_some(name);
+            results.insert(name.clone(), judged.status);
         }
         output.result = Some(match trigger {
             RunOn::PostImplementation => StageResult::Test(results),
@@ -619,20 +732,22 @@ fn not_started(error: Failure) -> Attempted {
 }
 
 /// Why an agent's execution was no complete turn.
-fn failure(execution: &Execution) -> Option<String> {
-    match execution.code {
-        _ if execution.timed_out => Some("the time limit was reached".into()),
-        Some(0) => None,
-        Some(code) => Some(format!("exit code {code}")),
-        None => Some("ended by a signal".into()),
-    }
+fn failure(execution: &Execution) -> Option<End> {
+    let reason = match (execution.ending, execution.code) {
+        (Ending::Cancelled | Ending::Unseen, _) => return Some(End::Interrupted),
+        (Ending::TimedOut, _) => "the time limit was reached".into(),
+        (Ending::Exited, Some(0)) => return None,
+        (Ending::Exited, Some(code)) => format!("exit code {code}"),
+        (Ending::Exited, None) => "ended by a signal".into(),
+    };
+    Some(End::Incomplete(reason))
 }
 
 /// §9: only exit 0 passes, and only a failure of the check itself counts as one.
 fn check_status(execution: &Execution) -> CheckStatus {
     let none = |reason: &str| CheckStatus::NoResult(reason.into());
     match execution.code {
-        _ if execution.timed_out => none("the time limit was reached"),
+        _ if execution.ending != Ending::Exited => none("the time limit was reached"),
         Some(0) => CheckStatus::Passed,
         // What a shell returns if it cannot execute or find a command.
         Some(126) => none("the command cannot be executed"),

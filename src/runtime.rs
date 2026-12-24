@@ -15,6 +15,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+use std::thread;
+use std::time::Duration;
 
 /// The hidden command of this program that plays an agent.
 pub const COMMAND: &str = "__mock";
@@ -186,6 +188,8 @@ enum Action {
     Commit(String),
     /// Runs this in a shell, which must succeed and can write to `$OUTPUT` what it hands in.
     Run(String),
+    /// Waits until this file exists.
+    WaitFor(String),
     /// Hands in this output.
     Return(Value),
     /// Hands in this text, whatever it is.
@@ -220,6 +224,11 @@ pub fn mock(script: &Path, output: &Path, stage: &str, turn: usize) -> Result<i3
                     .status()?;
                 if !status.success() {
                     return Err(format!("`{command}` failed: {status}").into());
+                }
+            }
+            Action::WaitFor(path) => {
+                while !Path::new(path).exists() {
+                    thread::sleep(Duration::from_millis(20));
                 }
             }
             Action::Return(value) => fs::write(output, value.to_string())?,

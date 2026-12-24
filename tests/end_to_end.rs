@@ -5,7 +5,7 @@ mod cli;
 use cli::{APPROVAL, AUTOMATIC, Project};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::Duration;
 
 /// The merge is what was validated: the target's old tip and the candidate are its parents, and the tree is the
@@ -720,61 +720,6 @@ fn unsupported_projects_are_refused_before_anything_starts() {
     assert_eq!(result.code, 2);
     assert!(result.text.contains("milestone 1b"), "{}", result.text);
     assert!(!project.home().exists());
-}
-
-#[test]
-fn started_attempt_is_never_launched_again() {
-    let project = Project::new(AUTOMATIC);
-    project.replace(
-        "Processfile.yaml",
-        "sh test.sh",
-        "'touch ran-$PPID; sleep 5; exit 0'",
-    );
-    project.write(".gitignore", "ran-*\n");
-    project.commit("Slow check");
-    let mut engine = project.command(&["run", "--input", "../task.md"]);
-    let mut engine = engine.stdout(Stdio::null()).spawn().unwrap();
-    let find = || {
-        let result = project.cli(&["status", "--json"]);
-        let runs: serde_json::Value = serde_json::from_str(&result.text).ok()?;
-        let run = runs[0].clone();
-        let executing =
-            run["under_way"]["stage"] == "test" && run["under_way"]["outside"] == "Executing";
-        executing.then_some(run)
-    };
-    let mut run = None;
-    while run.is_none() {
-        assert!(engine.try_wait().unwrap().is_none(), "the run ended early");
-        std::thread::sleep(Duration::from_millis(20));
-        run = find();
-    }
-    let id = run.unwrap()["run"].as_str().unwrap().to_string();
-    // While the engine works, nobody else can.
-    let result = project.cli(&["resume", &id]);
-    assert!(
-        result.text.contains("another process works on"),
-        "{}",
-        result.text
-    );
-    engine.kill().unwrap();
-    engine.wait().unwrap();
-
-    let result = project.cli(&["resume", &id]);
-    assert_eq!(result.code, 10);
-    assert!(result.text.contains("not started again"), "{}", result.text);
-    while project.status(&id)["under_way"]["outside"] == "Executing" {
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    assert_eq!(
-        project.status(&id)["under_way"]["outside"],
-        "AwaitingOutcome"
-    );
-    assert_eq!(project.cli(&["resume", &id]).code, 10);
-    let check = project.home().join("runs").join(&id).join("check");
-    let files = fs::read_dir(check).unwrap().flatten();
-    let ran = files.filter(|f| f.file_name().to_string_lossy().starts_with("ran-"));
-    assert_eq!(ran.count(), 1);
-    project.decide(&id, "cancel", 12);
 }
 
 #[test]

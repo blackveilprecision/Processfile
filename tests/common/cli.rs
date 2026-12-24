@@ -3,11 +3,25 @@
 
 use serde_json::Value;
 use std::fs;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 pub const AUTOMATIC: &str = include_str!("../../examples/greeting/automatic.yaml");
 pub const APPROVAL: &str = include_str!("../../examples/greeting/approval.yaml");
+
+/// Fails if it does not happen soon.
+pub fn until(what: &str, mut happened: impl FnMut() -> bool) {
+    let begin = Instant::now();
+    while !happened() {
+        assert!(
+            begin.elapsed() < Duration::from_secs(30),
+            "waited for {what}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
 
 pub struct Project {
     directory: tempfile::TempDir,
@@ -125,6 +139,30 @@ impl Project {
             code: output.status.code().unwrap(),
             text,
         }
+    }
+
+    /// Has the program killed at this point, like in a crash, and returns what it said until then.
+    pub fn crash(&self, arguments: &[&str], point: &str) -> String {
+        let mut command = self.command(arguments);
+        let output = command.env("PROCESSFILE_FAULT", point).output().unwrap();
+        let text = String::from_utf8_lossy(&output.stdout).into_owned()
+            + &String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.signal(), Some(9), "{point}: {text}");
+        text
+    }
+
+    /// Starts the program and does not wait for it.
+    pub fn start(&self, arguments: &[&str]) -> Child {
+        let mut command = self.command(arguments);
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        command.spawn().unwrap()
+    }
+
+    /// The latest run.
+    pub fn latest(&self) -> Option<String> {
+        let result = self.cli(&["status", "--json"]);
+        let runs: Value = serde_json::from_str(&result.text).ok()?;
+        Some(runs[0]["run"].as_str()?.into())
     }
 
     /// Starts a run, expects this exit code, and returns the run's identifier.

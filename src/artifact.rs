@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The version of the format below. Raise it with every change that older files or programs would not understand.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -45,6 +45,8 @@ pub struct Output {
     /// Files that were left behind and belong to no candidate, each as a commit in the engine's clone. The name says which
     /// attempt and execution left them.
     pub kept: BTreeMap<String, String>,
+    /// What had to be done because an earlier process was cut off.
+    pub recovered: Vec<String>,
     /// What a merge did.
     pub merge: Option<Merge>,
 }
@@ -55,20 +57,36 @@ pub struct Execution {
     /// The role or the check.
     pub name: String,
     pub command: String,
-    /// `None` if a signal ended it.
+    /// `None` if a signal ended it, or if nobody saw its end.
     pub code: Option<i32>,
-    pub timed_out: bool,
+    pub ending: Ending,
     pub milliseconds: u64,
     /// The logs stay outside the engine and the database, and can be large.
     pub stdout: Log,
     pub stderr: Log,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Ending {
+    /// By itself.
+    Exited,
+    TimedOut,
+    /// Stopped, because a person cancelled the run.
+    Cancelled,
+    /// Its supervisor was killed. It was stopped, and its logs may lack their end.
+    Unseen,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Log {
     pub file: String,
+    /// The size of the file.
     pub bytes: u64,
+    /// How much was left out in the middle, because it was too large. The execution itself may well be complete.
+    pub omitted: u64,
+    /// Something still wrote when the log was closed, although the command had ended.
+    pub open: bool,
     pub digest: Digest,
 }
 

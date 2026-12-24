@@ -1,6 +1,6 @@
 //! What `status` and `inspect` show.
 
-use processfile::artifact::{Body, Checkout, Output, Research};
+use processfile::artifact::{Body, Checkout, Ending, Log, Output, Research};
 use processfile::engine::{
     Action, End, Event, Next, PauseReason, Run, StageResult, Status, Subject, TrackedFinding, Wait,
 };
@@ -43,9 +43,14 @@ fn possible(run: &Run) -> Vec<&'static str> {
     possible
 }
 
-fn commands(run: &Run) -> Vec<String> {
+fn commands(run: &Run, busy: bool) -> Vec<String> {
     let mut commands = Vec::new();
-    if matches!(run.status(), Status::Paused { .. }) {
+    let abandoned = match run.status() {
+        Status::Running => !busy,
+        Status::Stopped => !busy && run.under_way().is_some(),
+        status => matches!(status, Status::Paused { .. }),
+    };
+    if abandoned {
         commands.push(format!("processfile resume {}", run.id()));
     }
     let point = run.decision_point().id();
@@ -177,7 +182,7 @@ pub fn status_json(store: &Store, home: &Path, run: &Run) -> Result<Value, Failu
         "process_works_on_it": facts.busy,
         "decided_by_other_rules": other_rules,
         "decide_for": run.decision_point().id(),
-        "commands": if other_rules.is_none() { commands(run) } else { Vec::new() },
+        "commands": if other_rules.is_none() { commands(run, facts.busy) } else { Vec::new() },
         "counters": run.counters(),
     }))
 }
@@ -242,7 +247,7 @@ pub fn status(store: &Store, home: &Path, run: &Run) -> Result<(), Failure> {
         );
         return Ok(());
     }
-    let commands = commands(run);
+    let commands = commands(run, facts.busy);
     if !commands.is_empty() {
         println!("  Possible now:");
         for command in commands {
@@ -446,13 +451,23 @@ fn show_output(output: &Output) {
     }
     for execution in &output.executions {
         println!(
-            "        `{}` took {} ms, exit code {:?}, logs {} and {}",
-            execution.command,
-            execution.milliseconds,
-            execution.code,
-            execution.stdout.file,
-            execution.stderr.file
+            "        `{}` took {} ms, exit code {:?}",
+            execution.command, execution.milliseconds, execution.code
         );
+        match execution.ending {
+            Ending::Exited => {}
+            Ending::TimedOut => println!("          stopped at the time limit"),
+            Ending::Cancelled => println!("          stopped, because the run was cancelled"),
+            Ending::Unseen => println!(
+                "          INCOMPLETE: its supervisor was killed, so nobody saw its end. The logs may lack theirs"
+            ),
+        }
+        for log in [&execution.stdout, &execution.stderr] {
+            println!("          log {}{}", log.file, explain_log(log));
+        }
+    }
+    for what in &output.recovered {
+        println!("        recovery: {what}");
     }
     for (name, commit) in &output.kept {
         println!("        files that {name} left behind are kept in commit {commit}");
@@ -476,6 +491,18 @@ fn show_output(output: &Output) {
             feedback.category, feedback.observation
         );
     }
+}
+
+fn explain_log(log: &Log) -> String {
+    let mut text = String::new();
+    if log.omitted > 0 {
+        let omitted = log.omitted;
+        text = format!(", SHORTENED: {omitted} bytes were left out in the middle");
+    }
+    if log.open {
+        text += ", CLOSED EARLY: something still wrote after the command had ended";
+    }
+    text
 }
 
 fn describe(entry: &Entry) -> String {

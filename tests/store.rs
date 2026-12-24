@@ -302,6 +302,7 @@ fn decision_for_one_run_never_authorizes_another() {
         let mut delivery = mirror(&mut sim).delivery(&before, &event);
         delivery.run = "other".into();
         delivery.id = format!("other {}", delivery.id);
+        delivery.epoch = Some(0);
         other = sim.store().apply(&delivery).unwrap().run;
     }
     assert_eq!(other.evidence_id(), sim.run.evidence_id());

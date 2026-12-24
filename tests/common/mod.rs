@@ -180,6 +180,7 @@ impl Mirror {
                 summary: None,
                 executions: Vec::new(),
                 kept: BTreeMap::new(),
+                recovered: Vec::new(),
                 merge: None,
             }),
             _ => None,
@@ -202,7 +203,10 @@ impl Mirror {
     ) {
         // Another process takes over. Its predecessor cannot do anything any more.
         if self.sent % 7 == 3 {
-            let late = self.delivery(before, event);
+            let late = Delivery {
+                output: None,
+                ..self.delivery(before, event)
+            };
             self.epoch = self.store.take_over(&self.run).unwrap();
             assert!(matches!(self.store.apply(&late), Err(Error::NotOwner)));
         }

@@ -3,6 +3,7 @@
 //! The engine owns a bare clone per project. Nothing that a run executes gets to see the user's repository.
 
 use crate::config::{self, Config, Snapshot};
+use crate::fault;
 use crate::git::{self, Change, Failure, Git};
 use crate::model::{Candidate, Digest, PathReason};
 use std::collections::{BTreeMap, BTreeSet};
@@ -18,8 +19,6 @@ const EMAIL: &str = "processfile@localhost";
 #[derive(Debug)]
 pub struct Disturbance {
     pub reason: String,
-    /// The commit in the clone that keeps what was found.
-    pub commit: String,
     /// Only files changed. The same commit is still checked out.
     pub only_files: bool,
 }
@@ -66,46 +65,56 @@ pub fn check_supported(git: &Git, commit: &str) -> Result<(), Failure> {
 }
 
 impl Workspace {
-    /// Creates what does not exist yet, and leaves alone what does.
-    pub fn prepare(
-        user: &Git,
-        clone: &Path,
-        directory: &Path,
-        run: &str,
-        base: &str,
-    ) -> Result<Self, Failure> {
-        if !clone.exists() {
-            create_clone(user, clone)?;
-        }
+    /// Where everything is, or will be once it is prepared.
+    pub fn of(user: &Git, clone: &Path, directory: &Path, run: &str, base: &str) -> Self {
         let clone = user.beside(clone);
-        let kept = format!("refs/processfile/{run}/base");
-        if clone.commit(&kept)?.is_none() {
-            clone.fetch(user.directory(), base, &kept)?;
-        }
-        let name = format!("processfile/{run}");
-        let (work, check) = (directory.join("work"), directory.join("check"));
-        let add = |path: &Path, options: &[&str]| -> Result<(), Failure> {
-            if path.exists() {
-                return Ok(());
-            }
-            let path = path.to_str().ok_or("the state directory is not UTF-8")?;
-            let arguments = [
-                &["worktree", "add", "--quiet"],
-                options,
-                &["--", path, base],
-            ];
-            clone.run(&arguments.concat()).map(|_| ())
-        };
-        add(&work, &["-b", &name])?;
-        add(&check, &["--detach"])?;
-        Ok(Workspace {
-            work: clone.beside(work),
-            check: clone.beside(check),
+        Workspace {
+            work: clone.beside(directory.join("work")),
+            check: clone.beside(directory.join("check")),
             clone,
             run: run.into(),
-            branch: git::branch(&name),
+            branch: git::branch(&format!("processfile/{run}")),
             base: base.into(),
-        })
+        }
+    }
+
+    /// Creates what is not complete yet, and leaves alone what is.
+    pub fn prepare(&self, user: &Git) -> Result<(), Failure> {
+        let clone = &self.clone;
+        if !clone.directory().exists() {
+            create_clone(user, clone.directory())?;
+        }
+        fault::point("clone-created");
+        let kept = format!("refs/processfile/{}/base", self.run);
+        if clone.commit(&kept)?.is_none() {
+            clone.fetch(user.directory(), &self.base, &kept)?;
+        }
+        let ready = self.work.directory().with_file_name("ready");
+        if ready.exists() {
+            return Ok(());
+        }
+        // Nothing has worked here before, so whatever is there was only half created.
+        let branch = self.branch.trim_start_matches("refs/heads/");
+        for (worktree, options) in [
+            (&self.work, &["-B", branch][..]),
+            (&self.check, &["--detach"]),
+        ] {
+            let path = worktree.directory();
+            if path.exists() {
+                fs::remove_dir_all(path)?;
+            }
+            clone.run(&["worktree", "prune"])?;
+            let path = path.to_str().ok_or("the state directory is not UTF-8")?;
+            let add = [
+                &["worktree", "add", "--quiet", "--force"],
+                options,
+                &["--", path, &self.base],
+            ];
+            clone.run(&add.concat())?;
+            fault::point("worktree-added");
+        }
+        fs::File::create(ready)?;
+        Ok(())
     }
 
     /// Puts exactly this commit into `check`, without anything that an earlier stage or check left there. Fails if that
@@ -145,15 +154,14 @@ impl Workspace {
         }
     }
 
-    /// Replaces files in `check` by their version in the base, or removes them if the base has none, and returns the tree
-    /// that is there now. Git does it, so that nothing is written through a link that the candidate contains.
-    pub fn overlay<'a>(
+    /// The tree of a commit with some files as they are in the base, or without them if the base has none.
+    pub fn overlaid<'a>(
         &self,
         commit: &str,
         files: impl IntoIterator<Item = &'a String>,
     ) -> Result<String, Failure> {
         let directory = tempfile::tempdir()?;
-        let scratch = self.check.with_index(directory.path().join("index"));
+        let scratch = self.clone.with_index(directory.path().join("index"));
         scratch.run(&["read-tree", commit])?;
         for path in files {
             let entry = self.clone.entry(&self.base, path)?;
@@ -161,9 +169,14 @@ impl Workspace {
             let info = format!("{},{},{path}", entry.mode, entry.object);
             scratch.run(&["update-index", "--add", "--replace", "--cacheinfo", &info])?;
         }
-        let tree = scratch.run(&["write-tree"])?;
-        self.check.run(&["read-tree", "--reset", "-u", &tree])?;
-        Ok(tree)
+        scratch.run(&["write-tree"])
+    }
+
+    /// Puts such a tree into `check`. Git does it, so that nothing is written through a link that the candidate contains.
+    pub fn fill(&self, tree: &str) -> Result<(), Failure> {
+        self.check
+            .run(&["read-tree", "--reset", "-u", tree])
+            .map(|_| ())
     }
 
     /// Whether `check` is no longer what it was, apart from ignored files. What is there instead is kept under a name.
@@ -183,27 +196,41 @@ impl Workspace {
         } else {
             return Ok(None);
         };
-        Ok(Some(Disturbance {
-            commit: self.keep(&found, &head, name)?,
-            reason,
-            only_files,
-        }))
+        self.keep(&found, &head, name)?;
+        Ok(Some(Disturbance { reason, only_files }))
     }
 
     /// Keeps files that no candidate contains, so that a person can look at them later.
-    fn keep(&self, tree: &str, parent: &str, name: &str) -> Result<String, Failure> {
+    fn keep(&self, tree: &str, parent: &str, name: &str) -> Result<(), Failure> {
         let message = format!("Left behind by {name}");
         let commit = self
             .clone
             .run(&["commit-tree", tree, "-p", parent, "-m", &message])?;
         let reference = format!("refs/processfile/{}/kept/{name}", self.run);
         self.clone.run(&["update-ref", &reference, &commit])?;
-        Ok(commit)
+        fault::point("files-kept");
+        Ok(())
+    }
+
+    /// The commits that keep what an attempt left behind, by name.
+    pub fn kept(&self, attempt: u32) -> Result<BTreeMap<String, String>, Failure> {
+        if !self.clone.directory().exists() {
+            return Ok(BTreeMap::new());
+        }
+        let place = format!("refs/processfile/{}/kept/", self.run);
+        let format = "--format=%(objectname) %(refname)";
+        let kept = ["for-each-ref", format, &format!("{place}{attempt}-*")];
+        let kept = self.clone.run(&kept)?;
+        let kept = kept.lines().filter_map(|line| line.split_once(' '));
+        let name = |reference: &str| reference.trim_start_matches(&place).to_string();
+        Ok(kept
+            .map(|(commit, reference)| (name(reference), commit.into()))
+            .collect())
     }
 
     /// Makes sure that an implementer can continue in `work`, whatever an earlier one left there: on the branch of the run,
     /// with the base in it. Otherwise everything is kept under a name, and the work continues from the last good commit.
-    pub fn repair_work(&self, last: &str, name: &str) -> Result<Option<String>, Failure> {
+    pub fn repair_work(&self, last: &str, name: &str) -> Result<(), Failure> {
         let head = ["rev-parse", "--symbolic-full-name", "HEAD"];
         let tip = self.clone.commit(&self.branch)?;
         if let Some(tip) = &tip
@@ -212,17 +239,16 @@ impl Workspace {
                 .clone
                 .ask(&["merge-base", "--is-ancestor", &self.base, tip])?
         {
-            return Ok(None);
+            return Ok(());
         }
         let commit = self.work.run(&["rev-parse", "--verify", "HEAD^{commit}"]);
         let commit = commit.unwrap_or_else(|_| last.into());
         let found = files(&self.work, &self.clone.tree(&commit)?, &["add", "--all"])?;
-        let kept = self.keep(&found, &commit, name)?;
+        self.keep(&found, &commit, name)?;
         let branch = self.branch.trim_start_matches("refs/heads/");
         self.work
             .run(&["checkout", "--quiet", "--force", "-B", branch, last])?;
-        self.work.run(&["clean", "-ffdq"])?;
-        Ok(Some(kept))
+        self.work.run(&["clean", "-ffdq"]).map(|_| ())
     }
 
     /// The result of the implementer: a commit, never a dirty tree. The inner error says why there is none.
@@ -432,7 +458,8 @@ mod tests {
         let base = commit(&user, "Two");
         let found = definition(&user, None).unwrap();
         let (clone, runs) = (path("clone.git"), path("run"));
-        let workspace = Workspace::prepare(&user, &clone, &runs, "run", &base).unwrap();
+        let workspace = Workspace::of(&user, &clone, &runs, "run", &base);
+        workspace.prepare(&user).unwrap();
         let refused = || {
             let candidate = workspace.candidate(&found.snapshot, &found.config);
             match candidate.unwrap().unwrap_err() {
@@ -457,7 +484,8 @@ mod tests {
         let elsewhere = work.run(&["rev-parse", "HEAD"]).unwrap();
         fs::write(work.directory().join("open"), "open").unwrap();
         // The next implementer is back on the branch, and nothing is lost.
-        let kept = workspace.repair_work(&base, "1-work").unwrap().unwrap();
+        workspace.repair_work(&base, "1-work").unwrap();
+        let kept = workspace.kept(1).unwrap()["1-work"].clone();
         let clone = &workspace.clone;
         assert_eq!(
             clone.run(&["show", &format!("{kept}:open")]).unwrap(),
@@ -469,7 +497,8 @@ mod tests {
         );
         assert!(!work.directory().join("open").exists());
         assert!(refused().contains("nothing was changed"));
-        assert!(workspace.repair_work(&base, "2-work").unwrap().is_none());
+        workspace.repair_work(&base, "2-work").unwrap();
+        assert!(workspace.kept(2).unwrap().is_empty());
         // Nor does one that would undo what happened on the target.
         let branch = "processfile/run";
         work.run(&["checkout", "--quiet", "-B", branch, &older])
@@ -477,7 +506,8 @@ mod tests {
         fs::write(work.directory().join("new"), "new").unwrap();
         commit(work, "From an older base");
         assert!(refused().contains("does not contain the base"));
-        assert!(workspace.repair_work(&base, "3-work").unwrap().is_some());
+        workspace.repair_work(&base, "3-work").unwrap();
+        assert_eq!(workspace.kept(3).unwrap().len(), 1);
         fs::write(work.directory().join("new"), "new").unwrap();
         let good = commit(work, "Good");
         let candidate = workspace.candidate(&found.snapshot, &found.config);

@@ -82,6 +82,8 @@ enum Command {
     },
     #[command(name = supervisor::COMMAND, hide = true)]
     Supervise { directory: PathBuf },
+    #[command(name = supervisor::LAUNCH, hide = true)]
+    Launch { directory: PathBuf },
     #[command(name = runtime::COMMAND, hide = true)]
     Mock {
         script: PathBuf,
@@ -151,7 +153,10 @@ fn main() -> ExitCode {
             error.exit()
         }
     };
-    let internal = matches!(command, Command::Supervise { .. } | Command::Mock { .. });
+    let internal = matches!(
+        command,
+        Command::Supervise { .. } | Command::Launch { .. } | Command::Mock { .. }
+    );
     let code = match execute(command) {
         Ok(code) => code,
         Err(Trouble::Invalid(message)) => {
@@ -203,6 +208,10 @@ fn execute(command: Command) -> Result<u8, Trouble> {
         Command::Supervise { directory } => {
             supervisor::supervise(&directory)?;
             Ok(0)
+        }
+        Command::Launch { directory } => {
+            supervisor::become_command(&directory)?;
+            Ok(FAILED)
         }
         Command::Mock {
             script,

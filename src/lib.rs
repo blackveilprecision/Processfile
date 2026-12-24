@@ -13,6 +13,7 @@ pub mod diagnostics;
 pub mod engine;
 pub mod evidence;
 pub mod executor;
+pub mod fault;
 pub mod git;
 pub mod merge;
 pub mod model;
