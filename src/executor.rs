@@ -158,8 +158,9 @@ pub fn work(
 ) -> Result<(Run, Stop), Failure> {
     let epoch = store.take_over(run)?;
     let (state, repository, sequence) = store.open_run(run)?;
-    // A cancelled run may still have something to stop.
-    if state.next() == Next::Wait && state.under_way().is_none() {
+    let ended = matches!(state.status(), Status::Completed | Status::Stopped);
+    // A cancelled run may still have something to stop, and a finished one something to remove.
+    if state.next() == Next::Wait && !ended {
         return Ok((state, Stop::Waiting));
     }
     if let Some(stop) = unsupported(&state) {
@@ -176,7 +177,7 @@ pub fn work(
         run,
         &state.process().base,
     );
-    if state.status() != &Status::Stopped {
+    if !ended {
         workspace.prepare(&user)?;
     }
     let mut executor = Executor {
@@ -192,6 +193,9 @@ pub fn work(
         recovered: RefCell::default(),
     };
     let stop = executor.drive(report)?;
+    if matches!(executor.run.status(), Status::Completed | Status::Stopped) {
+        executor.clean_up(report);
+    }
     Ok((executor.run, stop))
 }
 
@@ -242,6 +246,22 @@ impl Executor<'_> {
                 Next::CheckMerge { .. } => self.check_merge(report)?,
                 Next::Refresh { .. } => return Ok(Stop::Waiting),
             }
+        }
+    }
+
+    /// A failure changes nothing about the run. `resume` tries again.
+    fn clean_up(&self, report: &mut dyn FnMut(&str)) {
+        match self.workspace.clean_up() {
+            Ok(None) => {}
+            Ok(Some(kept)) => {
+                report("removed the worktrees");
+                for (name, commit) in kept {
+                    report(&format!("kept {name} as commit {commit}"));
+                }
+            }
+            Err(e) => report(&format!(
+                "the worktrees were NOT removed, and `resume` tries again: {e}"
+            )),
         }
     }
 
@@ -443,7 +463,9 @@ impl Executor<'_> {
         }
         let last = self.run.candidate().map(|c| c.commit.as_str());
         let name = format!("{}-work", work.attempt);
-        self.workspace.repair_work(last.unwrap_or(commit), &name)
+        let recovered = &mut self.recovered.borrow_mut();
+        self.workspace
+            .repair_work(last.unwrap_or(commit), &name, recovered)
     }
 
     /// Runs the agent once, and adds whatever it returned to the output. The inner error says how the attempt ends if the
@@ -489,6 +511,7 @@ impl Executor<'_> {
             Some(Outcome::NeverBegan) | None => return Ok(Err(End::Interrupted)),
         };
         let runtime::Read {
+            limit,
             answer,
             flags,
             notes,
@@ -506,9 +529,11 @@ impl Executor<'_> {
             output.summary = answer.summary;
             answer.result
         });
-        Ok(match failure {
-            Some(end) => Err(end),
-            None => answer.map_err(End::Incomplete),
+        Ok(match (failure, limit) {
+            (Some(End::Interrupted), _) => Err(End::Interrupted),
+            (_, Some(runtime::UsageLimit { resets_at })) => Err(End::UsageLimited { resets_at }),
+            (Some(end), None) => Err(end),
+            (None, None) => answer.map_err(End::Incomplete),
         })
     }
 

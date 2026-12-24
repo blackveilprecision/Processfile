@@ -11,6 +11,8 @@ use processfile::policy::ApprovalReason;
 use processfile::store::{Entry, Recorded, Store};
 use processfile::workspace::clone_directory;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::fs;
 use std::path::Path;
 
 /// What a person can decide now. The engine is asked, instead of repeating its rules here.
@@ -86,7 +88,7 @@ fn state(run: &Run) -> (&'static str, String) {
                 PauseReason::RetriesExhausted(reason) => format!("no retries left: {reason}"),
                 PauseReason::UsageLimited { resets_at } => match resets_at {
                     Some(time) => format!("usage limit, until {time}"),
-                    None => "usage limit".into(),
+                    None => "usage limit, and it is not known until when".into(),
                 },
             };
             ("paused", format!("{}: {reason}", stage.name()))
@@ -166,10 +168,18 @@ pub fn status_json(store: &Store, home: &Path, run: &Run) -> Result<Value, Failu
         _ => None,
     };
     let other_rules = other_rules(&facts.history);
+    let resets_at = match run.status() {
+        Status::Paused {
+            reason: PauseReason::UsageLimited { resets_at },
+            ..
+        } => resets_at.as_ref(),
+        _ => None,
+    };
     Ok(json!({
         "run": run.id(),
         "state": state,
         "reason": reason,
+        "resets_at": resets_at,
         "target": facts.target,
         "base": run.process().base,
         "candidate": run.candidate().map(|c| &c.commit),
@@ -351,6 +361,14 @@ pub fn inspect(store: &Store, home: &Path, id: &str, as_json: bool) -> Result<()
         }
         for reference in &decision.evidence {
             println!("    evidence: {}", cite(reference));
+        }
+    }
+    if let Ok(cleaned) = fs::read(executor::run_directory(home, id).join("cleaned.json")) {
+        println!("\nWorktrees");
+        println!("  removed after the run");
+        let kept: BTreeMap<String, String> = serde_json::from_slice(&cleaned)?;
+        for (name, commit) in kept {
+            println!("  {name} is kept in commit {commit}");
         }
     }
     println!("\nEvents");

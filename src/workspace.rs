@@ -6,7 +6,9 @@ use crate::config::{self, Config, Snapshot};
 use crate::fault;
 use crate::git::{self, Change, Failure, Git};
 use crate::model::{Candidate, Digest, PathReason};
+use crate::supervisor::write_whole;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -213,7 +215,7 @@ impl Workspace {
     }
 
     /// The commits that keep what an attempt left behind, by name.
-    pub fn kept(&self, attempt: u32) -> Result<BTreeMap<String, String>, Failure> {
+    pub fn kept(&self, attempt: impl fmt::Display) -> Result<BTreeMap<String, String>, Failure> {
         if !self.clone.directory().exists() {
             return Ok(BTreeMap::new());
         }
@@ -228,9 +230,105 @@ impl Workspace {
             .collect())
     }
 
+    /// What Git itself keeps about `work`. Without it, commands given there would reach some other repository.
+    fn own_directory(&self) -> Result<PathBuf, Failure> {
+        let own = self.work.run(&["rev-parse", "--absolute-git-dir"])?;
+        let clone = fs::canonicalize(self.clone.directory())?;
+        if !Path::new(&own).starts_with(clone.join("worktrees")) {
+            return Err("the worktree of the implementer is none any more".into());
+        }
+        Ok(own.into())
+    }
+
+    /// Removes the worktrees of a finished run. Before that, everything that only `work` has is kept in the clone:
+    /// files that are not committed, unless Git ignores them, and commits that no reference leads to. Fails with
+    /// nothing removed if that is impossible. Returns what was kept since the last attempt of the run, or `None` if there
+    /// is nothing to remove.
+    pub fn clean_up(&self) -> Result<Option<BTreeMap<String, String>>, Failure> {
+        let worktrees = [self.work.directory(), self.check.directory()];
+        if !worktrees.iter().any(|path| path.exists()) {
+            return Ok(None);
+        }
+        // Once this is there, the worktrees may be half removed and are not looked at any more.
+        let record = self.work.directory().with_file_name("cleaned.json");
+        if !record.exists() {
+            if self.work.directory().with_file_name("ready").exists() {
+                self.keep_work()?;
+            }
+            write_whole(&record, &self.kept("final")?)?;
+        }
+        fault::point("cleanup-recorded");
+        for path in worktrees {
+            if path.exists() {
+                fs::remove_dir_all(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            }
+            fault::point("cleanup-removed");
+        }
+        self.clone.run(&["worktree", "prune"])?;
+        Ok(Some(serde_json::from_slice(&fs::read(record)?)?))
+    }
+
+    fn keep_work(&self) -> Result<(), Failure> {
+        self.own_directory()?;
+        let head = self.work.run(&["rev-parse", "--verify", "HEAD^{commit}"])?;
+        let tree = self.clone.tree(&head)?;
+        let found = files(&self.work, &tree, &["add", "--all"])?;
+        if found != tree {
+            self.keep(&found, &head, "final-files")?;
+        }
+        // Where `HEAD` and the branch ever were, the latest first, so that few of them need a reference.
+        let mut commits = vec![head];
+        for reference in ["HEAD", &self.branch] {
+            let log = ["reflog", "show", "--format=%H", reference, "--"];
+            let log = self.work.run(&log).unwrap_or_default();
+            commits.extend(log.lines().map(String::from));
+        }
+        for commit in commits {
+            let contains = ["for-each-ref", "--count=1", "--contains", &commit];
+            // A commit that is not there any more cannot be kept.
+            if self
+                .clone
+                .run(&contains)
+                .is_ok_and(|found| found.is_empty())
+            {
+                let name = format!("final-{}", &commit[..12]);
+                let reference = format!("refs/processfile/{}/kept/{name}", self.run);
+                self.clone.run(&["update-ref", &reference, &commit])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes the locks of a command of Git that was killed with an earlier implementer. Nobody else uses this worktree and
+    /// this branch, and nothing of an earlier implementer runs any more.
+    fn unlock(&self, recovered: &mut Vec<String>) -> Result<(), Failure> {
+        let own = self.own_directory()?;
+        let clone = &fs::canonicalize(self.clone.directory())?;
+        for lock in [
+            own.join("index.lock"),
+            own.join("HEAD.lock"),
+            clone.join(format!("{}.lock", self.branch)),
+        ] {
+            if lock.exists() {
+                fs::remove_file(&lock)?;
+                let name = lock.strip_prefix(clone).unwrap_or(&lock).display();
+                recovered.push(format!(
+                    "removed {name}, which an earlier implementer left in the workspace"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Makes sure that an implementer can continue in `work`, whatever an earlier one left there: on the branch of the run,
     /// with the base in it. Otherwise everything is kept under a name, and the work continues from the last good commit.
-    pub fn repair_work(&self, last: &str, name: &str) -> Result<(), Failure> {
+    pub fn repair_work(
+        &self,
+        last: &str,
+        name: &str,
+        recovered: &mut Vec<String>,
+    ) -> Result<(), Failure> {
+        self.unlock(recovered)?;
         let head = ["rev-parse", "--symbolic-full-name", "HEAD"];
         let tip = self.clone.commit(&self.branch)?;
         if let Some(tip) = &tip
@@ -484,7 +582,9 @@ mod tests {
         let elsewhere = work.run(&["rev-parse", "HEAD"]).unwrap();
         fs::write(work.directory().join("open"), "open").unwrap();
         // The next implementer is back on the branch, and nothing is lost.
-        workspace.repair_work(&base, "1-work").unwrap();
+        workspace
+            .repair_work(&base, "1-work", &mut Vec::new())
+            .unwrap();
         let kept = workspace.kept(1).unwrap()["1-work"].clone();
         let clone = &workspace.clone;
         assert_eq!(
@@ -497,7 +597,9 @@ mod tests {
         );
         assert!(!work.directory().join("open").exists());
         assert!(refused().contains("nothing was changed"));
-        workspace.repair_work(&base, "2-work").unwrap();
+        workspace
+            .repair_work(&base, "2-work", &mut Vec::new())
+            .unwrap();
         assert!(workspace.kept(2).unwrap().is_empty());
         // Nor does one that would undo what happened on the target.
         let branch = "processfile/run";
@@ -506,7 +608,9 @@ mod tests {
         fs::write(work.directory().join("new"), "new").unwrap();
         commit(work, "From an older base");
         assert!(refused().contains("does not contain the base"));
-        workspace.repair_work(&base, "3-work").unwrap();
+        workspace
+            .repair_work(&base, "3-work", &mut Vec::new())
+            .unwrap();
         assert_eq!(workspace.kept(3).unwrap().len(), 1);
         fs::write(work.directory().join("new"), "new").unwrap();
         let good = commit(work, "Good");

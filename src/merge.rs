@@ -940,6 +940,89 @@ mod tests {
     }
 
     #[test]
+    fn half_updated_checkout_is_completed_without_touching_other_changes() {
+        let (directory, git, [one, two, _]) = repository();
+        let path = |name: &str| directory.path().join(name);
+        git.run(&["reset", "--quiet", "--hard", &one]).unwrap();
+        let commit = |files: &[(&str, Option<&str>)]| {
+            for (name, content) in files {
+                match content {
+                    Some(content) => fs::write(path(name), content).unwrap(),
+                    None => fs::remove_file(path(name)).unwrap(),
+                }
+            }
+            git.run(&["add", "--all"]).unwrap();
+            git.run(&["commit", "--quiet", "-m", "files"]).unwrap();
+            git.run(&["rev-parse", "HEAD"]).unwrap()
+        };
+        let names = ["a", "b", "gone", "going", "other"];
+        let old = commit(&names.map(|name| (name, Some("old"))));
+        let changes = [
+            ("a", "new"),
+            ("b", "new"),
+            ("added", "new"),
+            ("adding", "new"),
+        ];
+        let mut changes: Vec<_> = changes.map(|(name, text)| (name, Some(text))).into();
+        changes.extend([("gone", None), ("going", None)]);
+        let new = commit(&changes);
+        let records = tempfile::tempdir().unwrap();
+        let request = Request {
+            user: &git,
+            clone: &git,
+            run: "run",
+            target: "main",
+            base: &old,
+            candidate: &new,
+            directory: records.path(),
+            wanted: &|| Ok(()),
+        };
+        let intended = Merge {
+            old: old.clone(),
+            new: new.clone(),
+            checkout: Checkout::None,
+        };
+        write_whole(&request.record(), &intended).unwrap();
+        // Half of the files were updated, and the index was not. The user goes on meanwhile.
+        let half = |mine: &dyn Fn()| {
+            git.run(&["reset", "--quiet", "--hard", &old]).unwrap();
+            fs::write(path("a"), "new").unwrap();
+            fs::write(path("added"), "new").unwrap();
+            fs::remove_file(path("gone")).unwrap();
+            mine();
+            git.run(&["update-ref", "refs/heads/main", &new]).unwrap();
+            let outcome = merge(&request, &mut Vec::new()).unwrap();
+            let Outcome::Merged(merge) = outcome else {
+                panic!("{outcome:?}");
+            };
+            let status = git.run(&["status", "--porcelain"]).unwrap();
+            (merge.checkout, status)
+        };
+        let (checkout, status) = half(&|| {});
+        assert_eq!((checkout, status.as_str()), (Checkout::Updated, ""));
+        let (checkout, status) = half(&|| fs::write(path("other"), "mine").unwrap());
+        assert_eq!((checkout, status.as_str()), (Checkout::Updated, " M other"));
+        // Not even something that the user has staged and then taken back is lost.
+        for (name, content) in [("b", "mine"), ("adding", "mine"), ("a", "mine")] {
+            let (checkout, _) = half(&|| fs::write(path(name), content).unwrap());
+            assert!(
+                matches!(checkout, Checkout::Pending(_)),
+                "{name}: {checkout:?}"
+            );
+            assert_eq!(fs::read_to_string(path(name)).unwrap(), content);
+            let _ = fs::remove_file(path("adding"));
+        }
+        let (checkout, _) = half(&|| {
+            fs::write(path("a"), "staged").unwrap();
+            git.run(&["add", "a"]).unwrap();
+            fs::write(path("a"), "new").unwrap();
+        });
+        assert!(matches!(checkout, Checkout::Pending(_)), "{checkout:?}");
+        assert_eq!(git.run(&["show", ":a"]).unwrap(), "staged");
+        assert_ne!(old, two);
+    }
+
+    #[test]
     fn branch_that_is_being_rebased_counts_as_checked_out() {
         let (directory, git, [one, two, _]) = repository();
         let main = branch("main");

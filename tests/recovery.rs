@@ -6,6 +6,7 @@ use cli::{AUTOMATIC, Project, until};
 use processfile::store::Store;
 use serde_json::Value;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::{Child, Command};
@@ -325,6 +326,181 @@ fn flag_of_an_interrupted_attempt_still_needs_a_person() {
     assert_eq!(result.code, 11, "{}", result.text);
     let reason = project.status(&run)["reason"].to_string();
     assert!(reason.contains("flagged Security"), "{reason}");
+}
+
+#[test]
+fn supervisor_that_is_killed_at_any_point_leaves_nothing_running() {
+    let points = ["locked", "claimed", "recorded", "launched", "ended"];
+    each(points, |point| {
+        let project = eventful();
+        let old = project.main();
+        let point = format!("supervisor-{point}");
+        // Every supervisor is killed there, until there are no retries left.
+        let result = project.cli_with(&RUN, &[("PROCESSFILE_FAULT", &point)]);
+        assert_eq!(result.code, 10, "{point}: {}", result.text);
+        let run = project.latest().unwrap();
+        let begun = ["supervisor-launched", "supervisor-ended"].contains(&point.as_str());
+        for attempt in 1..=3 {
+            let end = &ends(&project, &run, attempt)[0]["entry"]["Event"]["Finished"]["end"];
+            assert_eq!(end, "Interrupted", "{point}");
+            let place = attempts(&project, &run).join(format!("{attempt}/planner"));
+            // It is not sure to have written anything, but it cannot have if it was never told to begin.
+            assert!(begun || !place.join("../output.json").exists(), "{point}");
+            if point != "supervisor-locked" && point != "supervisor-claimed" {
+                let (_, group) = launched(&project, &run, &format!("{attempt}/planner"));
+                assert!(!exists(group), "{point}");
+            }
+        }
+        assert_eq!(project.cli(&["resume", &run]).code, 0);
+        assert_merged_once(&project, &old);
+        assert_launched_once(&project);
+    });
+}
+
+#[test]
+fn locks_that_a_killed_implementer_left_do_not_stop_the_next_one() {
+    let first =
+        "implement:\n  - - run: touch \"$(git rev-parse --git-dir)/index.lock\"\n    - exit: 1";
+    let project = counted(&AUTOMATIC.replace("implement:", first));
+    let old = project.main();
+    let run = project.run(0);
+    let end = &ends(&project, &run, 4)[0];
+    assert!(recovered(end).contains("index.lock"), "{end}");
+    assert_merged_once(&project, &old);
+}
+
+#[test]
+fn usage_limit_pauses_the_run_until_somebody_resumes_it() {
+    for (limit, expected) in [
+        ("2030-01-31T18:00:00Z", Some("2030-01-31T18:00:00Z")),
+        ("null", None),
+        // Whatever this is, it is no time.
+        ("\"\\e[2J soon\"", None),
+    ] {
+        let first = format!("review:\n  - - limit_usage: {limit}");
+        let project = counted(&AUTOMATIC.replace("review:", &first));
+        let old = project.main();
+        let run = project.run(10);
+        let status = project.status(&run);
+        assert_eq!(status["state"], "paused");
+        assert_eq!(status["resets_at"].as_str(), expected);
+        let reason = status["reason"].as_str().unwrap();
+        assert!(reason.contains("usage limit"), "{reason}");
+        assert!(reason.contains(expected.unwrap_or("not known")), "{reason}");
+        // It uses up no retry, and what was done before is still valid.
+        assert_eq!(status["counters"]["failures_in_a_row"], 0);
+        assert_eq!(project.cli(&["resume", &run]).code, 0);
+        let expected = [
+            "Plan",
+            "CheckPlan",
+            "Implement",
+            "Test",
+            "Review",
+            "PreMerge",
+            "Merge",
+        ];
+        assert_eq!(completed(&project, &run), expected);
+        assert_merged_once(&project, &old);
+    }
+}
+
+// Logs and worktrees
+
+#[test]
+fn long_log_is_shortened_and_the_check_still_counts() {
+    let project = Project::new(AUTOMATIC);
+    let long = "echo first; head -c 12000000 /dev/zero | tr '\\0' x; echo last; echo fine >&2";
+    project.write("long.sh", long);
+    // This one leaves its process group, and keeps writing to the log.
+    let escapes = "perl -e 'setpgrp; exit if fork; print \"x\" for 1; sleep 20' &";
+    project.write("escapes.sh", escapes);
+    project.replace("Processfile.yaml", "sh test.sh", "sh long.sh");
+    project.replace("Processfile.yaml", "sh -n greet.sh", "sh escapes.sh");
+    project.commit("Long log");
+    let run = project.run(0);
+    let execution = &ends(&project, &run, 4)[0]["content"]["Output"]["executions"][0];
+    // Shortened is not the same as incomplete.
+    assert_eq!(execution["ending"], "Exited");
+    assert_eq!(execution["code"], 0);
+    let log = fs::read_to_string(execution["stdout"]["file"].as_str().unwrap()).unwrap();
+    let omitted = 12_000_000 + 11 - 8 * 1024 * 1024;
+    assert_eq!(execution["stdout"]["omitted"], omitted);
+    assert!(log.starts_with("first\nxxx") && log.ends_with("xxxlast\n"));
+    assert!(log.contains(&format!("\n[{omitted} bytes were left out here]\n")));
+    assert!(log.len() < 8 * 1024 * 1024 + 100);
+    assert_eq!(execution["stderr"]["omitted"], 0);
+    assert_eq!(execution["stdout"]["open"], false);
+    let escaped = &ends(&project, &run, 6)[0]["content"]["Output"]["executions"][0];
+    assert_eq!(escaped["stdout"]["open"], true);
+    let text = project.cli(&["inspect", &run]).text;
+    assert!(text.contains("SHORTENED") && text.contains("CLOSED EARLY"));
+}
+
+#[test]
+fn worktrees_are_removed_without_losing_anything() {
+    let script = AUTOMATIC.replace(
+        "    - commit: Greet everyone\n",
+        "    - commit: First thoughts\n    \
+         - run: git commit --quiet --amend -m 'Second thoughts'\n    \
+         - run: git checkout --quiet --detach && git commit --quiet --allow-empty -m Elsewhere\n    \
+         - run: git checkout --quiet -\n    \
+         - write: { path: open.txt, content: not committed }\n    \
+         - run: touch \"$PROCESSFILE_HOME/../waits\"\n    \
+         - wait_for: /nowhere\n",
+    );
+    // The cleaning is cut off as well.
+    for point in ["cleanup-recorded", "cleanup-removed"] {
+        let project = counted(&script);
+        let (engine, run) = until_waiting(&project);
+        let place = |name: &str| project.home().join("runs").join(&run).join(name);
+        kill(engine);
+        // Nothing is removed as long as the run can go on.
+        assert!(place("work").exists() && place("check").exists());
+        let status = project.status(&run);
+        let point_now = status["decide_for"].as_str().unwrap();
+        project.crash(&["decide", &run, "cancel", "--for", point_now], point);
+        let result = project.cli(&["resume", &run]);
+        assert_eq!(result.code, 12, "{}", result.text);
+        assert!(!place("work").exists() && !place("check").exists());
+        let kept = project.clone(&["log", "--all", "--format=%s"]);
+        for commit in ["First thoughts", "Second thoughts", "Elsewhere"] {
+            assert!(kept.contains(commit), "{kept}");
+        }
+        let files = format!("refs/processfile/{run}/kept/final-files:open.txt");
+        assert_eq!(project.clone(&["show", &files]), "not committed");
+        assert_eq!(project.clone(&["worktree", "list"]).lines().count(), 1);
+        // Logs and records are what explains the run later.
+        assert!(
+            attempts(&project, &run)
+                .join("3/implementer/stdout")
+                .exists()
+        );
+        let text = project.cli(&["inspect", &run]).text;
+        assert!(text.contains("final-files is kept in commit"), "{text}");
+        assert_eq!(project.cli(&["resume", &run]).code, 12);
+    }
+}
+
+#[test]
+fn worktree_that_cannot_be_removed_does_not_change_the_result() {
+    let project = counted(AUTOMATIC);
+    let old = project.main();
+    // Ignored, so that the candidate is complete, and impossible to delete.
+    let blocks = "sh -n greet.sh && mkdir -p build/d && touch build/d/f && chmod 500 build/d";
+    project.replace("Processfile.yaml", "sh -n greet.sh", blocks);
+    project.write(".gitignore", "build/\n");
+    let base = project.commit("Blocks");
+    let result = project.cli(&RUN);
+    assert_eq!(result.code, 0, "{}", result.text);
+    assert!(result.text.contains("NOT removed"), "{}", result.text);
+    assert_ne!(base, old);
+    assert_merged_once(&project, &base);
+    let run = project.latest().unwrap();
+    let place = project.home().join("runs").join(&run).join("check");
+    let locked = place.join("build/d");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(project.cli(&["resume", &run]).code, 0);
+    assert!(!place.exists());
 }
 
 // The merge

@@ -574,6 +574,11 @@ mod tests {
             let outcome = run(&place, &request, &wanted, &mut Vec::new()).unwrap();
             assert!(matches!(outcome, Outcome::NeverBegan), "{outcome:?}");
         }
+        // What other tests start holds a copy of the lock until it is executed.
+        let begin = Instant::now();
+        while progress(&place) == Progress::Executing && begin.elapsed().as_secs() < 5 {
+            thread::sleep(Duration::from_millis(1));
+        }
         assert_eq!(progress(&place), Progress::Ended);
         // It may be on its way nevertheless, and must not begin any more.
         assert!(supervise(&place).is_err());

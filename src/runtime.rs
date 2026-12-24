@@ -10,7 +10,7 @@ use crate::git::{Failure, Git};
 use crate::model::{Flag, Stage};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
@@ -43,8 +43,18 @@ pub struct Answer {
     pub summary: Option<String>,
 }
 
+/// The runtime refused to work because the account has no usage left.
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsageLimit {
+    /// When it can go on, if the runtime says so.
+    #[serde(default)]
+    pub resets_at: Option<String>,
+}
+
 #[derive(Debug)]
 pub struct Read {
+    pub limit: Option<UsageLimit>,
     /// The error says why there is no complete answer for the stage.
     pub answer: Result<Answer, String>,
     /// The risks that a person has to accept. They count even without a complete answer, but bad ones spoil it.
@@ -66,6 +76,7 @@ pub fn read(file: &Path, stage: Stage) -> Read {
         Ok(value) => value,
         Err(reason) => {
             return Read {
+                limit: None,
                 answer: Err(reason),
                 flags: BTreeSet::new(),
                 notes: Notes::default(),
@@ -78,6 +89,10 @@ pub fn read(file: &Path, stage: Stage) -> Read {
             .and_then(|object| object.remove(field))
     };
     let (flags, notes) = (take("flags"), take("notes"));
+    let limit = take("usage_limit").and_then(|limit| UsageLimit::deserialize(limit).ok());
+    let limit = limit.map(|limit| UsageLimit {
+        resets_at: limit.resets_at.filter(|time| is_time(time)),
+    });
     // Each one is taken by itself, so that a misspelled one does not hide another.
     let items = flags
         .as_ref()
@@ -93,10 +108,21 @@ pub fn read(file: &Path, stage: Stage) -> Read {
     let answer = all.and_then(|_| serde_json::from_value(value));
     let answer = answer.map_err(malformed);
     Read {
+        limit,
         answer: answer.and_then(|answer| check_answer(answer, stage)),
         flags: valid,
         notes: notes.map_or_else(Notes::default, read_notes),
     }
+}
+
+/// Whether this looks like a date and time, such as `2030-01-31T18:00:00Z`. It is only ever shown to people.
+fn is_time(text: &str) -> bool {
+    let form: String = text
+        .chars()
+        .map(|c| if c.is_ascii_digit() { '0' } else { c })
+        .collect();
+    let zone = form.strip_prefix("0000-00-00T00:00:00");
+    zone.is_some_and(|zone| ["Z", "+00:00", "-00:00"].contains(&zone))
 }
 
 fn check_answer(returned: Returned, stage: Stage) -> Result<Answer, String> {
@@ -192,6 +218,8 @@ enum Action {
     WaitFor(String),
     /// Hands in this output.
     Return(Value),
+    /// Refuses to work, as a runtime does when the account has no usage left, with the time when that ends if it is known.
+    LimitUsage(Option<String>),
     /// Hands in this text, whatever it is.
     ReturnText(String),
     Exit(i32),
@@ -232,6 +260,11 @@ pub fn mock(script: &Path, output: &Path, stage: &str, turn: usize) -> Result<i3
                 }
             }
             Action::Return(value) => fs::write(output, value.to_string())?,
+            Action::LimitUsage(resets_at) => {
+                let limit = json!({ "usage_limit": { "resets_at": resets_at } });
+                fs::write(output, limit.to_string())?;
+                return Ok(1);
+            }
             Action::ReturnText(text) => fs::write(output, text)?,
             Action::Exit(code) => return Ok(*code),
         }
