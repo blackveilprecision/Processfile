@@ -251,20 +251,6 @@ fn target_that_is_not_checked_out_is_merged_without_touching_files() {
 }
 
 #[test]
-fn moved_target_is_not_merged_into() {
-    let project = Project::new(APPROVAL);
-    let run = project.run(11);
-    project.write("other.txt", "newer");
-    let moved = project.commit("Newer");
-    let text = project.decide(&run, "approve", 10);
-    assert!(text.contains("the target has moved"), "{text}");
-    assert_eq!(project.main(), moved);
-    assert_eq!(project.changes(), "");
-    // It can still be cancelled.
-    project.decide(&run, "cancel", 12);
-}
-
-#[test]
 fn candidate_cannot_change_its_own_process() {
     // It weakens the check, the script that the check runs, and the policy, and breaks the program.
     let weaken = r#"implement:
@@ -548,7 +534,7 @@ fn incomplete_turns_are_not_accepted() {
             AUTOMATIC
                 .replace("Hello, everyone", "Hello")
                 .replace("    - commit: Greet everyone\n", ""),
-            "nothing was changed",
+            "changes nothing compared with the base",
         ),
         (
             implement("    - commit: Greet everyone\n", ""),

@@ -4,6 +4,7 @@
 //! environment that the caller happens to have.
 
 use crate::config::{self, Config, Problem, Snapshot, Source, WorkingCopy};
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, Write};
@@ -261,6 +262,27 @@ impl Git {
             });
         }
         Ok(changes)
+    }
+
+    /// Merges two commits without touching any reference or file, and returns the tree and what conflicts, if anything does.
+    /// This needs Git 2.38. The attributes of the files come from this worktree.
+    pub fn merge_trees(
+        &self,
+        ours: &str,
+        theirs: &str,
+    ) -> Result<(String, Option<BTreeSet<String>>), Failure> {
+        let mut arguments = vec!["merge-tree", "--write-tree", "-z", "--name-only"];
+        arguments.extend(["--no-messages", ours, theirs]);
+        let mut output = self.command(&arguments).output()?;
+        // It ends the same way if it cannot read a commit, but then names no tree. Not every conflict belongs to a file.
+        let conflicts = output.status.code() == Some(1) && !output.stdout.is_empty();
+        if !conflicts {
+            output = successful(output)?;
+        }
+        let output = text(output)?;
+        let mut parts = output.split_terminator('\0').map(String::from);
+        let tree = parts.next().ok_or("unexpected output of git merge-tree")?;
+        Ok((tree, conflicts.then(|| parts.collect())))
     }
 
     /// One path of a tree.

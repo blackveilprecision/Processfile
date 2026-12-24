@@ -34,6 +34,13 @@ pub enum Refusal {
     Other(String),
 }
 
+/// What came of merging a new base into a candidate.
+#[derive(Debug)]
+pub enum Combined {
+    Merged(String),
+    Conflicts(BTreeSet<String>),
+}
+
 #[derive(Debug)]
 pub struct Workspace {
     pub clone: Git,
@@ -88,10 +95,7 @@ impl Workspace {
             create_clone(user, clone.directory())?;
         }
         fault::point("clone-created");
-        let kept = format!("refs/processfile/{}/base", self.run);
-        if clone.commit(&kept)?.is_none() {
-            clone.fetch(user.directory(), &self.base, &kept)?;
-        }
+        self.fetch_base(user)?;
         let ready = self.work.directory().with_file_name("ready");
         if ready.exists() {
             return Ok(());
@@ -118,6 +122,63 @@ impl Workspace {
         }
         fs::File::create(ready)?;
         Ok(())
+    }
+
+    fn fetch_base(&self, user: &Git) -> Result<(), Failure> {
+        let kept = format!("refs/processfile/{}/base-{}", self.run, self.base);
+        if self.clone.commit(&kept)?.is_none() {
+            self.clone.fetch(user.directory(), &self.base, &kept)?;
+        }
+        Ok(())
+    }
+
+    /// Whether a commit contains another one.
+    fn contains(&self, commit: &str, older: &str) -> Result<bool, Failure> {
+        self.clone
+            .ask(&["merge-base", "--is-ancestor", older, commit])
+    }
+
+    /// Merges the base of this workspace, which is new, into a candidate that was made for an earlier one. The branch of the
+    /// run and `work` stay as they are until an implementer needs them, so there is nothing to undo if this is cut off.
+    /// Returns the files that conflict instead if Git cannot do it alone.
+    pub fn refresh(
+        &self,
+        user: &Git,
+        candidate: &str,
+        earlier_base: &str,
+    ) -> Result<Result<Combined, Refusal>, Failure> {
+        self.fetch_base(user)?;
+        fault::point("refresh-fetched");
+        if !self.contains(&self.base, earlier_base)? {
+            let reason = "it was rewritten, and does not contain the commit any more that the run is based on";
+            return Ok(Err(Refusal::Other(reason.into())));
+        }
+        // The attributes that say how files are merged are those of the candidate.
+        self.show(candidate)?;
+        let (tree, conflicts) = self.check.merge_trees(candidate, &self.base)?;
+        if let Some(conflicts) = conflicts {
+            return Ok(Ok(Combined::Conflicts(conflicts)));
+        }
+        let kept = format!("refs/processfile/{}/refreshed-{}", self.run, self.base);
+        // An earlier process may have been cut off after this.
+        if let Some(done) = self.clone.commit(&kept)? {
+            let [parents, trees] = ["^@", "^{tree}"].map(|what| format!("{done}{what}"));
+            let is = self.clone.run(&["rev-parse", &parents, &trees])?;
+            if is == format!("{candidate}\n{}\n{tree}", self.base) {
+                return Ok(Ok(Combined::Merged(done)));
+            }
+        }
+        let message = format!(
+            "Merge the new base into the candidate\n\nProcessfile run {}",
+            self.run
+        );
+        let parents = ["-p", candidate, "-p", &self.base];
+        let commit = [&["commit-tree", &tree], &parents[..], &["-m", &message]].concat();
+        let commit = self.clone.run(&commit)?;
+        fault::point("refresh-committed");
+        self.clone.run(&["update-ref", &kept, &commit])?;
+        fault::point("refresh-kept");
+        Ok(Ok(Combined::Merged(commit)))
     }
 
     /// Puts exactly this commit into `check`, without anything that an earlier stage or check left there. Fails if that
@@ -388,8 +449,19 @@ impl Workspace {
         Ok(())
     }
 
+    /// Whether `work` is in the middle of merging the base.
+    fn is_merging(&self) -> Result<bool, Failure> {
+        match fs::read_to_string(self.own_directory()?.join("MERGE_HEAD")) {
+            Ok(merging) => Ok(merging.trim_end() == self.base),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Makes sure that an implementer can continue in `work`, whatever an earlier one left there: on the branch of the run,
-    /// with the base in it. Otherwise everything is kept under a name, and the work continues from the last good commit.
+    /// with the base in it. If `last`, the current candidate, does not have the base, both have to be in it, or the base is
+    /// just being merged, with the conflicts in the files. Otherwise whatever is there is kept under a name, and the work
+    /// continues from `last`.
     pub fn repair_work(
         &self,
         last: &str,
@@ -399,26 +471,45 @@ impl Workspace {
         self.unlock(recovered)?;
         let head = ["rev-parse", "--symbolic-full-name", "HEAD"];
         let tip = self.clone.commit(&self.branch)?;
+        let tip = tip.filter(|_| self.work.run(&head).is_ok_and(|head| head == self.branch));
+        let behind = !self.contains(last, &self.base)?;
         if let Some(tip) = &tip
-            && self.work.run(&head)? == self.branch
-            && self
-                .clone
-                .ask(&["merge-base", "--is-ancestor", &self.base, tip])?
+            && (!behind || self.contains(tip, last)?)
+            && (self.contains(tip, &self.base)? || behind && self.is_merging()?)
         {
             return Ok(());
         }
+        // Only the base has moved if the branch still is where the last candidate came from.
+        let expected = match &tip {
+            Some(tip) => self.contains(last, tip)?,
+            None => false,
+        };
         let commit = self.work.commit("HEAD")?;
         let staged = format!("{name}-staged");
-        self.keep_files(commit.as_deref().unwrap_or(last), [name, &staged], true)?;
+        let commit = commit.as_deref().unwrap_or(last);
+        self.keep_files(commit, [name, &staged], !expected)?;
+        fault::point("work-kept");
         let branch = self.branch.trim_start_matches("refs/heads/");
         self.work
             .run(&["checkout", "--quiet", "--force", "-B", branch, last])?;
-        self.work.run(&["clean", "-ffdq"]).map(|_| ())
+        self.work.run(&["clean", "-ffdq"])?;
+        fault::point("work-moved");
+        if behind {
+            // It says no if there are conflicts.
+            let merge = ["merge", "--quiet", "--no-ff", "--no-commit", &self.base];
+            self.work.ask(&merge)?;
+            if !self.is_merging()? {
+                return Err("the merge of the new base could not be begun".into());
+            }
+        }
+        Ok(())
     }
 
-    /// The result of the implementer: a commit, never a dirty tree. The inner error says why there is none.
+    /// The result of the implementer: a commit, never a dirty tree. The inner error says why there is none. `last` is the
+    /// current candidate. If it was made for an earlier base, the new one has to contain it, so that nothing is lost.
     pub fn candidate(
         &self,
+        last: Option<&str>,
         snapshot: &Snapshot,
         config: &Config,
     ) -> Result<Result<Candidate, Refusal>, Failure> {
@@ -438,13 +529,29 @@ impl Workspace {
             let reason = format!("not everything was committed: it {reason}");
             return Ok(Err(Refusal::Uncommitted(reason)));
         }
-        let ancestor = ["merge-base", "--is-ancestor", &self.base, &commit];
-        if !self.clone.ask(&ancestor)? {
+        if !self.contains(&commit, &self.base)? {
             return refuse("the candidate does not contain the base");
         }
+        if let Some(last) = last
+            && !self.contains(last, &self.base)?
+            && !self.contains(&commit, last)?
+        {
+            return refuse("the candidate does not contain the earlier one");
+        }
+        self.describe(commit, snapshot, config)
+    }
+
+    /// What a commit changes, compared with the base.
+    pub fn describe(
+        &self,
+        commit: String,
+        snapshot: &Snapshot,
+        config: &Config,
+    ) -> Result<Result<Candidate, Refusal>, Failure> {
+        let refuse = |reason: &str| Ok(Err(Refusal::Other(reason.into())));
         let changes = self.clone.changes(&self.base, &commit)?;
         if changes.is_empty() {
-            return refuse("nothing was changed");
+            return refuse("the candidate changes nothing compared with the base");
         }
         if changes.iter().any(|change| change.new.is_submodule()) {
             return refuse("submodules are not supported");
@@ -454,6 +561,26 @@ impl Workspace {
             path_reasons: path_reasons(snapshot, config, &changes)?,
             commit,
         }))
+    }
+
+    /// What `last` had changed and a later commit, which contains the base, has as in the base. Only of interest if `last`
+    /// was made for an earlier base.
+    pub fn given_up(&self, last: &str, commit: &str) -> Result<Vec<String>, Failure> {
+        if self.contains(last, &self.base)? {
+            return Ok(Vec::new());
+        }
+        let paths = |old: &str, new: &str| -> Result<BTreeSet<String>, Failure> {
+            let changes = self.clone.changes(old, new)?;
+            Ok(changes.into_iter().map(|change| change.path).collect())
+        };
+        let earlier = self.clone.run(&["merge-base", last, &self.base])?;
+        let (changed, changed_now) = (paths(&earlier, last)?, paths(&self.base, commit)?);
+        let different = paths(&self.base, last)?;
+        let given_up = changed.intersection(&different);
+        Ok(given_up
+            .filter(|path| !changed_now.contains(*path))
+            .cloned()
+            .collect())
     }
 }
 
@@ -620,12 +747,10 @@ mod tests {
     use super::*;
     use crate::git::definition;
 
-    #[test]
-    fn candidate_is_a_commit_on_the_branch_of_the_run_that_contains_the_base() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = |name: &str| directory.path().join(name);
-        fs::create_dir(path("user")).unwrap();
-        let user = Git::at(path("user"));
+    /// The user's repository, with a definition that is not committed yet.
+    fn project(directory: &Path) -> Git {
+        let user = Git::at(directory.join("user"));
+        fs::create_dir(user.directory()).unwrap();
         user.run(&["init", "--quiet", "--initial-branch=main"])
             .unwrap();
         for (name, content) in [
@@ -637,17 +762,30 @@ mod tests {
             (".processfile/mock.yaml", "{}"),
             ("test.sh", "true"),
         ] {
-            let file = path("user").join(name);
-            fs::create_dir_all(file.parent().unwrap()).unwrap();
-            fs::write(file, content).unwrap();
+            write(&user, name, content);
         }
-        let commit = |git: &Git, message: &str| {
-            git.run(&["add", "--all"]).unwrap();
-            let name = ["-c", "user.name=Owner", "-c", "user.email=owner@localhost"];
-            let commit = ["commit", "--quiet", "--allow-empty", "-m", message];
-            git.run(&[&name[..], &commit].concat()).unwrap();
-            git.run(&["rev-parse", "HEAD"]).unwrap()
-        };
+        user
+    }
+
+    fn write(git: &Git, name: &str, content: &str) {
+        let file = git.directory().join(name);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, content).unwrap();
+    }
+
+    fn commit(git: &Git, message: &str) -> String {
+        git.run(&["add", "--all"]).unwrap();
+        let name = ["-c", "user.name=Owner", "-c", "user.email=owner@localhost"];
+        let commit = ["commit", "--quiet", "--allow-empty", "-m", message];
+        git.run(&[&name[..], &commit].concat()).unwrap();
+        git.run(&["rev-parse", "HEAD"]).unwrap()
+    }
+
+    #[test]
+    fn candidate_is_a_commit_on_the_branch_of_the_run_that_contains_the_base() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = |name: &str| directory.path().join(name);
+        let user = project(directory.path());
         let older = commit(&user, "One");
         let base = commit(&user, "Two");
         let found = definition(&user, None).unwrap();
@@ -663,7 +801,7 @@ mod tests {
         workspace.prepare(&user).unwrap();
         fs::remove_file(workspace.work.directory().join("mine")).unwrap();
         let refused = || {
-            let candidate = workspace.candidate(&found.snapshot, &found.config);
+            let candidate = workspace.candidate(None, &found.snapshot, &found.config);
             match candidate.unwrap().unwrap_err() {
                 Refusal::Uncommitted(reason) | Refusal::Other(reason) => reason,
             }
@@ -707,7 +845,7 @@ mod tests {
             "staged"
         );
         assert!(!work.directory().join("open").exists());
-        assert!(refused().contains("nothing was changed"));
+        assert!(refused().contains("changes nothing compared with the base"));
         workspace
             .repair_work(&base, "2-work", &mut Vec::new())
             .unwrap();
@@ -725,7 +863,7 @@ mod tests {
         assert_eq!(workspace.kept(3).unwrap().len(), 1);
         fs::write(work.directory().join("new"), "new").unwrap();
         let good = commit(work, "Good");
-        let candidate = workspace.candidate(&found.snapshot, &found.config);
+        let candidate = workspace.candidate(None, &found.snapshot, &found.config);
         assert_eq!(candidate.unwrap().unwrap().commit, good);
         // None of this is seen in the user's repository.
         assert_eq!(user.commit("refs/heads/main").unwrap(), Some(base));
@@ -741,5 +879,99 @@ mod tests {
             assert!(error.to_string().contains("none any more"), "{error}");
         }
         assert!(lock.exists() && work.directory().join("new").exists());
+    }
+
+    #[test]
+    fn new_base_reaches_the_work_only_with_an_implementer() {
+        let directory = tempfile::tempdir().unwrap();
+        let user = project(directory.path());
+        write(&user, "list.txt", "1\n2\n3\n4\n5\n");
+        let base = commit(&user, "One");
+        let (clone, runs) = (directory.path().join("clone.git"), directory.path());
+        let at = |base: &str| Workspace::of(&user, &clone, &runs.join("run"), "run", base);
+        at(&base).prepare(&user).unwrap();
+        let work = at(&base).work;
+        write(&work, "list.txt", "one\n2\n3\n4\n5\n");
+        let candidate = commit(&work, "Ours");
+        write(&user, "list.txt", "1\n2\n3\n4\nfive\n");
+        let next = commit(&user, "Theirs");
+
+        // Git can do it alone. If the program does not remember that it was done, it is not done again.
+        let refresh = |new: &str, candidate: &str| {
+            let combined = at(new).refresh(&user, candidate, &base);
+            combined.unwrap().unwrap()
+        };
+        let merged = |combined| match combined {
+            Combined::Merged(commit) => commit,
+            Combined::Conflicts(paths) => panic!("{paths:?}"),
+        };
+        let first = merged(refresh(&next, &candidate));
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        assert_eq!(merged(refresh(&next, &candidate)), first);
+        let list = work.run(&["show", &format!("{first}:list.txt")]).unwrap();
+        assert_eq!(list, "one\n2\n3\n4\nfive");
+        // What was kept counts only for the same candidate.
+        write(&work, "more.txt", "more");
+        let later = commit(&work, "More");
+        let second = merged(refresh(&next, &later));
+        let parents = work.run(&["rev-parse", &format!("{second}^@")]).unwrap();
+        assert_eq!(parents, format!("{later}\n{next}"));
+        let branch = || work.run(&["rev-parse", "refs/heads/processfile/run"]);
+        assert_eq!(branch().unwrap(), later);
+
+        // An implementer continues from the merge, and nothing has to be kept for that.
+        let repair = |last: &str, name: &str| {
+            at(&next).repair_work(last, name, &mut Vec::new()).unwrap();
+            at(&next).kept(name.split('-').next().unwrap()).unwrap()
+        };
+        assert!(repair(&second, "1-work").is_empty());
+        assert_eq!(branch().unwrap(), second);
+
+        // A failure of Git is none of these answers, and says why.
+        let unknown = "1".repeat(40);
+        let failed = at(&next).check.merge_trees(&unknown, &next).unwrap_err();
+        assert!(failed.to_string().contains(&unknown), "{failed}");
+
+        // The candidate says that this file is never merged line by line. That is respected, so a person or an agent does it.
+        work.run(&["checkout", "--quiet", "-B", "processfile/run", &later])
+            .unwrap();
+        write(&work, ".gitattributes", "list.txt -merge\n");
+        let last = commit(&work, "Attributes");
+        let conflicts = BTreeSet::from(["list.txt".to_string()]);
+        assert!(matches!(refresh(&next, &last), Combined::Conflicts(paths) if paths == conflicts));
+        assert!(repair(&last, "2-work").is_empty());
+        assert!(at(&next).is_merging().unwrap());
+        // Whoever continues finds what was resolved already, whether it is committed or not.
+        write(&work, "list.txt", "one\n2\n3\n4\nfive\n");
+        assert!(repair(&last, "3-work").is_empty());
+        assert!(at(&next).is_merging().unwrap());
+        let read = |name: &str| fs::read_to_string(work.directory().join(name)).unwrap();
+        assert_eq!(read("list.txt"), "one\n2\n3\n4\nfive\n");
+        // Somebody has given up the merge but left something. It is kept, and the merge begins again.
+        work.run(&["merge", "--abort"]).unwrap();
+        write(&work, "note.txt", "note");
+        let kept = repair(&last, "4-work")["4-work"].clone();
+        let note = work.run(&["show", &format!("{kept}:note.txt")]).unwrap();
+        assert_eq!(note, "note");
+        assert!(at(&next).is_merging().unwrap() && !work.directory().join("note.txt").exists());
+        // Nor is it enough that something else is just being merged.
+        work.run(&["merge", "--abort"]).unwrap();
+        let _ = work.run(&["merge", "--quiet", "--no-commit", &first]);
+        let merging = || work.run(&["rev-parse", "MERGE_HEAD"]).unwrap();
+        assert_eq!(merging(), first);
+        repair(&last, "7-work");
+        assert_eq!(merging(), next);
+        write(&work, "list.txt", "one\n2\n3\n4\nfive\n");
+        let resolved = commit(&work, "Resolve");
+        assert!(repair(&last, "5-work").is_empty());
+        assert_eq!(branch().unwrap(), resolved);
+        // A commit that only has the base is not enough.
+        work.run(&["checkout", "--quiet", "-B", "processfile/run", &next])
+            .unwrap();
+        let dropped = commit(&work, "Dropped");
+        let kept = repair(&last, "6-work")["6-work"].clone();
+        let parent = work.run(&["rev-parse", &format!("{kept}^")]).unwrap();
+        assert_eq!(parent, dropped);
+        assert_eq!(branch().unwrap(), last);
     }
 }

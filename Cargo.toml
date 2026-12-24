@@ -21,6 +21,10 @@ tempfile = "3"
 name = "recovery"
 required-features = ["faults"]
 
+[[test]]
+name = "refresh"
+required-features = ["faults"]
+
 [features]
 # Lets a test end the program at a named point, like a crash.
 faults = []

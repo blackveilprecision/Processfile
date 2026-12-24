@@ -2,55 +2,20 @@
 
 #[path = "common/cli.rs"]
 mod cli;
-use cli::{AUTOMATIC, Project, until};
+use cli::{
+    AUTOMATIC, Project, RUN, assert_launched_once, completed, counted, each, let_go, recover,
+    until, with_own_git, with_slow_git,
+};
 use processfile::store::Store;
 use serde_json::Value;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
 use std::time::Duration;
-
-const RUN: [&str; 3] = ["run", "--input", "../task.md"];
-
-/// A project whose agents and checks note every launch, with its attempt.
-fn counted(script: &str) -> Project {
-    let project = Project::new("{}");
-    let note = "echo \"$PROCESSFILE_ATTEMPT $1\" >> \"$PROCESSFILE_HOME/../launches\"";
-    project.write("note.sh", note);
-    let (mut noted, mut stage) = (String::new(), "");
-    for line in script.lines() {
-        stage = line.strip_suffix(':').unwrap_or(stage);
-        let note = format!("  - - run: sh note.sh {stage}\n    - ");
-        noted += &(line.replace("  - - ", &note) + "\n");
-    }
-    project.write(".processfile/mock.yaml", &noted);
-    project.replace(
-        "Processfile.yaml",
-        "sh test.sh",
-        "sh note.sh behavior && sh test.sh",
-    );
-    project.replace(
-        "Processfile.yaml",
-        "sh -n greet.sh",
-        "sh note.sh syntax && sh -n greet.sh",
-    );
-    project.commit("Count");
-    project
-}
-
-/// Nothing is ever launched twice for the same attempt.
-fn assert_launched_once(project: &Project) {
-    let launches = fs::read_to_string(project.path("../launches")).unwrap();
-    let mut lines: Vec<_> = launches.lines().collect();
-    let count = lines.len();
-    lines.sort_unstable();
-    lines.dedup();
-    assert_eq!(lines.len(), count, "{launches}");
-}
 
 /// The script of the example in which the implementer waits after its commit until `go` exists.
 fn waiting(project: impl Fn(&str) -> Project) -> Project {
@@ -65,10 +30,6 @@ fn waiting(project: impl Fn(&str) -> Project) -> Project {
     project.write(".processfile/mock.yaml", &script);
     project.commit("Wait");
     project
-}
-
-fn let_go(project: &Project) {
-    fs::write(project.path("../go"), "").unwrap();
 }
 
 /// Starts a run and returns it as soon as the implementer waits.
@@ -136,7 +97,8 @@ fn recovered(end: &Value) -> String {
 
 /// Merged exactly once, and nothing of ours is left in the user's repository.
 fn assert_merged_once(project: &Project, old: &str) {
-    let merges = ["rev-list", "--count", "--merges", &format!("{old}..main")];
+    let new = format!("{old}..main");
+    let merges = ["rev-list", "--count", "--first-parent", "--merges", &new];
     assert_eq!(project.git(&merges), "1");
     assert_eq!(project.git(&["rev-parse", "main^1"]), old);
     let status = || project.cli(&["status"]).text;
@@ -452,35 +414,6 @@ fn owner_that_was_replaced_cannot_do_anything_any_more() {
     assert_eq!(ends(&project, &run, 3).len(), 1);
     assert_launched_once(&project);
     assert_merged_once(&project, &old);
-}
-
-/// Starts a run in which this happens before a `git` command with these arguments. `$real` is the usual `git`.
-fn with_own_git(project: &Project, arguments: &str, before: &str) -> Child {
-    let find = Command::new("sh").args(["-c", "command -v git"]).output();
-    let git = String::from_utf8(find.unwrap().stdout).unwrap();
-    let place = project.path("../bin");
-    fs::create_dir(&place).unwrap();
-    let own = format!(
-        "#!/bin/sh\nreal='{}'\ncase \"$*\" in *'{arguments}'*)\n{before};;\nesac\nexec \"$real\" \"$@\"\n",
-        git.trim()
-    );
-    fs::write(place.join("git"), own).unwrap();
-    fs::set_permissions(place.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
-    let path = std::env::var("PATH").unwrap();
-    let mut engine = project.command(&RUN);
-    engine.env("PATH", format!("{}:{path}", place.display()));
-    engine.stdout(Stdio::null()).spawn().unwrap()
-}
-
-/// Starts a run with a `git` that waits for `go` before a command with these arguments, and returns when it does.
-fn with_slow_git(project: &Project, arguments: &str) -> Child {
-    let wait = format!(
-        "touch '{0}/waits'; until [ -e '{0}/go' ]; do sleep 0.05; done",
-        project.path("..").display()
-    );
-    let engine = with_own_git(project, arguments, &wait);
-    until("git", || project.path("../waits").exists());
-    engine
 }
 
 #[test]
@@ -1046,9 +979,18 @@ fn lock(project: &Project) -> PathBuf {
     project.path(".git/index.lock")
 }
 
+/// The script of the example, in which the plan can be checked, and the candidate reviewed, once more.
+fn steady() -> String {
+    let twice = |script: String, turn: &str| script.replace(turn, &format!("{turn}{turn}"));
+    let checked = "  - - return: { result: { CheckPlan: [] } }\n";
+    let reviewed =
+        "  - - return: { result: { Review: { findings: [], assessments: {}, rechecks: {} } } }\n";
+    twice(twice(AUTOMATIC.into(), checked), reviewed)
+}
+
 /// Runs until the program is killed at this point of the merge.
 fn cut_off(point: &str) -> (Project, String, String) {
-    let project = counted(AUTOMATIC);
+    let project = counted(&steady());
     let old = project.main();
     project.crash(&RUN, point);
     let run = project.latest().unwrap();
@@ -1183,14 +1125,9 @@ fn target_that_moved_on_its_own_is_left_alone() {
     let newer = commit_on(&project, &old);
     project.git(&["update-ref", main, &newer]);
     let result = project.cli(&["resume", &run]);
-    assert_eq!(result.code, 10);
-    assert!(
-        result.text.contains("the target has moved"),
-        "{}",
-        result.text
-    );
-    assert_eq!(project.main(), newer);
-    assert!(!lock(&project).exists());
+    assert_eq!(result.code, 0, "{}", result.text);
+    assert!(result.text.contains("merge: TargetMoved"));
+    assert_merged_once(&project, &newer);
 
     // It went on after our merge. Without a log, the merge is still part of its history.
     for logged in [true, false] {
@@ -1229,7 +1166,7 @@ enum Log {
 
 /// Like `cut_off`, with this log.
 fn cut_off_without(log: Log, point: &str) -> (Project, String, String) {
-    let project = counted(AUTOMATIC);
+    let project = counted(&steady());
     if matches!(log, Log::Off) {
         project.git(&["config", "core.logAllRefUpdates", "false"]);
         fs::remove_dir_all(project.path(".git/logs")).unwrap();
@@ -1314,9 +1251,9 @@ fn merge_without_a_log_happens_exactly_once() {
         let newer = commit_on(&project, &old);
         project.git(&["update-ref", "refs/heads/main", &newer]);
         let result = project.cli(&["resume", &run]);
-        assert_eq!(result.code, 10, "{}", result.text);
-        assert!(result.text.contains("the target has moved"));
-        assert_eq!(project.main(), newer);
+        assert_eq!(result.code, 0, "{}", result.text);
+        assert!(result.text.contains("merge: TargetMoved"));
+        assert_merged_once(&project, &newer);
         // Undone after the run was cancelled, but before anybody looked.
         let (project, old, run) = cut_off_without(log, "merge-moved");
         project.git(&["update-ref", "refs/heads/main", &old]);
@@ -1383,13 +1320,9 @@ fn merge_that_cannot_be_established_is_left_to_a_person() {
         let not_merged = ["decide", &run, "not-merged", "--for", now.as_str().unwrap()];
         project.crash(&not_merged, "witness-removed");
         let result = project.cli(&["resume", &run]);
-        if elsewhere {
-            assert!(result.text.contains("the target has moved"));
-            assert_eq!(project.main(), target);
-        } else {
-            assert_eq!(result.code, 0, "{}", result.text);
-            assert_merged_once(&project, &old);
-        }
+        assert_eq!(result.code, 0, "{}", result.text);
+        assert_eq!(result.text.contains("merge: TargetMoved"), elsewhere);
+        assert_merged_once(&project, if elsewhere { &target } else { &old });
     });
 
     // What can be seen counts more than what a person says.
@@ -1466,15 +1399,6 @@ fn cancelled_merge_is_not_carried_out_later() {
 
 // Every point
 
-/// Runs all cases at the same time, each with a project of its own.
-fn each<T: Send>(cases: impl IntoIterator<Item = T>, test: impl Fn(T) + Sync) {
-    std::thread::scope(|scope| {
-        for case in cases {
-            scope.spawn(|| test(case));
-        }
-    });
-}
-
 /// An implementer that forgets to commit at first, and a finding that only the arbiter can settle. Every turn can be
 /// repeated.
 fn eventful() -> Project {
@@ -1521,31 +1445,6 @@ fn eventful() -> Project {
     counted(&script.concat())
 }
 
-/// The stages that came to a result, in order.
-fn completed(project: &Project, run: &str) -> Vec<String> {
-    let inspected = project.inspect(run);
-    let events = inspected["events"].as_array().unwrap().iter();
-    let ends = events.map(|event| &event["entry"]["Event"]["Finished"]["end"]["Completed"]);
-    ends.filter_map(|result| Some(result.as_object()?.keys().next()?.clone()))
-        .collect()
-}
-
-/// Goes on until the run is merged, whatever the program is killed at in between.
-fn recover(project: &Project, run: &str, points: &[String]) {
-    for point in points {
-        let mut command = project.command(&["resume", run]);
-        command.env("PROCESSFILE_FAULT", point).output().unwrap();
-    }
-    for _ in 0..4 {
-        let result = project.cli(&["resume", run]);
-        if result.code == 0 {
-            return;
-        }
-        assert_eq!(result.code, 10, "{}", result.text);
-    }
-    panic!("{}", project.cli(&["inspect", run]).text);
-}
-
 #[test]
 fn run_that_is_killed_at_any_point_ends_like_one_that_is_not() {
     let project = eventful();
@@ -1570,7 +1469,7 @@ fn run_that_is_killed_at_any_point_ends_like_one_that_is_not() {
             let run = project.latest().unwrap();
             // The recovery is killed as well, twice, at some point.
             let again = [format!("#{}", point % 5 + 1), format!("#{}", point % 7 + 1)];
-            recover(&project, &run, &again[..point as usize % 3]);
+            recover(&project, &run, &again[..point as usize % 3], 0);
 
             let killed = String::from_utf8_lossy(&output.stderr);
             assert_eq!(completed(&project, &run), expected, "{killed}");

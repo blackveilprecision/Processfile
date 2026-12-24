@@ -4,13 +4,12 @@ use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use processfile::config;
 use processfile::diagnostics;
 use processfile::engine::{Action, Event, Run, Status};
-use processfile::executor::{self, Stop};
+use processfile::executor;
 use processfile::git::{self, Definition, Failure, Git};
 use processfile::model::{Digest, Stage};
 use processfile::runtime;
 use processfile::store::{Delivery, Error, Store};
 use processfile::supervisor;
-use processfile::workspace;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -317,17 +316,7 @@ fn run(input: &Path, target: Option<&str>) -> Result<u8, Trouble> {
         return Err(Invalid(message).into());
     }
     let (git, definition) = definition(target)?;
-    let base = definition.base.ok_or_else(|| Invalid("no base".into()))?;
-    for (name, runtime) in &definition.config.runtimes {
-        if !runtime::is_available(runtime.kind) {
-            let message = "real agents follow in milestone 1b. Only the type `mock` can run so far";
-            return Err(Invalid(format!("runtimes.{name}: {message}")).into());
-        }
-    }
-    workspace::check_supported(&git, &base).map_err(|e| Invalid(e.to_string()))?;
-    let environment = Digest::of(&(std::env::consts::OS, std::env::consts::ARCH));
-    let process = definition.snapshot.process(&base, environment);
-    let process = process.map_err(|problem| explain(vec![problem]))?;
+    let process = executor::usable(&git, &definition).map_err(Invalid)?;
     let repository = git.directory().to_string_lossy();
 
     let home = home()?;
@@ -337,8 +326,11 @@ fn run(input: &Path, target: Option<&str>) -> Result<u8, Trouble> {
     let unique = Digest::of(&(now.unwrap_or_default().as_nanos(), std::process::id()));
     let id = unique.as_str()[..8].to_string();
     let hold = executor::hold(&home, &id)?.ok_or_else(|| Error::RunExists(id.clone()))?;
+    println!(
+        "Run {id} on `{}` at {}",
+        definition.config.target, process.base
+    );
     store.create(&id, &task, process, Some(&repository))?;
-    println!("Run {id} on `{}` at {base}", definition.config.target);
     proceed(&mut store, &home, &id, hold, None)
 }
 
@@ -351,12 +343,9 @@ fn proceed(
     ignored: Option<u32>,
 ) -> Result<u8, Trouble> {
     let mut report = |line: &str| println!("  {line}");
-    let (state, stop) = executor::work(store, home, run, &mut report, &hold, ignored)?;
+    let state = executor::work(store, home, run, &mut report, &hold, ignored)?;
     // From here on, others may work on it.
     drop(hold);
-    if let Stop::NotSupported(what) = stop {
-        println!("Cannot continue: {what}.");
-    }
     report::status(store, home, &state)?;
     Ok(code(&state))
 }

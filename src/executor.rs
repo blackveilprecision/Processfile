@@ -2,23 +2,23 @@
 //!
 //! One process at a time works on a run. If it is cut off, the next one carries out the same attempt again, step by step:
 //! whatever was launched is waited for and collected instead of launched a second time, and the workspace is only prepared
-//! for something that was not launched yet. So nothing here may depend on what only this process remembers. Refreshing the
-//! base is part of milestone 1a.6.
+//! for something that was not launched yet. So nothing here may depend on what only this process remembers.
 
 use crate::artifact::{Agent, Ending, Execution, Output};
 use crate::config::{Config, Role, RunOn, Snapshot};
 use crate::engine::{
-    AttemptState, End, Event, MergeFound, MergeResult, Next, Run, StageResult, Status, Work,
+    AttemptState, End, Event, MergeFound, MergeResult, Next, Refresh, Run, StageResult, Status,
+    Work,
 };
 use crate::evidence::Sources;
 use crate::fault;
-use crate::git::{Failure, Git, branch};
+use crate::git::{self, Definition, Failure, Git, branch};
 use crate::merge;
-use crate::model::{CheckStatus, Digest, Stage};
+use crate::model::{CheckStatus, Digest, Process, Stage};
 use crate::runtime;
-use crate::store::{Delivery, Entry, Store};
+use crate::store::{self, Delivery, Entry, Store};
 use crate::supervisor::{self, Occupied, Outcome, Progress, Standing, write_whole};
-use crate::workspace::{Refusal, Workspace, clone_directory};
+use crate::workspace::{self, Combined, Refusal, Workspace, clone_directory};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -122,17 +122,6 @@ pub fn occupied(home: &Path, run: &Run) -> Option<Occupied> {
     entries.find_map(|entry| supervisor::occupied(&entry.path()))
 }
 
-/// Why the executor returned.
-#[derive(Debug)]
-pub enum Stop {
-    /// The run is finished, paused or waits for a person.
-    Waiting,
-    /// The next step belongs to a later milestone. Nothing was done.
-    NotSupported(String),
-    /// Something of an earlier attempt may still be at work in the workspace.
-    Occupied(Occupied),
-}
-
 /// How one attempt went.
 type Attempted = (End, Option<Output>);
 
@@ -169,28 +158,19 @@ pub fn work(
     report: &mut dyn FnMut(&str),
     hold: &Hold,
     ignored: Option<u32>,
-) -> Result<(Run, Stop), Failure> {
+) -> Result<Run, Failure> {
     let epoch = store.take_over(run)?;
     let (state, repository, sequence) = store.open_run(run)?;
     let ended = matches!(state.status(), Status::Completed | Status::Stopped);
     // A cancelled run may still have something to stop, and a finished one something to remove.
     if state.next() == Next::Wait && !ended {
-        return Ok((state, Stop::Waiting));
-    }
-    if let Some(stop) = unsupported(&state) {
-        return Ok((state, stop));
+        return Ok(state);
     }
     let repository = repository.ok_or("the run belongs to no repository")?;
     let user = Git::at(&repository).held_by(hold.0.clone());
     let snapshot = store.snapshot(&state.process().snapshot)?;
     let config = snapshot.config()?;
-    let workspace = Workspace::of(
-        &user,
-        &clone_directory(home, &repository),
-        &run_directory(home, run),
-        run,
-        &state.process().base,
-    );
+    let workspace = workspace(home, &user, run, &state.process().base);
     if !ended {
         workspace.prepare(&user)?;
     }
@@ -207,37 +187,42 @@ pub fn work(
         sequence,
         recovered: RefCell::default(),
     };
-    let stop = executor.drive(report).or_else(|e| {
-        // The attempt is still under way, so the next process looks again.
-        e.downcast::<Occupied>().map(|e| Stop::Occupied(*e))
-    })?;
-    if matches!(stop, Stop::Occupied(_)) {
-        return Ok((executor.run, stop));
+    match executor.drive(report) {
+        Ok(()) => {}
+        // Something of an earlier attempt may still be at work in the workspace. The attempt is still under way, so the next
+        // process looks again.
+        Err(e) if e.is::<Occupied>() => return Ok(executor.run),
+        Err(e) => return Err(e),
     }
     if matches!(executor.run.status(), Status::Completed | Status::Stopped) {
         executor.clean_up(report);
     }
-    Ok((executor.run, stop))
+    Ok(executor.run)
 }
 
-fn unsupported(run: &Run) -> Option<Stop> {
-    let message = match run.next() {
-        Next::Refresh { .. } => {
-            "the target has moved since the run started. Continuing on the new base follows in \
-                                 milestone 1a.6"
-                .into()
+fn workspace(home: &Path, user: &Git, run: &str, base: &str) -> Workspace {
+    let clone = clone_directory(home, &user.directory().to_string_lossy());
+    Workspace::of(user, &clone, &run_directory(home, run), run, base)
+}
+
+/// The process that a definition of the target stands for, or why a run cannot use it.
+pub fn usable(user: &Git, definition: &Definition) -> Result<Process, String> {
+    let base = definition.base.as_ref().ok_or("no base")?;
+    for (name, runtime) in &definition.config.runtimes {
+        if !runtime::is_available(runtime.kind) {
+            let message = "real agents follow in milestone 1b. Only the type `mock` can run so far";
+            return Err(format!("runtimes.{name}: {message}"));
         }
-        _ => return None,
-    };
-    Some(Stop::NotSupported(message))
+    }
+    workspace::check_supported(user, base).map_err(|e| e.to_string())?;
+    let environment = Digest::of(&(std::env::consts::OS, std::env::consts::ARCH));
+    let process = definition.snapshot.process(base, environment);
+    process.map_err(|problem| problem.to_string())
 }
 
 impl Executor<'_> {
-    fn drive(&mut self, report: &mut dyn FnMut(&str)) -> Result<Stop, Failure> {
+    fn drive(&mut self, report: &mut dyn FnMut(&str)) -> Result<(), Failure> {
         loop {
-            if let Some(stop) = unsupported(&self.run) {
-                return Ok(stop);
-            }
             match self.run.next() {
                 Next::Run(work) => {
                     let id = format!("{}/{}/started", self.run.id(), work.attempt);
@@ -255,7 +240,7 @@ impl Executor<'_> {
                 }
                 Next::Wait => match self.run.under_way().cloned() {
                     Some(work) => self.conclude(&work, report)?,
-                    None => return Ok(Stop::Waiting),
+                    None => return Ok(()),
                 },
                 Next::ReadTarget { evidence } => {
                     let reference = branch(&self.config.target);
@@ -265,9 +250,86 @@ impl Executor<'_> {
                     self.observe(Event::TargetRead { evidence, moved })?;
                 }
                 Next::CheckMerge { .. } => self.check_merge(report)?,
-                Next::Refresh { .. } => return Ok(Stop::Waiting),
+                Next::Refresh { evidence } => self.refresh(evidence, report)?,
             }
         }
+    }
+
+    /// Continues on the latest target. Until that is recorded, nothing that counts has changed, so the next process begins
+    /// again, with whatever the target is then.
+    fn refresh(&mut self, evidence: Digest, report: &mut dyn FnMut(&str)) -> Result<(), Failure> {
+        fault::point("refresh-begun");
+        let target = self.config.target.clone();
+        let cannot = |reason: String| {
+            Some(format!(
+                "`{target}` has moved, and the run cannot continue on it: {reason}"
+            ))
+        };
+        let refused = |evidence, problem| Event::NotRefreshed { evidence, problem };
+        let candidate = self.run.candidate().ok_or("there is no candidate")?;
+        let candidate = candidate.commit.clone();
+        let earlier = self.run.process().base.clone();
+        // The definition comes from the target alone, whatever the candidate has made of it.
+        let definition = match git::definition(&self.user, Some(&target)) {
+            Ok(definition) => definition,
+            Err(problems) => {
+                let problems: Vec<_> = problems.iter().map(|p| p.to_string()).collect();
+                self.observe(refused(evidence, cannot(problems.join("; "))))?;
+                return Ok(());
+            }
+        };
+        if definition.base.as_ref() == Some(&earlier) {
+            report(&format!("`{target}` is at {earlier} again"));
+            self.observe(refused(evidence, None))?;
+            return Ok(());
+        }
+        let process = match usable(&self.user, &definition) {
+            Ok(process) => process,
+            Err(reason) => {
+                self.observe(refused(evidence, cannot(reason)))?;
+                return Ok(());
+            }
+        };
+        let base = process.base.clone();
+        report(&format!("`{target}` has moved to {base}: refreshing ..."));
+        self.store.save_snapshot(&definition.snapshot)?;
+        fault::point("refresh-resolved");
+        let workspace = workspace(self.home, &self.user, self.run.id(), &base);
+        let Definition {
+            snapshot, config, ..
+        } = definition;
+        let outcome = match workspace.refresh(&self.user, &candidate, &earlier)? {
+            Ok(Combined::Merged(commit)) => {
+                let described = workspace.describe(commit, &snapshot, &config)?;
+                described.map(Refresh::Merged)
+            }
+            Ok(Combined::Conflicts(paths)) => Ok(Refresh::Conflicts(paths)),
+            Err(refusal) => Err(refusal),
+        };
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(Refusal::Uncommitted(reason) | Refusal::Other(reason)) => {
+                self.observe(refused(evidence, cannot(reason)))?;
+                return Ok(());
+            }
+        };
+        report(&match &outcome {
+            Refresh::Merged(candidate) => format!("candidate {}", candidate.commit),
+            Refresh::Conflicts(paths) => {
+                let paths: Vec<_> = paths.iter().map(String::as_str).collect();
+                format!("conflicts for the implementer: {}", paths.join(", "))
+            }
+        });
+        let refreshed = Event::Refreshed {
+            evidence,
+            process: Box::new(process),
+            outcome,
+        };
+        if self.observe(refreshed)? {
+            (self.workspace, self.snapshot, self.config) = (workspace, snapshot, config);
+        }
+        fault::point("refresh-recorded");
+        Ok(())
     }
 
     /// A failure changes nothing about the run. `resume` tries again.
@@ -334,9 +396,22 @@ impl Executor<'_> {
         Ok(!applied.repeated)
     }
 
+    /// Returns whether the event counts. It does not if a person has decided something meanwhile.
     fn observe(&mut self, event: Event) -> Result<bool, Failure> {
         let id = format!("{}/observed/{}", self.run.id(), self.sequence + 1);
-        self.deliver(id, event, None)
+        let refused = match self.deliver(id, event, None) {
+            Ok(new) => return Ok(new),
+            Err(e) => match e.downcast_ref() {
+                Some(store::Error::Refused(_)) => e,
+                _ => return Err(e),
+            },
+        };
+        let run = self.store.load(self.run.id())?;
+        if run == self.run {
+            return Err(refused);
+        }
+        self.run = run;
+        Ok(false)
     }
 
     /// Fails only if it is unknown what became of the attempt. Its end is then not reported, and the next process looks
@@ -573,8 +648,9 @@ impl Executor<'_> {
         directory: &Path,
         output: &mut Output,
     ) -> Result<Result<Option<StageResult>, End>, Failure> {
+        let last = self.run.candidate().map(|c| c.commit.as_str());
         let examine = || {
-            let candidate = self.workspace.candidate(&self.snapshot, &self.config);
+            let candidate = self.workspace.candidate(last, &self.snapshot, &self.config);
             candidate.unwrap_or_else(|e| Err(Refusal::Other(e.to_string())))
         };
         let (name, _) = self.role(work.stage);
@@ -596,7 +672,12 @@ impl Executor<'_> {
             }
         }
         Ok(match candidate {
-            Ok(candidate) => Ok(Some(StageResult::Implement(candidate))),
+            Ok(candidate) => {
+                if let Some(last) = last {
+                    output.given_up = self.workspace.given_up(last, &candidate.commit)?;
+                }
+                Ok(Some(StageResult::Implement(candidate)))
+            }
             Err(Refusal::Uncommitted(reason) | Refusal::Other(reason)) => {
                 Err(End::Incomplete(reason))
             }

@@ -3,12 +3,14 @@
 
 use serde_json::Value;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 pub const AUTOMATIC: &str = include_str!("../../examples/greeting/automatic.yaml");
+pub const RUN: [&str; 3] = ["run", "--input", "../task.md"];
 pub const APPROVAL: &str = include_str!("../../examples/greeting/approval.yaml");
 
 /// Fails if it does not happen soon.
@@ -217,4 +219,107 @@ impl Project {
             "--untracked-files=all",
         ])
     }
+}
+
+/// A project whose agents and checks note every launch, with its attempt.
+pub fn counted(script: &str) -> Project {
+    let project = Project::new("{}");
+    let note = "echo \"$PROCESSFILE_ATTEMPT $1\" >> \"$PROCESSFILE_HOME/../launches\"";
+    project.write("note.sh", note);
+    let (mut noted, mut stage) = (String::new(), "");
+    for line in script.lines() {
+        stage = line.strip_suffix(':').unwrap_or(stage);
+        let note = format!("  - - run: sh note.sh {stage}\n    - ");
+        noted += &(line.replace("  - - ", &note) + "\n");
+    }
+    project.write(".processfile/mock.yaml", &noted);
+    project.replace(
+        "Processfile.yaml",
+        "sh test.sh",
+        "sh note.sh behavior && sh test.sh",
+    );
+    project.replace(
+        "Processfile.yaml",
+        "sh -n greet.sh",
+        "sh note.sh syntax && sh -n greet.sh",
+    );
+    project.commit("Count");
+    project
+}
+
+/// Nothing is ever launched twice for the same attempt.
+pub fn assert_launched_once(project: &Project) {
+    let launches = fs::read_to_string(project.path("../launches")).unwrap();
+    let mut lines: Vec<_> = launches.lines().collect();
+    let count = lines.len();
+    lines.sort_unstable();
+    lines.dedup();
+    assert_eq!(lines.len(), count, "{launches}");
+}
+
+/// Runs all cases at the same time, each with a project of its own.
+pub fn each<T: Send>(cases: impl IntoIterator<Item = T>, test: impl Fn(T) + Sync) {
+    std::thread::scope(|scope| {
+        for case in cases {
+            scope.spawn(|| test(case));
+        }
+    });
+}
+
+/// The stages that came to a result, in order.
+pub fn completed(project: &Project, run: &str) -> Vec<String> {
+    let inspected = project.inspect(run);
+    let events = inspected["events"].as_array().unwrap().iter();
+    let ends = events.map(|event| &event["entry"]["Event"]["Finished"]["end"]["Completed"]);
+    ends.filter_map(|result| Some(result.as_object()?.keys().next()?.clone()))
+        .collect()
+}
+
+/// Goes on until the run ends with this code, whatever the program is killed at in between.
+pub fn recover(project: &Project, run: &str, points: &[String], code: i32) {
+    for point in points {
+        let mut command = project.command(&["resume", run]);
+        command.env("PROCESSFILE_FAULT", point).output().unwrap();
+    }
+    for _ in 0..4 {
+        let result = project.cli(&["resume", run]);
+        if result.code == code {
+            return;
+        }
+        assert_eq!(result.code, 10, "{}", result.text);
+    }
+    panic!("{}", project.cli(&["inspect", run]).text);
+}
+
+/// Starts a run in which this happens before a `git` command with these arguments. `$real` is the usual `git`.
+pub fn with_own_git(project: &Project, arguments: &str, before: &str) -> Child {
+    let find = Command::new("sh").args(["-c", "command -v git"]).output();
+    let git = String::from_utf8(find.unwrap().stdout).unwrap();
+    let place = project.path("../bin");
+    fs::create_dir(&place).unwrap();
+    let own = format!(
+        "#!/bin/sh\nreal='{}'\ncase \"$*\" in *'{arguments}'*)\n{before};;\nesac\nexec \"$real\" \"$@\"\n",
+        git.trim()
+    );
+    fs::write(place.join("git"), own).unwrap();
+    fs::set_permissions(place.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::var("PATH").unwrap();
+    let mut engine = project.command(&RUN);
+    engine.env("PATH", format!("{}:{path}", place.display()));
+    engine.stdout(Stdio::null()).spawn().unwrap()
+}
+
+/// Starts a run with a `git` that waits for `go` before a command with these arguments, and returns when it does.
+pub fn with_slow_git(project: &Project, arguments: &str) -> Child {
+    let wait = format!(
+        "touch '{0}/waits'; while [ -d '{0}' ] && [ ! -e '{0}/go' ]; do sleep 0.05; done",
+        project.path("..").display()
+    );
+    let engine = with_own_git(project, arguments, &wait);
+    until("git", || project.path("../waits").exists());
+    engine
+}
+
+pub fn let_go(project: &Project) {
+    fs::write(project.path("../go"), "").unwrap();
 }

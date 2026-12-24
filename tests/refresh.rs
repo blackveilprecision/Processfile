@@ -1,0 +1,487 @@
+//! What happens when the target moves while a run is at work or waits (scenarios 23 to 26).
+
+#[path = "common/cli.rs"]
+mod cli;
+use cli::{Project, completed};
+use processfile::store::Store;
+use serde_json::{Value, json};
+
+const PLAN: &str = "return: { result: { Plan: { content: Do it., assumptions: [] } } }";
+const ACCEPT: &str = "return: { result: { CheckPlan: [] } }";
+const REJECT: &str =
+    "return: { result: { CheckPlan: [{ kind: WrongFact, summary: The base has changed. }] } }";
+const PASS: &str =
+    "return: { result: { Review: { findings: [], assessments: {}, rechecks: {} } } }";
+/// Something happens to the target while the reviewer works.
+const MOVE: &str = "run: sh \"$PROCESSFILE_HOME/../move.sh\"";
+const GREET: &str = "run: echo 'Hello, everyone' > messages/greeting.txt\n    - commit: Greet everyone\n    \
+     - return: { summary: Done. }";
+/// This path needs a person.
+const PROGRAM: &str =
+    "run: echo '# checked' >> greet.sh\n    - commit: Comment\n    - return: { summary: Done. }";
+
+fn then(first: &str, second: &str) -> String {
+    format!("{first}\n    - {second}")
+}
+
+/// A script with these turns. Stages that are not named do what is asked, as often as necessary.
+fn script(stages: &[(&str, &[&str])]) -> String {
+    let usual = [
+        ("plan", PLAN),
+        ("check_plan", ACCEPT),
+        ("implement", GREET),
+        ("review", PASS),
+    ];
+    let named = |name: &str| stages.iter().find(|(stage, _)| *stage == name);
+    let usual = usual.map(|(stage, turn)| {
+        let first = named(stage).map_or(&[][..], |(_, turns)| turns);
+        (stage, [first, &[turn; 9]].concat())
+    });
+    let others = stages
+        .iter()
+        .filter(|(name, _)| !usual.iter().any(|(stage, _)| stage == name));
+    let others = others.map(|(name, turns)| (*name, turns.to_vec()));
+    let stages = usual.clone().into_iter().chain(others);
+    let text = stages.map(|(stage, turns)| {
+        let turns = turns.iter().map(|turn| format!("  - - {turn}\n"));
+        format!("{stage}:\n{}", turns.collect::<String>())
+    });
+    text.collect()
+}
+
+/// `MOVE` does this in the project of the user.
+fn moving(stages: &[(&str, &[&str])], how: &str) -> Project {
+    let project = Project::new(&script(stages));
+    let place = project.path("");
+    let how = format!("set -e; cd '{}'\n{how}\n", place.display());
+    std::fs::write(project.path("../move.sh"), how).unwrap();
+    project
+}
+
+const COMMIT: &str = "git add --all && git commit --quiet -m";
+
+/// What was recorded about each refresh.
+fn refreshes(project: &Project, run: &str) -> Vec<Value> {
+    let inspected = project.inspect(run);
+    let events = inspected["events"].as_array().unwrap().iter();
+    let decisions = events.flat_map(|event| event["decisions"].as_array().unwrap().clone());
+    decisions.filter(|d| d["kind"] == "refresh").collect()
+}
+
+fn contains(project: &Project, commit: &str, older: &str) -> bool {
+    let bases = project.git(&["merge-base", commit, older]);
+    bases == project.git(&["rev-parse", older])
+}
+
+/// The merge has these parents and exactly the tree of the candidate, and everything can be repeated from the records.
+fn assert_merged(project: &Project, run: &str, target: &str) -> String {
+    let status = project.status(run);
+    assert_eq!(status["state"], "completed");
+    let candidate = status["candidate"].as_str().unwrap();
+    assert_eq!(
+        project.git(&["rev-parse", "main^@", "main^{tree}"]),
+        format!(
+            "{target}\n{candidate}\n{}",
+            project.git(&["rev-parse", &format!("{candidate}^{{tree}}")])
+        )
+    );
+    assert!(contains(project, candidate, target));
+    assert_eq!(project.changes(), "");
+    let store = Store::open(&project.home()).unwrap();
+    store.replay(run).unwrap();
+    candidate.into()
+}
+
+const FIRST: [&str; 5] = ["Plan", "CheckPlan", "Implement", "Test", "Review"];
+const AGAIN: [&str; 5] = ["CheckPlan", "Test", "Review", "PreMerge", "Merge"];
+
+#[test]
+fn moved_target_repeats_checks_and_review_and_keeps_the_implementation() {
+    // It moves three times, and that is one refresh.
+    let how = format!("for n in 1 2 3; do echo $n > other.txt; {COMMIT} \"Other $n\"; done");
+    let project = moving(&[("review", &[&then(MOVE, PASS)])], &how);
+    let old = project.main();
+    let run = project.run(0);
+    let target = project.git(&["rev-parse", "main^1"]);
+    assert!(contains(&project, &target, &old) && target != old);
+    let candidate = assert_merged(&project, &run, &target);
+    assert_eq!(completed(&project, &run), [FIRST, AGAIN].concat());
+    assert_eq!(project.read("other.txt"), "3\n");
+    assert_eq!(project.read("messages/greeting.txt"), "Hello, everyone\n");
+    // The candidate is what the implementer made, and the new base.
+    let parents = project.git(&["show", "--no-patch", "--format=%P %an", &candidate]);
+    let subject = project.git(&[
+        "show",
+        "--no-patch",
+        "--format=%s",
+        &format!("{candidate}^1"),
+    ]);
+    assert!(
+        parents.ends_with(&format!("{target} Processfile")),
+        "{parents}"
+    );
+    assert_eq!(subject, "Greet everyone");
+
+    let refreshes = refreshes(&project, &run);
+    assert_eq!(refreshes.len(), 1);
+    assert_eq!(refreshes[0]["reason"]["from"]["base"], old.as_str());
+    assert_eq!(refreshes[0]["outcome"]["base"], target.as_str());
+    assert_eq!(refreshes[0]["outcome"]["candidate"], candidate.as_str());
+    // The definition is the same, but everything that the new base touches is stale, and nothing else.
+    assert_eq!(refreshes[0]["reason"]["process"], json!([]));
+    let stale = refreshes[0]["reason"]["stale"].as_object().unwrap();
+    let stale: Vec<_> = stale.keys().map(String::as_str).collect();
+    assert_eq!(stale, ["check_plan", "review", "test", "verdict"]);
+    let text = project.cli(&["inspect", &run]).text;
+    assert!(text.contains("merged the new base"), "{text}");
+}
+
+#[test]
+fn plan_that_the_new_base_contradicts_is_made_again() {
+    let how = format!("echo 1 > other.txt; {COMMIT} Other");
+    let stages_ = [
+        ("check_plan", &[ACCEPT, REJECT][..]),
+        (
+            "plan",
+            &[
+                PLAN,
+                "return: { result: { Plan: { content: Do it differently., assumptions: [] } } }",
+            ],
+        ),
+        (
+            "implement",
+            &[
+                GREET,
+                "run: echo 'Hello, world' > messages/greeting.txt\n    - commit: Greet the world\n    \
+         - return: { summary: Done. }",
+            ],
+        ),
+        ("review", &[&then(MOVE, PASS)]),
+    ];
+    let project = moving(&stages_, &how);
+    let run = project.run(0);
+    let target = project.git(&["rev-parse", "main^1"]);
+    assert_merged(&project, &run, &target);
+    let again = [
+        "CheckPlan",
+        "Plan",
+        "CheckPlan",
+        "Implement",
+        "Test",
+        "Review",
+        "PreMerge",
+        "Merge",
+    ];
+    assert_eq!(completed(&project, &run), [&FIRST[..], &again].concat());
+    // The implementer went on from the refreshed candidate.
+    assert_eq!(project.read("messages/greeting.txt"), "Hello, world\n");
+    assert_eq!(
+        project.clone(&["for-each-ref", &format!("refs/processfile/{run}/kept")]),
+        ""
+    );
+}
+
+#[test]
+fn changed_process_applies_and_says_what_it_made_stale() {
+    let project = Project::new(&script(&[("implement", &[PROGRAM])]));
+    let run = project.run(11);
+    let before = project.inspect(&run)["run"]["process"].clone();
+    project.write(".processfile/review.md", "Look twice.");
+    let old = "reviewer:     { runtime: mock, prompt: .processfile/prompt.md";
+    let new = "reviewer:     { runtime: mock, prompt: .processfile/review.md";
+    project.replace("Processfile.yaml", old, new);
+    project.commit("Look twice");
+    // The approval was for something else.
+    project.decide(&run, "approve", 11);
+    let after = project.inspect(&run);
+    assert_ne!(after["run"]["process"]["snapshot"], before["snapshot"]);
+    let refresh = &refreshes(&project, &run)[0];
+    assert_eq!(refresh["reason"]["process"], json!(["reviewer"]));
+    assert_eq!(refresh["reason"]["from"]["snapshot"], before["snapshot"]);
+    assert_eq!(
+        refresh["outcome"]["snapshot"],
+        after["run"]["process"]["snapshot"]
+    );
+    let stale = &refresh["reason"]["stale"];
+    assert!(
+        stale["review"].to_string().contains("Definition"),
+        "{stale}"
+    );
+    assert!(!stale["test"].to_string().contains("Checks"), "{stale}");
+    assert!(
+        stale["approve"].is_object() && stale.get("plan").is_none(),
+        "{stale}"
+    );
+    assert_eq!(project.status(&run)["counters"]["replans"], 0);
+
+    // Now the target allows such a change without a person. Then nobody is asked again.
+    project.replace("Processfile.yaml", "[\"messages/**\"]", "[\"**\"]");
+    let target = project.commit("Trust");
+    project.decide(&run, "approve", 0);
+    assert_merged(&project, &run, &target);
+    let refresh = &refreshes(&project, &run)[1];
+    assert_eq!(refresh["reason"]["process"], json!(["approval_policy"]));
+}
+
+#[test]
+fn process_never_comes_from_the_candidate() {
+    let weaken = "run: sed -e 's/sh test.sh/true/' Processfile.yaml > new && mv new Processfile.yaml\n    \
+         - commit: No tests\n    - return: { summary: Done. }";
+    let project = Project::new(&script(&[("implement", &[weaken])]));
+    let run = project.run(11);
+    let before = project.inspect(&run)["run"]["process"].clone();
+    project.write("other.txt", "newer");
+    let target = project.commit("Other");
+    let text = project.decide(&run, "approve", 11);
+    assert!(
+        text.contains("a file of the process definition was changed"),
+        "{text}"
+    );
+    let after = project.inspect(&run)["run"]["process"].clone();
+    assert_eq!(after["base"], target.as_str());
+    // Git has merged both, but only the version of the target counts.
+    let candidate = project.status(&run)["candidate"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let merged = project.clone(&["show", &format!("{candidate}:Processfile.yaml")]);
+    assert!(merged.contains("command: true"), "{merged}");
+    assert_eq!(after["snapshot"], before["snapshot"]);
+    assert_eq!(after["checks"], before["checks"]);
+}
+
+#[test]
+fn new_definition_says_what_counts_as_a_test() {
+    let assessed = "return: { result: { Review: { findings: [], assessments: { greet.sh: Sound }, rechecks: {} } } }";
+    let project = Project::new(&script(&[
+        ("implement", &[PROGRAM]),
+        ("review", &[PASS, assessed]),
+    ]));
+    let run = project.run(11);
+    let inventory = || project.inspect(&run)["run"]["candidate"]["inventory"].clone();
+    assert_eq!(inventory(), json!({}));
+    project.replace(
+        "Processfile.yaml",
+        "[\"tests/**\"]",
+        "[\"tests/**\", greet.sh]",
+    );
+    project.commit("The program tests itself");
+    project.decide(&run, "approve", 11);
+    assert!(inventory()["greet.sh"].is_string(), "{}", inventory());
+}
+
+/// The target changes the same line, and brings a new implementer.
+fn conflicting(resolve: &[&str], review: &[&str]) -> Project {
+    let work = "run: mkdir -p tests && echo true > tests/more.sh && echo 1 > messages/more.txt";
+    let first = then(work, GREET);
+    let project = Project::new("{}");
+    let turns: Vec<_> = [&[&*first][..], resolve].concat();
+    let new = script(&[("implement", &turns), ("review", review)]);
+    std::fs::write(project.path("../new.yaml"), &new).unwrap();
+    let moved = format!(
+        "[ -e other.txt ] || {{ echo 'Hello, you' > messages/greeting.txt; echo 1 > other.txt; \
+         cp ../new.yaml .processfile/mock.yaml; {COMMIT} Conflict; }}"
+    );
+    let assessed = "return: { result: { Review: { findings: [], assessments: { tests/more.sh: Sound }, rechecks: {} } } }";
+    let old = script(&[
+        ("implement", &[&first]),
+        ("review", &[&then(MOVE, assessed)]),
+    ]);
+    let how = format!("set -e; cd '{}'\n{moved}\n", project.path("").display());
+    std::fs::write(project.path("../move.sh"), how).unwrap();
+    project.write(".processfile/mock.yaml", &old);
+    let paths = "automatic_paths: [\"messages/**\"";
+    let more = format!("{paths}, \"tests/**\"");
+    project.replace("Processfile.yaml", paths, &more);
+    project.commit("Script");
+    project
+}
+
+const ASSESSED: &str = "return: { result: { Review: { findings: [], assessments: { tests/more.sh: Sound }, rechecks: {} } } }";
+const RESOLVE: &str = "run: grep -q '<<<<<<<' messages/greeting.txt && test -e other.txt && test -e tests/more.sh\n    \
+     - run: echo 'Hello, all of you' > messages/greeting.txt\n    - commit: Resolve\n    - return: { summary: Both. }";
+
+#[test]
+fn conflict_is_resolved_by_the_implementer_of_the_new_base() {
+    let project = conflicting(&[RESOLVE], &[PASS, ASSESSED]);
+    let run = project.run(0);
+    let target = project.git(&["rev-parse", "main^1"]);
+    let candidate = assert_merged(&project, &run, &target);
+    let again = [
+        "CheckPlan",
+        "Implement",
+        "Test",
+        "Review",
+        "PreMerge",
+        "Merge",
+    ];
+    assert_eq!(completed(&project, &run), [&FIRST[..], &again].concat());
+    assert_eq!(project.read("messages/greeting.txt"), "Hello, all of you\n");
+    assert_eq!(project.read("messages/more.txt"), "1\n");
+    let inspected = project.inspect(&run);
+    let cause = &inspected["run"]["requests"][0]["cause"]["BaseConflict"];
+    assert_eq!(cause["base"], target.as_str());
+    assert_eq!(cause["paths"], json!(["messages/greeting.txt"]));
+    // It is a real merge of the earlier candidate and the base.
+    let parents = project.git(&["show", "--no-patch", "--format=%P", &candidate]);
+    assert!(parents.ends_with(&format!(" {target}")), "{parents}");
+    let text = project.cli(&["inspect", &run]).text;
+    assert!(text.contains("conflicts with the candidate"), "{text}");
+    assert!(!text.contains("of the earlier candidate is gone"), "{text}");
+}
+
+#[test]
+fn resolution_cannot_drop_anything_silently() {
+    // Taking over the base, going on without it, and starting anew are all refused. The next attempt finds the conflict again.
+    let base = "$(git rev-parse MERGE_HEAD)";
+    let anew = format!(
+        "run: git reset --quiet --hard {base} && echo 2 > messages/more.txt\n    - commit: Anew\n    \
+         - return: {{ summary: Easier. }}"
+    );
+    let without = "run: git merge --abort && echo 2 > messages/more.txt\n    - commit: Without\n    \
+         - return: { summary: Easier. }";
+    let project = conflicting(&[&anew, without, RESOLVE], &[PASS, ASSESSED]);
+    let run = project.run(0);
+    let text = project.cli(&["inspect", &run]).text;
+    assert!(text.contains("does not contain the earlier one"), "{text}");
+    assert!(text.contains("does not contain the base"), "{text}");
+    // What they did can still be looked at.
+    let kept = project.clone(&["log", "--all", "--format=%s"]);
+    assert!(kept.contains("Anew") && kept.contains("Without"), "{kept}");
+
+    // It may decide against its own changes, but that is recorded, and what a test covered has to be assessed.
+    let drop = "run: git checkout --quiet --theirs messages/greeting.txt && git rm --quiet --force tests/more.sh\n    \
+         - commit: Resolve\n    - return: { summary: Mostly theirs. }";
+    let project = conflicting(&[drop], &[PASS, PASS, ASSESSED]);
+    let run = project.run(0);
+    let inspected = project.inspect(&run);
+    let events = inspected["events"].as_array().unwrap().iter();
+    let given_up = events.filter_map(|e| e["content"]["Output"]["given_up"].as_array());
+    let given_up: Vec<_> = given_up.filter(|paths| !paths.is_empty()).collect();
+    assert_eq!(
+        given_up,
+        [&vec![
+            json!("messages/greeting.txt"),
+            json!("tests/more.sh")
+        ]]
+    );
+    let failures = inspected["run"]["failures"].to_string();
+    assert!(failures.contains("was not assessed"), "{failures}");
+}
+
+#[test]
+fn target_that_moves_all_the_time_stops_the_run_at_the_limit() {
+    let how = format!("date >> other.txt; echo >> other.txt; {COMMIT} Other");
+    let turn = then(MOVE, PASS);
+    let project = moving(&[("review", &[&*turn; 4])], &how);
+    let run = project.run(11);
+    let status = project.status(&run);
+    assert!(
+        status["reason"].to_string().contains("Refreshes"),
+        "{status}"
+    );
+    assert_eq!(status["counters"]["refreshes"], 2);
+    // One more is granted, and after that the target stands still.
+    project.decide(&run, "retry", 11);
+    project.decide(&run, "retry", 0);
+    assert_eq!(project.status(&run)["counters"]["refreshes"], 4);
+    assert_eq!(
+        completed(&project, &run)
+            .iter()
+            .filter(|s| *s == "Implement")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn runs_that_wait_overnight_refresh_once_each_and_only_when_somebody_decides() {
+    let change = "run: echo 1 > \"change-$PROCESSFILE_RUN.txt\"\n    - commit: Change\n    \
+         - return: { summary: Done. }";
+    let project = Project::new(&script(&[("implement", &[change])]));
+    let runs = [0; 3].map(|_| project.run(11));
+    let waiting = runs.clone().map(|run| project.status(&run));
+    for (n, run) in runs.iter().enumerate() {
+        // Whatever happened to the target meanwhile, nobody has worked on this run.
+        assert_eq!(project.status(run), waiting[n]);
+        // Looking after it does not refresh it either.
+        assert_eq!(project.cli(&["resume", run]).code, 11);
+        assert_eq!(project.status(run)["counters"], waiting[n]["counters"]);
+        let seen = waiting[n]["decide_for"].as_str().unwrap();
+        if n > 0 {
+            let before = project.main();
+            project.decide(run, "approve", 11);
+            assert_eq!(project.main(), before);
+            // The answer to the first question does not count for the second.
+            let late = project.cli(&["decide", run, "approve", "--for", seen]);
+            assert_eq!(late.code, 2, "{}", late.text);
+        }
+        let target = project.main();
+        project.decide(run, "approve", 0);
+        assert_merged(&project, run, &target);
+        let counters = &project.status(run)["counters"];
+        assert_eq!(counters["refreshes"], u32::from(n > 0));
+        assert_eq!(counters["refreshes_in_a_row"], 0);
+        let implemented = completed(&project, run);
+        assert_eq!(implemented.iter().filter(|s| *s == "Implement").count(), 1);
+        // Meanwhile, others work as well.
+        for more in ["a", "b"] {
+            project.write("other.txt", &format!("{n}{more}"));
+            project.commit("Other");
+        }
+    }
+}
+
+#[test]
+fn run_waits_for_a_target_that_it_can_continue_on() {
+    let start = || {
+        let project = Project::new(&script(&[("implement", &[PROGRAM])]));
+        let run = project.run(11);
+        (project, run)
+    };
+    let assert_stays = |project: &Project, run: &str, code: i32, reason: &str| {
+        let before = project.inspect(run)["run"]["process"].clone();
+        let text = project.decide(run, "approve", code);
+        assert!(text.contains(reason), "{text}");
+        assert_eq!(project.inspect(run)["run"]["process"], before);
+        assert_eq!(project.status(run)["counters"]["refreshes"], 0);
+    };
+    // The process of the target cannot be used, until somebody repairs it.
+    let (project, run) = start();
+    project.replace("Processfile.yaml", "version: 1", "version: 1\nsurprise: 1");
+    project.commit("Break");
+    assert_stays(&project, &run, 10, "surprise");
+    assert_eq!(project.cli(&["resume", &run]).code, 10);
+    project.replace("Processfile.yaml", "surprise: 1", "");
+    let target = project.commit("Repair");
+    assert_eq!(project.cli(&["resume", &run]).code, 11);
+    project.decide(&run, "approve", 0);
+    assert_merged(&project, &run, &target);
+    assert_eq!(project.status(&run)["counters"]["refreshes"], 1);
+
+    // Its agents cannot be started here.
+    let (project, run) = start();
+    let mock = "{ type: mock, script: .processfile/mock.yaml }";
+    project.replace("Processfile.yaml", mock, "{ type: codex }");
+    project.commit("Real agents");
+    assert_stays(&project, &run, 10, "runtimes.mock");
+
+    // Its definition names another target. A run never follows that.
+    let (project, run) = start();
+    project.git(&["branch", "release"]);
+    project.replace("Processfile.yaml", "target: main", "target: release");
+    project.commit("Elsewhere");
+    assert_stays(&project, &run, 10, "for the target `release`");
+
+    // The target was rewritten. Merging would bring back what was removed there.
+    let (project, run) = start();
+    project.git(&["commit", "--quiet", "--amend", "-m", "Another beginning"]);
+    assert_stays(&project, &run, 10, "it was rewritten");
+    project.decide(&run, "cancel", 12);
+
+    // Somebody else has made the same change.
+    let (project, run) = start();
+    project.write("greet.sh", &(project.read("greet.sh") + "# checked\n"));
+    project.commit("The same");
+    assert_stays(&project, &run, 10, "changes nothing compared with the base");
+}
