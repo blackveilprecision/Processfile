@@ -2,7 +2,7 @@
 
 ## 1. Central idea: obligations and evidence
 
-A run is an ordered list of **obligations**. Each is satisfied by **evidence**: a recorded result and the exact inputs it was based on. The engine repeats one loop: find the first obligation without valid, acceptable evidence, run its stage, record the outcome.
+A run is an ordered list of **obligations**. Each is satisfied by **evidence**: a recorded result and the exact inputs it was based on. In a loop, the engine runs the stage of the first obligation without valid, acceptable evidence.
 
 | Obligation | Evidence | Inputs that must be unchanged |
 |---|---|---|
@@ -26,7 +26,7 @@ A stage *definition* is the digest of its role, prompt, runtime and output schem
 
 ## 2. Components
 
-One Rust crate, one executable, no daemon. `engine` and `policy` make every decision, without I/O. `store` owns SQLite and artifact files. `executor` carries out what they ask for, with `workspace` and `merge` (Git), `runtime` (agents), `supervisor` (processes) and `evidence`. State lives in `~/.local/state/processfile`, or `PROCESSFILE_HOME`: a database, artifacts, logs and project clones.
+One Rust executable, no daemon. `engine` and `policy` make every decision, without I/O. `store` owns SQLite and artifact files. `executor` carries out what they ask for, with `workspace` and `merge` (Git), `runtime` (agents), `supervisor` (processes) and `evidence`. State lives in `~/.local/state/processfile` or `PROCESSFILE_HOME`.
 
 ## 3. Configuration
 
@@ -54,7 +54,7 @@ limits:   { validation_repairs: 3, review_rejections: 2, replans: 2, stage_attem
 
 Unknown or repeated settings are errors. A check must be required, unless `allow_no_required_checks` is set (§10). Limits go to 100 (`stage_attempts` 1000), timeouts to 24h (default 30m).
 
-**Trusted resolution.** The engine reads `Processfile.yaml` and every file it names from the base commit, never from a worktree, and stores them as an immutable snapshot. A person chooses the target, by checking it out or with `--target`, and the definition there must name it too. Git decides which names are valid. A check may list `trusted_files`, such as its own script, which replace the candidate's copies while it runs. Files that are process and product, such as a manifest, are `shared_files` (§9).
+**Trusted resolution.** The engine reads `Processfile.yaml` and every file it names from the base commit, never from a worktree, and stores them as an immutable snapshot. A person chooses the target, by checking it out or with `--target`, and the definition there must name it too. A check may list `trusted_files`, such as its own script, which replace the candidate's copies while it runs. Files that are process and product, such as a manifest, are `shared_files` (§9).
 
 ## 4. States and outcomes
 
@@ -73,15 +73,15 @@ A paused or waiting run holds no process or lock. **Disagreement alone never wai
 | Verdict `replan` | Plan request |
 | Required check failed, or verdict `fix` | Fix request; at its limit, plan request |
 | Another limit exhausted; an unclear merge (§11); missing information prevents any reasonable plan, as checker or arbiter agrees | `awaiting_human` |
-| Attempt interrupted, usage-limited, incomplete or not started (no evidence) | At most two retries, then `paused` |
+| Attempt interrupted, usage-limited, incomplete or not started (no evidence) | Two retries, then `paused` |
 
-If a replan returns the same plan, the candidate stays and open problems become a fix request. **Limits:** plan corrections (2) and reconciliations (2) reset on a new base, validation repairs (3) when the checks pass, and review rejections (2) on a passing verdict; a replan resets all four. Refreshes (2) count until a person is asked to approve. Replans (2) and stage attempts (40) never reset. A person's `retry` allows 5 more stage attempts, or 1 more of anything else, beyond what was used. A grant ends with its count.
+If a replan returns the same plan, the candidate stays and gets a fix request. **Limits:** plan corrections (2) and reconciliations (2) reset on a new base, validation repairs (3) when the checks pass, and review rejections (2) on a passing verdict; a replan resets all four. Refreshes (2) count until a person is asked to approve. Replans (2) and stage attempts (40) never reset. A person's `retry` allows 5 more stage attempts, or 1 more of anything else, beyond what was used. A grant ends with its count.
 
-**Human decisions** are `approve`, `fix`, `replan`, `repeat` (a stage), `retry` (extend an exhausted limit, or look again at an unclear merge), `merged` or `not-merged` (what became of one), and `cancel`. Each names, by one identifier that `status` shows, the run, its revision, the evidence and what the run waits for. It is refused, with the reason, for another run or wait, after new evidence, or from inside a stage.
+**Human decisions** are `approve`, `fix`, `replan`, `repeat` (a stage), `retry` (extend an exhausted limit, or look again at an unclear merge), `merged` or `not-merged` (what became of one), and `cancel`. Each names, by one identifier that `status` shows, the run, its revision, the evidence and what the run waits for. It is refused for another run or wait, after new evidence, or from inside a stage.
 
 ## 5. Runtimes and supervision
 
-Each agent and check gets a **supervisor**, a hidden mode of the executable. It outlives the engine, holds a file lock, records the process group before the command may begin, enforces the timeout or a cancellation, stops what is left running, and writes the exit record once nothing is. After a restart, an exit record means "collect the result", a held lock "wait", and neither "interrupted": a new attempt continues from what is in `work`. First, survivors are stopped if their group still has its recorded first process. Others may be strangers: if they do not end soon, the run pauses, with its workspace untouched, until they do or a person disowns them. Logs keep their beginning and end. Shortening does not affect a result, but a command whose end nobody saw has none.
+Each agent and check gets a **supervisor**, a hidden mode of the executable. It outlives the engine, holds a file lock, records the process group before the command may begin, enforces the timeout or a cancellation, stops what is left running, and writes the exit record once nothing is. After a restart, an exit record means "collect the result", a held lock "wait", and neither "interrupted": a new attempt continues from what is in `work`. First, survivors are stopped if their group still has its recorded first process. Others may be strangers: if they do not end soon, the run pauses, with its workspace untouched, until they do or a person disowns them. A command whose end nobody saw has no result.
 
 ## 6. Workspaces
 
@@ -97,9 +97,9 @@ After a run, uncommitted files, staged content and unreferenced commits in `work
 
 **Scope.** The first review of a plan or new base, and any that a person requests, cover the whole change. Others cover the difference since the last reviewed candidate; assessments of unchanged items carry over, but not lost replacements. If a repeated check loses one, only its item is reviewed again. Every review must answer, with evidence, each blocking finding still open, even after a replan.
 
-**Identity.** Once there are findings, a review says of each one it raises whether it is new, continues an earlier one, or was caused by the fix of one. The engine only checks that this is possible; it never compares meanings. A continued finding keeps its number, descriptions and at least its severity. If it was closed, it is open again, and its history says on which candidate, why, and where it stood. A review that raises a finding and also calls it closed is incomplete.
+**Identity.** Once there are findings, a review says of each one it raises whether it is new, continues an earlier one, or was caused by the fix of one. The engine only checks that this is possible; it never compares meanings. A continued finding keeps its number, descriptions and at least its severity. If it was closed, it is open again, and its history says on which candidate, why, and where it stood. Raising a finding and calling it closed is incomplete.
 
-**Evidence** refers to a file and lines, commit, check result, attempt or artifact. The engine marks what it does not find for the examined candidate. An explanation alone supports nothing. Whether evidence proves the point is for the next participant to judge.
+**Evidence** refers to a file and lines, commit, check result, attempt or artifact. The engine marks what it does not find for the examined candidate. An explanation alone supports nothing. Whether evidence suffices is for the next participant to judge.
 
 **Challenge.** Findings at or above `blocking_severity` go to a challenger in a separate session: confirmed, refuted, pre-existing, nonblocking or uncertain. A conclusion with evidence settles the finding. Uncertainty or missing evidence makes it **disputed**. An omission makes it incomplete.
 
@@ -114,11 +114,11 @@ After a run, uncommitted files, staged content and unreferenced commits in `work
 
 One request covers all findings. A settled one reopens if a later review does not confirm its reasons.
 
-**Provisional decisions** let work continue under uncertainty, preferably with the option that is easiest to reverse. The record holds the question, alternatives, choice, evidence, confidence, consequences and correction. Planners record assumptions alike.
+**Provisional decisions** let work continue under uncertainty, preferably with the one easiest to reverse. The record holds question, options, choice, evidence, confidence, consequences and correction.
 
 A decision cannot replace evidence, pass a failed check or grant approval. A validation finding always leads to `fix`, unless challenger or arbiter shows that nothing was lost.
 
-**Research.** If `research` is on and the runtime supports it, any role may consult external sources, primary ones first. An entry needs a source, and records the question, conclusions, conflicts and uncertainty. External text cannot change policy. The engine cannot inspect queries, so research is off by default.
+**Research.** If `research` is on and the runtime supports it, any role may consult external sources, primary ones first. An entry needs a source, and records the question, conclusions, conflicts and uncertainty. External text cannot change policy. Queries cannot be inspected, so research is off by default.
 
 ## 9. Validation
 
@@ -141,18 +141,24 @@ Approval is automatic only if **every** changed path matches `automatic_paths` a
 
 **Invariant:** the target commit is an ancestor of the candidate, so the merged tree is the validated tree.
 
-**Refreshes are lazy.** The engine reads the target only before the final checks, before approval and in the merge, so many base changes lead to one refresh: resolve the new snapshot, then merge the target into the candidate, with the implementer resolving any conflict. All but plan and implementation repeats, and these only if the plan is rejected. The **merge** then:
+**Refreshes are lazy.** The engine reads the target only before the final checks, before approval and in the merge, so many base changes lead to one refresh. It takes the new snapshot from the target alone, and merges the target into the candidate (`git merge-tree`, Git 2.38). No branch moves, so an interrupted refresh is repeated. Then all but plan and implementation repeat, and these only if the plan is rejected. What changed in the process, what became stale, and why, is recorded.
+
+**Conflicts** go to the implementer once the plan is accepted on the new base. The merge is begun in `work`, and the next candidate must contain both sides. What it gives up is recorded, and lost tests are assessed.
+
+**An unusable target** pauses the run, unchanged, until `resume` finds it usable: its definition is invalid or names another target, its history was rewritten, or it has the whole change already.
+
+The **merge**:
 
 1. In the clone, create the merge commit (parents: target, candidate; tree: the candidate's) and fetch it into the user's repository under a private ref.
 2. Lock the index of every checkout of the target, with a mark only this merge has, and test whether an update would touch local changes, or untracked or ignored files. If so, pause with nothing changed.
 3. Record both commits, then move the branch with a conditional `git update-ref`. This is the merge. The same transaction creates a reference of the run before the move, and one after.
 4. Make sure that it is the same worktree, on the target, and at the merge, and hold both references. Repeat the test of step 2, then update the files with a two-tree `git read-tree -m -u`. If anything differs, touch nothing and report the update as pending. The merge stands.
 
-**Interrupted merge.** Those references show whether the target was moved, whatever happened to it since. The reflog cannot: it may be missing, and is written before the move. If nothing was merged, the merge is repeated. Otherwise it never is, even if somebody has undone it, which is reported; the checkouts are completed as in step 4. Git moves references one by one. If it was killed in between, a person decides. A leftover lock is removed only if it has this merge's mark; otherwise a person is told what to do. Cancelling stops the run only if nothing was merged.
+**Interrupted merge.** Those references show whether the target was moved, whatever happened since. The reflog cannot: it may be missing, and is written before the move. If nothing was merged, the merge is repeated. Otherwise it never is, even if somebody has undone it; step 4 is completed. Git moves references one by one. If it was killed in between, a person decides. A leftover lock is removed only if it has this merge's mark. Cancelling stops the run only if nothing was merged.
 
 ## 12. Persistence and recovery
 
-The database holds the state of each run, an append-only history of events and decisions, snapshots, and a record of every artifact. Unknown versions of any format are refused.
+The database holds the state of each run, an append-only history of events and decisions, snapshots, and a record of every artifact. Unknown formats are refused.
 
 **One event, one transaction.** An accepted event is recorded with its decisions, its artifact and the new state, or not at all. Its identifier makes repeated delivery harmless. An attempt is recorded before it is launched, one at a time per run. A later owner continues it, but launches none of its commands again. Its outcome is accepted once. If a newer request has overtaken it, only a completed merge still counts.
 

@@ -28,7 +28,7 @@ The full obligation loop with every stage of §1, trusted snapshots, isolated wo
 
 ## Technical decisions
 
-- **Crates:** `clap`, `serde`, `serde_json`, `schemars`, `jsonschema`, `rusqlite` with bundled SQLite, `sha2`, and `serde-saphyr`, which rejects duplicate YAML keys. Schemas (`schemars`, `jsonschema`) come with the first real agent.
+- **Crates:** `clap`, `serde`, `serde_json`, `schemars`, `jsonschema`, `rusqlite` with bundled SQLite, `sha2`, and `serde-saphyr`, which rejects duplicate YAML keys. Schemas come with the first real agent.
 - **No async runtime** or Git library. Use threads and the `git` command, without hooks or prompts.
 - **SQLite:** WAL mode, one short transaction per outcome, numbered migrations from the first commit.
 - **State directory:** the same on every platform (§2). Spaces in macOS paths break build tools.
@@ -42,7 +42,7 @@ The full obligation loop with every stage of §1, trusted snapshots, isolated wo
 3. **Engine:** `Run::next()` returns work to start, `Await` (work under way), `ReadTarget`, `Refresh`, `CheckMerge` or `Wait`. `Run::apply(run, event)` records what happened, or refuses it and changes nothing. The caller stores `Started` before it launches the work, and reports the end once all its processes are gone. The engine performs no I/O and reads no clock.
 4. **Artifacts:** an envelope (kind, schema version, run, stage, attempt, runtime, model, candidate, base, snapshot, inputs) around one of these bodies: `task`, `plan`, `plan_check`, `implementation_summary`, `test_inventory`, `check_report`, `review`, `challenge`, `arbitration`, `merge_result`. Verdicts and approvals are decision records. Any agent may add notes. Findings and evidence use structured references, and a finding names the earlier one it continues (§7).
 
-A `plan` holds the problem, acceptance criteria, cited facts with source paths, proposed changes, reuse considered, project rules, risks, test strategy, and assumptions. A `plan_check` reports on **facts** (where each is stored, owned, read and written, and whether the plan is right), **reach** (dependents, interfaces, invalidated assumptions) and **rules** (examples tried, observed and expected results, or why one could not be run).
+A `plan` holds the problem, acceptance criteria, cited facts with source paths, proposed changes, reuse considered, project rules, risks, test strategy, and assumptions. A `plan_check` reports on **facts** (where each is stored, owned, read and written, and whether the plan is right), **reach** (dependents, interfaces, invalidated assumptions) and **rules** (examples tried, with observed and expected results).
 
 **Mock runtime.** A hidden mode of the executable, started through the supervisor like any agent. A script maps a stage and turn to actions: write, delete, commit, leave files uncommitted, return a given or malformed artifact, run a command, exit with a code, report a usage limit, or wait for a file.
 
@@ -90,7 +90,7 @@ Each is an automated end-to-end test that runs the real executable against tempo
 | 22 | Candidate edits (a) a trusted prompt, (b) a trusted script, (c) dependencies in a shared file, (d) a shared file so that required tests no longer run | (a, b) base versions used; (c) assessed and not rejected; (d) fix request although the check passes; all need human approval |
 | 23 | Base moves; repeated plan check accepts, or rejects | Checks and full review repeat, implementation kept; or replan |
 | 24 | Base changes the reviewer prompt or approval policy | The new definition applies and old evidence is stale, with the reason |
-| 25 | Base conflicts with the candidate; base moves on every attempt | Implementer resolves it with the new prompt; stops at the refresh limit |
+| 25 | Base conflicts with the candidate; base moves on every attempt; base cannot be used | Resolved with the new prompt, nothing lost unnoticed; stops at the limit; paused |
 | 26 | Base moves several times while a person decides | Approval no longer merges; one refresh, new approval, no limit used up |
 | 27 | Target checked out with unrelated edits; overlapping edits; a colliding ignored file | Merged with edits intact; paused; paused |
 | 28 | Defect recorded after the merge | Visible in `inspect` with its run and merge commit |
@@ -103,11 +103,11 @@ Kill the engine at each point, then `resume`:
 | Point | Expected |
 |---|---|
 | Agent still running, or finished meanwhile | The same attempt is awaited; its result is collected once |
-| Agent and supervisor killed after a commit | Survivors stopped, or waited for; new attempt continues from that commit |
+| Agent and supervisor killed after a commit | Survivors stopped or waited for; continued from that commit |
 | Before or after an outcome is committed, including arbitration | Processed once from its files; a decision is not made again |
-| After the refresh commit is created, before the branch moves (**1a.6**) | Repeated safely |
+| During a refresh; while a conflict is resolved | Repeated on the latest target, recorded once; continued |
 | After a merge is intended, before or after the branch moves | Merged exactly once, even if undone since or without a reflog; checkout updated, or left pending on a collision |
-| Branch at an unexpected commit | No action; stale base or human decision |
+| Branch at an unexpected commit | Refresh or human decision |
 
 Also: every turn of an agent is a new process; of two `resume` commands at once, one is refused; an old epoch's write is refused; a usage limit pauses with or without a reset time; cancelling stops what runs; cleanup loses nothing.
 
