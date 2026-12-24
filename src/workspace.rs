@@ -10,6 +10,7 @@ use crate::supervisor::write_whole;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 /// Commits that the engine or an agent makes carry this name, not the user's. An agent can still name another author, for
@@ -240,10 +241,10 @@ impl Workspace {
         Ok(own.into())
     }
 
-    /// Removes the worktrees of a finished run. Before that, everything that only `work` has is kept in the clone:
-    /// files that are not committed, unless Git ignores them, and commits that no reference leads to. Fails with
-    /// nothing removed if that is impossible. Returns what was kept since the last attempt of the run, or `None` if there
-    /// is nothing to remove.
+    /// Removes the worktrees of a finished run. Before that, everything that only `work` has is kept in the clone: files that
+    /// are not committed, unless Git ignores them, whatever is staged, and commits that no reference leads to. Fails with
+    /// nothing removed if that is impossible, or if something cannot be examined. Returns what was kept since the last
+    /// attempt of the run, or `None` if there is nothing to remove.
     pub fn clean_up(&self) -> Result<Option<BTreeMap<String, String>>, Failure> {
         let worktrees = [self.work.directory(), self.check.directory()];
         if !worktrees.iter().any(|path| path.exists()) {
@@ -269,34 +270,101 @@ impl Workspace {
     }
 
     fn keep_work(&self) -> Result<(), Failure> {
-        self.own_directory()?;
-        let head = self.work.run(&["rev-parse", "--verify", "HEAD^{commit}"])?;
-        let tree = self.clone.tree(&head)?;
-        let found = files(&self.work, &tree, &["add", "--all"])?;
-        if found != tree {
-            self.keep(&found, &head, "final-files")?;
-        }
+        let own = self.own_directory()?;
+        let head = self.work.commit("HEAD")?;
+        // A branch without a commit has none yet.
+        let found = head.as_ref().unwrap_or(&self.base);
+        self.keep_files(found, ["final-files", "final-staged"], false)?;
         // Where `HEAD` and the branch ever were, the latest first, so that few of them need a reference.
-        let mut commits = vec![head];
-        for reference in ["HEAD", &self.branch] {
-            let log = ["reflog", "show", "--format=%H", reference, "--"];
-            let log = self.work.run(&log).unwrap_or_default();
-            commits.extend(log.lines().map(String::from));
+        let mut commits: Vec<_> = head.into_iter().collect();
+        for log in [
+            own.join("logs/HEAD"),
+            self.clone.directory().join("logs").join(&self.branch),
+        ] {
+            commits.extend(logged(&log)?);
         }
+        // References that only this worktree has.
+        let own = ["refs/bisect", "refs/rewritten", "refs/worktree"];
+        let own = [&["for-each-ref", "--format=%(objectname)"], &own[..]].concat();
+        commits.extend(self.work.run(&own)?.lines().map(String::from));
+        let mut seen = BTreeSet::new();
+        commits.retain(|commit| seen.insert(commit.clone()));
         for commit in commits {
             let contains = ["for-each-ref", "--count=1", "--contains", &commit];
-            // A commit that is not there any more cannot be kept.
-            if self
-                .clone
-                .run(&contains)
-                .is_ok_and(|found| found.is_empty())
-            {
+            if self.clone.run(&contains)?.is_empty() {
                 let name = format!("final-{}", &commit[..12]);
                 let reference = format!("refs/processfile/{}/kept/{name}", self.run);
                 self.clone.run(&["update-ref", &reference, &commit])?;
             }
         }
         Ok(())
+    }
+
+    /// Keeps the files in `work` that are not in this commit, or in any case with `always`, and separately what is staged
+    /// and neither in the commit nor on disk.
+    fn keep_files(
+        &self,
+        commit: &str,
+        [files_name, staged_name]: [&str; 2],
+        always: bool,
+    ) -> Result<(), Failure> {
+        let tree = self.clone.tree(commit)?;
+        let found = files(&self.work, &tree, &["add", "--all"])?;
+        if always || found != tree {
+            self.keep(&found, commit, files_name)?;
+        }
+        let mut known = self.clone.changes(&tree, &found)?;
+        for (side, staged) in self.staged()? {
+            let changes = self.clone.changes(&tree, &staged)?;
+            if changes.iter().any(|change| !known.contains(change)) {
+                self.keep(&staged, commit, &format!("{staged_name}{side}"))?;
+                known.extend(changes);
+            }
+        }
+        Ok(())
+    }
+
+    /// The tree that is staged in `work`. With conflicts that are not resolved there are up to three, one for each side.
+    fn staged(&self) -> Result<Vec<(&'static str, String)>, Failure> {
+        let index = self.own_directory()?.join("index");
+        if !index.try_exists()? {
+            return Ok(Vec::new());
+        }
+        // Git would lock and refresh the index itself.
+        let directory = tempfile::tempdir()?;
+        let copy = |from: &Path, name: &str| -> Result<Git, Failure> {
+            let to = directory.path().join(name);
+            fs::copy(from, &to)?;
+            Ok(self.work.with_index(to))
+        };
+        let scratch = copy(&index, "index")?;
+        let entries = scratch.run(&["ls-files", "--stage", "-z"])?;
+        let (mut sides, mut resolved) = ([const { String::new() }; 3], String::new());
+        for entry in entries.split_terminator('\0') {
+            let (head, path) = entry.split_once('\t').ok_or("unexpected git ls-files")?;
+            let [mode, object, stage] = head.split(' ').collect::<Vec<_>>()[..] else {
+                return Err("unexpected git ls-files".into());
+            };
+            let stage: usize = stage.parse()?;
+            if let Some(side) = stage.checked_sub(1).and_then(|n| sides.get_mut(n)) {
+                *side += &format!("{mode} {object} 0\t{path}\0");
+                resolved += &format!("0 {}\t{path}\0", "0".repeat(object.len()));
+            }
+        }
+        if resolved.is_empty() {
+            return Ok(vec![("", scratch.run(&["write-tree"])?)]);
+        }
+        let update = ["update-index", "-z", "--index-info"];
+        scratch.feed(&update, &resolved)?;
+        let mut trees = Vec::new();
+        for (name, side) in ["-base", "-ours", "-theirs"].into_iter().zip(sides) {
+            if !side.is_empty() {
+                let scratch = copy(&directory.path().join("index"), name)?;
+                scratch.feed(&update, &side)?;
+                trees.push((name, scratch.run(&["write-tree"])?));
+            }
+        }
+        Ok(trees)
     }
 
     /// Removes the locks of a command of Git that was killed with an earlier implementer. Nobody else uses this worktree and
@@ -339,10 +407,9 @@ impl Workspace {
         {
             return Ok(());
         }
-        let commit = self.work.run(&["rev-parse", "--verify", "HEAD^{commit}"]);
-        let commit = commit.unwrap_or_else(|_| last.into());
-        let found = files(&self.work, &self.clone.tree(&commit)?, &["add", "--all"])?;
-        self.keep(&found, &commit, name)?;
+        let commit = self.work.commit("HEAD")?;
+        let staged = format!("{name}-staged");
+        self.keep_files(commit.as_deref().unwrap_or(last), [name, &staged], true)?;
         let branch = self.branch.trim_start_matches("refs/heads/");
         self.work
             .run(&["checkout", "--quiet", "--force", "-B", branch, last])?;
@@ -390,6 +457,33 @@ impl Workspace {
     }
 }
 
+/// The commits that a log of Git names, the latest first. Git itself shows only what it can read, and says nothing about
+/// the rest.
+fn logged(log: &Path) -> Result<Vec<String>, Failure> {
+    let damaged = |why: &dyn fmt::Display| format!("{}: {why}", log.display());
+    let content = match fs::read(log) {
+        Ok(content) => content,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(damaged(&e).into()),
+    };
+    let mut commits = Vec::new();
+    for line in String::from_utf8_lossy(&content).lines() {
+        let mut fields = line.splitn(3, ' ');
+        for commit in [fields.next(), fields.next()] {
+            let commit = commit.filter(|id| {
+                matches!(id.len(), 40 | 64) && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+            });
+            let commit = commit.ok_or_else(|| damaged(&"a line is damaged"))?;
+            // Zeros stand for no commit.
+            if commit.bytes().any(|byte| byte != b'0') {
+                commits.push(commit.to_string());
+            }
+        }
+    }
+    commits.reverse();
+    Ok(commits)
+}
+
 fn create_clone(user: &Git, clone: &Path) -> Result<(), Failure> {
     let parent = clone.parent().ok_or("no directory")?;
     fs::create_dir_all(parent)?;
@@ -409,6 +503,8 @@ fn create_clone(user: &Git, clone: &Path) -> Result<(), Failure> {
         ("committer.email", EMAIL),
         ("commit.gpgSign", "false"),
         ("core.hooksPath", "/dev/null"),
+        // Commits that no branch has any more are only found in the logs.
+        ("core.logAllRefUpdates", "true"),
         ("gc.auto", "0"),
         ("maintenance.auto", "false"),
     ] {
@@ -588,6 +684,8 @@ mod tests {
         commit(work, "Elsewhere");
         assert!(refused().contains("left the branch"));
         let elsewhere = work.run(&["rev-parse", "HEAD"]).unwrap();
+        fs::write(work.directory().join("open"), "staged").unwrap();
+        work.run(&["add", "open"]).unwrap();
         fs::write(work.directory().join("open"), "open").unwrap();
         // The next implementer is back on the branch, and nothing is lost.
         workspace
@@ -602,6 +700,11 @@ mod tests {
         assert_eq!(
             clone.run(&["rev-parse", &format!("{kept}^")]).unwrap(),
             elsewhere
+        );
+        let staged = workspace.kept(1).unwrap()["1-work-staged"].clone();
+        assert_eq!(
+            clone.run(&["show", &format!("{staged}:open")]).unwrap(),
+            "staged"
         );
         assert!(!work.directory().join("open").exists());
         assert!(refused().contains("nothing was changed"));

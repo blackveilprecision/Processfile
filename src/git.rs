@@ -138,6 +138,8 @@ impl Git {
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_NO_REPLACE_OBJECTS", "1")
             .env("LC_ALL", "C")
+            // For the clone, whose logs are read directly. Git keeps the references of an existing repository as they are.
+            .env("GIT_DEFAULT_REF_FORMAT", "files")
             .stdin(lock.map_or_else(Stdio::null, Stdio::from))
             .arg("-C")
             .arg(&self.directory)
@@ -151,6 +153,8 @@ impl Git {
             "maintenance.auto=false",
             // Somebody else may be at work on a reference, or a command of an engine that was killed may be giving it up.
             "core.filesRefLockTimeout=3000",
+            // What a reference says is on disk before it gets its name.
+            "core.fsync=reference",
         ] {
             command.args(["-c", setting]);
         }
@@ -164,6 +168,26 @@ impl Git {
     /// The output, without the line end.
     pub fn run<S: AsRef<OsStr>>(&self, arguments: &[S]) -> Result<String, Failure> {
         text(successful(self.command(arguments).output()?)?)
+    }
+
+    /// Runs a command that reads this and prints nothing. All of the input is there before it begins, so it never sees only
+    /// a part of it.
+    pub fn feed(&self, arguments: &[&str], input: &str) -> Result<(), Failure> {
+        let mut file = tempfile::tempfile()?;
+        file.write_all(input.as_bytes())?;
+        file.rewind()?;
+        let mut command = self.command(arguments);
+        // The input takes the place of the lock, which the command must keep nevertheless.
+        let lock = self
+            .lock
+            .as_ref()
+            .map(|lock| lock.try_clone())
+            .transpose()?;
+        command
+            .stdin(file)
+            .stdout(lock.map_or_else(Stdio::null, Stdio::from))
+            .stderr(Stdio::piped());
+        successful(command.spawn()?.wait_with_output()?).map(|_| ())
     }
 
     /// The answer of a command that says no with exit code 1.

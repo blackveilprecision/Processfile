@@ -578,6 +578,7 @@ fn worktrees_are_removed_without_losing_anything() {
          - run: git commit --quiet --amend -m 'Second thoughts'\n    \
          - run: git checkout --quiet --detach && git commit --quiet --allow-empty -m Elsewhere\n    \
          - run: git checkout --quiet -\n    \
+         - run: git update-ref refs/worktree/aside $(git commit-tree -m Aside 'HEAD^{tree}')\n    \
          - write: { path: open.txt, content: not committed }\n    \
          - run: touch \"$PROCESSFILE_HOME/../waits\"\n    \
          - wait_for: /nowhere\n",
@@ -597,7 +598,7 @@ fn worktrees_are_removed_without_losing_anything() {
         assert_eq!(result.code, 12, "{}", result.text);
         assert!(!place("work").exists() && !place("check").exists());
         let kept = project.clone(&["log", "--all", "--format=%s"]);
-        for commit in ["First thoughts", "Second thoughts", "Elsewhere"] {
+        for commit in ["First thoughts", "Second thoughts", "Elsewhere", "Aside"] {
             assert!(kept.contains(commit), "{kept}");
         }
         let files = format!("refs/processfile/{run}/kept/final-files:open.txt");
@@ -613,6 +614,222 @@ fn worktrees_are_removed_without_losing_anything() {
         assert!(text.contains("final-files is kept in commit"), "{text}");
         assert_eq!(project.cli(&["resume", &run]).code, 12);
     }
+}
+
+/// Cancels a run whose implementer has done this in its worktree, and returns the project and the run.
+fn cancelled_after(work: &str, point: Option<&str>) -> (Project, String) {
+    // Quoted for YAML.
+    let work = format!("{:?}", format!("set -e\n{work}"));
+    let script = AUTOMATIC.replace(
+        "    - commit: Greet everyone\n",
+        &format!(
+            "    - commit: Greet everyone\n    - run: {work}\n    \
+             - run: touch \"$PROCESSFILE_HOME/../waits\"\n    - wait_for: /nowhere\n"
+        ),
+    );
+    let project = counted(&script);
+    project.write("lines.txt", "1\n2\n3\n4\n5\n6\n7\n8\n9\n");
+    project.write(".gitignore", "build/\n");
+    project.commit("Lines");
+    let (engine, run) = until_waiting(&project);
+    kill(engine);
+    let status = project.status(&run);
+    let now = status["decide_for"].as_str().unwrap();
+    let cancel = ["decide", &run, "cancel", "--for", now];
+    match point {
+        Some(point) => {
+            project.crash(&cancel, point);
+        }
+        None => assert_eq!(project.cli(&cancel).code, 12),
+    }
+    (project, run)
+}
+
+/// What the implementer did, which snapshots there are then, and what some of their files are.
+type Staged<'a> = (
+    &'a str,
+    &'a [&'a str],
+    &'a [(&'a str, &'a str, Option<&'a str>)],
+);
+
+#[test]
+fn staged_content_is_kept_when_the_worktree_is_removed() {
+    let cases: [Staged; 10] = [
+        ("true", &[], &[]),
+        // Only staged: on disk it is as committed again.
+        (
+            "echo staged > lines.txt; git add lines.txt\ngit show HEAD:lines.txt > lines.txt",
+            &["final-staged"],
+            &[("final-staged", "lines.txt", Some("staged"))],
+        ),
+        // Three versions.
+        (
+            "echo staged > lines.txt; git add lines.txt; git update-index --split-index; echo disk > lines.txt",
+            &["final-files", "final-staged"],
+            &[
+                ("final-files", "lines.txt", Some("disk")),
+                ("final-staged", "lines.txt", Some("staged")),
+            ],
+        ),
+        // Only one of two changes in a file is staged.
+        (
+            "sed s/1/one/ lines.txt > new; cp new lines.txt; git add lines.txt\n\
+             sed s/9/nine/ new > lines.txt; rm new",
+            &["final-files", "final-staged"],
+            &[
+                (
+                    "final-files",
+                    "lines.txt",
+                    Some("one\n2\n3\n4\n5\n6\n7\n8\nnine"),
+                ),
+                (
+                    "final-staged",
+                    "lines.txt",
+                    Some("one\n2\n3\n4\n5\n6\n7\n8\n9"),
+                ),
+            ],
+        ),
+        // The same is not kept twice.
+        (
+            "echo same > lines.txt; echo same > new.txt; git add --all; echo more > more.txt",
+            &["final-files"],
+            &[
+                ("final-files", "new.txt", Some("same")),
+                ("final-files", "more.txt", Some("more")),
+            ],
+        ),
+        // An addition that is not on disk any more, and one that Git would ignore.
+        (
+            "mkdir build; echo new > new.txt; echo built > build/out; echo junk > build/junk\n\
+             git add --force new.txt build/out; rm new.txt",
+            &["final-staged"],
+            &[
+                ("final-staged", "new.txt", Some("new")),
+                ("final-staged", "build/out", Some("built")),
+                ("final-staged", "build/junk", None),
+            ],
+        ),
+        // A deletion that only the index has.
+        (
+            "git rm --quiet --cached lines.txt",
+            &["final-staged"],
+            &[("final-staged", "lines.txt", None)],
+        ),
+        // A merge that was not finished: the sides that are not on disk, and what else is staged. Ours is in the commit.
+        (
+            "git checkout --quiet --detach; echo theirs > lines.txt; git commit --quiet --all -m Theirs\n\
+             theirs=$(git rev-parse HEAD); git checkout --quiet -\n\
+             echo ours > lines.txt; git commit --quiet --all -m Ours\n\
+             if git merge --quiet $theirs; then exit 1; fi\n\
+             echo staged > new.txt; git add new.txt; rm new.txt",
+            &["final-files", "final-staged-base", "final-staged-theirs"],
+            &[
+                (
+                    "final-staged-base",
+                    "lines.txt",
+                    Some("1\n2\n3\n4\n5\n6\n7\n8\n9"),
+                ),
+                ("final-staged-base", "new.txt", Some("staged")),
+                ("final-staged-theirs", "lines.txt", Some("theirs")),
+            ],
+        ),
+        // A branch that has no commit yet.
+        (
+            "git checkout --quiet --orphan other; echo staged > lines.txt; git add lines.txt; echo disk > lines.txt",
+            &["final-files", "final-staged"],
+            &[("final-staged", "lines.txt", Some("staged"))],
+        ),
+        // Without an index, nothing is staged.
+        ("rm \"$(git rev-parse --git-dir)/index\"", &[], &[]),
+    ];
+    each(cases, |(work, snapshots, contents)| {
+        // The cleaning is cut off as well, before and after it was recorded.
+        let first = (!snapshots.is_empty()).then_some("files-kept");
+        for point in [first, Some("cleanup-recorded")] {
+            let (project, run) = cancelled_after(work, point);
+            for _ in 0..2 {
+                assert_eq!(project.cli(&["resume", &run]).code, 12, "{work}");
+            }
+            assert!(!project.home().join("runs").join(&run).join("work").exists());
+            let place = format!("refs/processfile/{run}/kept/");
+            let names = ["for-each-ref", "--format=%(refname)", &place];
+            let names = project.clone(&names).replace(&place, "");
+            let files =
+                |name: &&str| name.starts_with("final-files") || name.starts_with("final-staged");
+            let names: Vec<_> = names.lines().filter(files).collect();
+            assert_eq!(names, snapshots, "{work}");
+            for (name, path, content) in contents {
+                let listed =
+                    project.clone(&["ls-tree", "-r", "--name-only", &format!("{place}{name}")]);
+                assert_eq!(
+                    listed.lines().any(|line| line == *path),
+                    content.is_some(),
+                    "{work}"
+                );
+                if let Some(content) = content {
+                    let shown = project.clone(&["show", &format!("{place}{name}:{path}")]);
+                    assert_eq!(&shown, content, "{work}");
+                }
+            }
+            let text = project.cli(&["inspect", &run]).text;
+            for name in snapshots {
+                assert!(
+                    text.contains(&format!("{name} is kept in commit")),
+                    "{text}"
+                );
+            }
+        }
+    });
+}
+
+#[test]
+fn worktree_that_cannot_be_examined_is_not_removed() {
+    // What is damaged, and how it is repaired. Git itself does not complain about either of the logs.
+    let own = "own=$(git rev-parse --git-dir); clone=$(git rev-parse --git-common-dir)";
+    let cases = [
+        (
+            "cp \"$own/index\" \"$own/saved\"; echo broken > \"$own/index\"",
+            "mv \"$own/saved\" \"$own/index\"",
+        ),
+        (
+            "cp \"$own/logs/HEAD\" \"$own/saved\"; echo broken > \"$own/logs/HEAD\"",
+            "mv \"$own/saved\" \"$own/logs/HEAD\"",
+        ),
+        (
+            "chmod 0 \"$clone/logs/$(git symbolic-ref HEAD)\"",
+            "chmod 600 \"$clone/logs/$(git symbolic-ref HEAD)\"",
+        ),
+        // A commit that only the log knows. It is there, but cannot be read.
+        (
+            "git commit --quiet --allow-empty -m Lost; id=$(git rev-parse HEAD); git reset --quiet --soft HEAD~1\n\
+             file=\"$clone/objects/$(echo $id | cut -c 1-2)/$(echo $id | cut -c 3-)\"\n\
+             echo \"$file\" > \"$own/which\"; cp \"$file\" \"$own/saved\"; chmod u+w \"$file\"; echo broken > \"$file\"",
+            "cat \"$own/saved\" > \"$(cat \"$own/which\")\"",
+        ),
+    ];
+    each(cases, |(damage, repair)| {
+        let (project, run) = cancelled_after(&format!("{own}\n{damage}"), None);
+        let work = project.home().join("runs").join(&run).join("work");
+        let result = project.cli(&["resume", &run]);
+        assert_eq!(result.code, 12);
+        assert!(
+            result.text.contains("NOT removed"),
+            "{damage}: {}",
+            result.text
+        );
+        assert!(work.exists());
+        let mut shell = Command::new("sh");
+        let shell = shell.current_dir(&work);
+        let status = shell.args(["-c", &format!("{own}\n{repair}")]).status();
+        assert!(status.unwrap().success());
+        let result = project.cli(&["resume", &run]);
+        assert!(
+            result.text.contains("removed the worktrees"),
+            "{damage}: {}",
+            result.text
+        );
+        assert!(!work.exists());
+    });
 }
 
 #[test]
