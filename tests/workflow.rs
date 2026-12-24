@@ -52,14 +52,53 @@ fn unclassified_path_needs_approval() {
 #[test]
 fn flag_needs_approval_even_on_automatic_paths_and_cannot_be_withdrawn() {
     let mut sim = Sim::new();
-    let end = End::Completed {
-        result: StageResult::Test(checks("unit", CheckStatus::Failed)),
-        flags: BTreeSet::from([Flag::DataLoss]),
-    };
-    sim.then(Test, end);
+    let end = done(StageResult::Test(checks("unit", CheckStatus::Failed)));
+    sim.flags(Test, end, [Flag::DataLoss]);
     sim.drive();
     let reasons = BTreeSet::from([ApprovalReason::Flag(Flag::DataLoss)]);
     assert_eq!(sim.wait(), &Wait::Approval(reasons));
+}
+
+#[test]
+fn flag_counts_however_the_attempt_ended() {
+    let failed = [
+        End::Incomplete("exit code 3".into()),
+        End::Interrupted,
+        End::FailedToStart("no login".into()),
+        End::UsageLimited { resets_at: None },
+        End::Blocked("no network".into()),
+        // Well-formed, and still no complete review.
+        done(review(
+            vec![],
+            vec![(
+                7,
+                Recheck::Holds {
+                    evidence: evidence(),
+                },
+            )],
+        )),
+    ];
+    for end in failed {
+        let mut sim = Sim::stored(Limits::default());
+        let case = format!("{end:?}");
+        sim.flags(Review, end, [Flag::DataLoss]);
+        let attempt = sim.until(Review).attempt;
+        sim.step();
+        // It supplies no evidence.
+        assert_eq!(sim.run.validity(Review), Validity::Missing, "{case}");
+        assert_eq!(sim.run.attempt(attempt), AttemptState::Ended, "{case}");
+        if matches!(sim.run.status(), Status::Paused { .. }) {
+            sim.resume().unwrap();
+        }
+        // Nor does the next attempt mention the risk again.
+        assert_eq!(sim.drive().last(), Some(&PreMerge), "{case}");
+        let reasons = BTreeSet::from([ApprovalReason::Flag(Flag::DataLoss)]);
+        assert_eq!(sim.wait(), &Wait::Approval(reasons), "{case}");
+        let run = sim.run.clone();
+        assert_eq!(sim.store().replay("run").unwrap(), run, "{case}");
+        sim.decide(Action::Approve).unwrap();
+        assert_eq!(sim.drive(), [Merge], "{case}");
+    }
 }
 
 #[test]
@@ -145,10 +184,7 @@ fn outcome_of_outdated_work_is_kept_but_decides_nothing() {
     sim.decide(Action::Repeat(Review, "with this in mind".into()))
         .unwrap();
     let end = done(review(vec![finding("late")], vec![]));
-    let finished = Event::Finished {
-        attempt: work.attempt,
-        end,
-    };
+    let finished = finished(work.attempt, end);
     sim.apply(finished.clone()).unwrap();
     assert_eq!(sim.run.validity(Review), Validity::Superseded(2));
     assert!(sim.run.findings().is_empty());
@@ -803,7 +839,7 @@ fn completed_merge_is_never_lost() {
         // Nothing else starts before the outcome is known.
         assert!(matches!(sim.run.next(), Next::Await(_)));
         let end = merged();
-        sim.apply(Event::Finished { attempt, end }).unwrap();
+        sim.apply(finished(attempt, end)).unwrap();
         assert_eq!(sim.run.status(), &Status::Completed);
         assert_eq!(sim.run.evidence().last().unwrap().stage, Merge);
     }
@@ -814,20 +850,12 @@ fn outcome_of_work_that_was_never_issued_is_refused() {
     let mut sim = Sim::new();
     for attempt in [0, 1, 7] {
         let end = merged();
-        refused(
-            &mut sim,
-            Event::Finished { attempt, end },
-            Refused::NotIssued,
-        );
+        refused(&mut sim, finished(attempt, end), Refused::NotIssued);
     }
     // Being next is not the same as being started.
     let attempt = sim.until(Merge).attempt;
     let end = merged();
-    refused(
-        &mut sim,
-        Event::Finished { attempt, end },
-        Refused::NotIssued,
-    );
+    refused(&mut sim, finished(attempt, end), Refused::NotIssued);
 }
 
 #[test]
@@ -859,11 +887,7 @@ fn outcome_for_another_stage_or_run_is_refused() {
     let mut sim = Sim::new();
     let attempt = sim.start(Test).attempt;
     let end = merged();
-    refused(
-        &mut sim,
-        Event::Finished { attempt, end },
-        Refused::WrongStage,
-    );
+    refused(&mut sim, finished(attempt, end), Refused::WrongStage);
 
     // Two runs at the same point have equal attempt numbers.
     let mut other = Run::new("other", "task", process("base"));
@@ -871,10 +895,7 @@ fn outcome_for_another_stage_or_run_is_refused() {
         panic!("a new run has work");
     };
     other.apply("other", Event::Started(work.clone())).unwrap();
-    let event = Event::Finished {
-        attempt: work.attempt,
-        end: done(plan("p")),
-    };
+    let event = finished(work.attempt, done(plan("p")));
     let before = other.clone();
     assert_eq!(other.apply("run", event.clone()), Err(Refused::WrongRun));
     assert_eq!(other, before);
@@ -885,10 +906,7 @@ fn outcome_for_another_stage_or_run_is_refused() {
 fn outcome_is_recorded_only_once() {
     let mut sim = Sim::new();
     let attempt = sim.start(Implement).attempt;
-    let event = Event::Finished {
-        attempt,
-        end: done(StageResult::Implement(candidate("c"))),
-    };
+    let event = finished(attempt, done(StageResult::Implement(candidate("c"))));
     sim.apply(event.clone()).unwrap();
     refused(&mut sim, event.clone(), Refused::Duplicate);
     sim.drive();
@@ -901,7 +919,7 @@ fn cancelled_run_keeps_a_late_outcome_as_history() {
     let attempt = sim.start(Implement).attempt;
     sim.decide(Action::Cancel).unwrap();
     let end = done(StageResult::Implement(candidate("c")));
-    sim.apply(Event::Finished { attempt, end }).unwrap();
+    sim.apply(finished(attempt, end)).unwrap();
     assert_eq!(sim.run.status(), &Status::Stopped);
     assert_eq!(sim.run.evidence().last().unwrap().stage, Implement);
     assert_eq!(sim.run.next(), Next::Wait);

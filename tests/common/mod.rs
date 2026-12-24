@@ -156,10 +156,11 @@ impl Mirror {
             (
                 Event::Finished {
                     attempt,
-                    end: End::Completed { result, flags },
+                    end,
+                    flags,
                 },
                 Some(work),
-            ) if *attempt == work.attempt && result.stage() == work.stage => Some(Output {
+            ) if *attempt == work.attempt && has_output(end, work, flags) => Some(Output {
                 work: work.clone(),
                 snapshot: before.process().snapshot.clone(),
                 base: before.process().base.clone(),
@@ -168,7 +169,10 @@ impl Mirror {
                     runtime: "synthetic".into(),
                     model: None,
                 }),
-                result: Some(result.clone()),
+                result: match end {
+                    End::Completed(result) => Some(result.clone()),
+                    _ => None,
+                },
                 flags: flags.clone(),
                 notes: notes(self.sent),
                 summary: None,
@@ -209,6 +213,13 @@ impl Mirror {
             let again = self.store.apply(&delivery).unwrap();
             assert!(again.run == *after && again.repeated);
         }
+    }
+}
+
+fn has_output(end: &End, work: &Work, flags: &BTreeSet<Flag>) -> bool {
+    match end {
+        End::Completed(result) => result.stage() == work.stage,
+        _ => !flags.is_empty(),
     }
 }
 
@@ -329,15 +340,21 @@ pub fn checks(name: &str, status: CheckStatus) -> BTreeMap<String, CheckStatus> 
 }
 
 pub fn done(result: StageResult) -> End {
-    End::Completed {
-        result,
+    End::Completed(result)
+}
+
+/// The end of an attempt that raised no flag.
+pub fn finished(attempt: u32, end: End) -> Event {
+    Event::Finished {
+        attempt,
+        end,
         flags: BTreeSet::new(),
     }
 }
 
 pub struct Sim {
     pub run: Run,
-    pub script: BTreeMap<Stage, VecDeque<End>>,
+    pub script: BTreeMap<Stage, VecDeque<(End, BTreeSet<Flag>)>>,
     /// Answers for successive target reads; `false` when empty.
     pub moves: VecDeque<bool>,
     /// What successive checks of an unclear merge find.
@@ -381,7 +398,12 @@ impl Sim {
     }
 
     pub fn then(&mut self, stage: Stage, end: End) -> &mut Self {
-        self.script.entry(stage).or_default().push_back(end);
+        self.flags(stage, end, [])
+    }
+
+    pub fn flags<const N: usize>(&mut self, stage: Stage, end: End, flags: [Flag; N]) -> &mut Self {
+        let turn = (end, BTreeSet::from(flags));
+        self.script.entry(stage).or_default().push_back(turn);
         self
     }
 
@@ -482,10 +504,12 @@ impl Sim {
                     .script
                     .get_mut(&work.stage)
                     .and_then(VecDeque::pop_front);
-                let end = scripted.unwrap_or_else(|| done(self.default_result(&work)));
+                let (end, flags) =
+                    scripted.unwrap_or_else(|| (done(self.default_result(&work)), BTreeSet::new()));
                 Event::Finished {
                     attempt: work.attempt,
                     end,
+                    flags,
                 }
             }
         };

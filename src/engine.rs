@@ -31,7 +31,7 @@ pub enum Input {
 
 /// The version of the decision rules. Raise it with every change that could make recorded events lead to other decisions,
 /// so that a run is only replayed by the rules that it was decided by.
-pub const RULES: u32 = 3;
+pub const RULES: u32 = 4;
 
 pub type Inputs = BTreeMap<Input, Digest>;
 
@@ -176,6 +176,8 @@ pub enum Cause {
     /// Required checks of this stage gave no result, and the run was resumed.
     ChecksWithoutResult(Stage),
     Findings,
+    /// No check that was named as a replacement for these changed items passes any more.
+    ReplacementLost(Vec<String>),
     /// Reconciliation failed, so the plan needs a different approach.
     Alternative,
     Person(String),
@@ -195,13 +197,28 @@ pub struct TrackedFinding {
     pub disposition: Disposition,
     /// The evidence behind the disposition.
     pub basis: Vec<Reference>,
-    /// Why it was reopened, each time. New evidence makes it a new question for the challenger.
-    pub reopened: Vec<Vec<Reference>>,
+    /// Every time it was reopened. New evidence makes it a new question for the challenger.
+    pub reopened: Vec<Reopening>,
     /// The last commit on which a reviewer saw it.
     pub seen_in: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reopening {
+    /// The commit on which it was seen again.
+    pub seen_in: String,
+    /// Where it stood until then, and why.
+    pub disposition: Disposition,
+    pub basis: Vec<Reference>,
+    pub reason: Vec<Reference>,
+}
+
 impl TrackedFinding {
+    /// Nothing has to be done about it, because it was fixed or settled.
+    fn closed(&self) -> bool {
+        self.disposition.settled() || self.disposition == Disposition::Fixed
+    }
+
     fn forms(&self) -> impl Iterator<Item = &Finding> {
         [&self.finding].into_iter().chain(&self.restated)
     }
@@ -233,10 +250,14 @@ impl TrackedFinding {
     /// A reviewer saw it again. If it was settled or fixed, only a reason opens it again.
     fn seen(&mut self, commit: &str, reopen: Option<Vec<Reference>>, blocking: Severity) {
         self.seen_in = commit.into();
-        let closed = self.disposition.settled() || self.disposition == Disposition::Fixed;
-        if let Some(reason) = reopen.filter(|_| closed) {
+        if let Some(reason) = reopen.filter(|_| self.closed()) {
+            self.reopened.push(Reopening {
+                seen_in: commit.into(),
+                disposition: self.disposition,
+                basis: std::mem::replace(&mut self.basis, reason.clone()),
+                reason,
+            });
             self.disposition = self.unchallenged(blocking);
-            self.reopened.push(reason);
         } else if matches!(self.disposition, Disposition::Disputed | Disposition::Minor) {
             self.disposition = self.unchallenged(blocking);
         }
@@ -323,10 +344,7 @@ pub enum Next {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum End {
-    Completed {
-        result: StageResult,
-        flags: BTreeSet<Flag>,
-    },
+    Completed(StageResult),
     /// Malformed or unfinished output.
     Incomplete(String),
     Interrupted,
@@ -346,6 +364,8 @@ pub enum Event {
     Finished {
         attempt: u32,
         end: End,
+        /// What the attempt says a person has to authorize, whether or not it came to a usable end.
+        flags: BTreeSet<Flag>,
     },
     TargetRead {
         evidence: Digest,
@@ -489,6 +509,8 @@ struct Reviewed {
     base: String,
     commit: String,
     inventory: BTreeMap<String, Digest>,
+    /// The checks that replace what a changed item validated. Its assessment counts only as long as one of them passes.
+    replacements: BTreeMap<String, BTreeSet<String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -747,7 +769,11 @@ impl Run {
                 self.issued = work.attempt;
                 self.under_way = Some(work);
             }
-            Event::Finished { attempt, end } => self.finish(attempt, end)?,
+            Event::Finished {
+                attempt,
+                end,
+                flags,
+            } => self.finish(attempt, end, flags)?,
             Event::TargetRead { evidence, moved } => {
                 self.expect(&evidence, |evidence| Next::ReadTarget { evidence })?;
                 self.target_moved = moved;
@@ -807,7 +833,7 @@ impl Run {
 
     // Outcomes of attempts
 
-    fn finish(&mut self, attempt: u32, end: End) -> Result<(), Refused> {
+    fn finish(&mut self, attempt: u32, end: End, flags: BTreeSet<Flag>) -> Result<(), Refused> {
         let Some(work) = self.under_way.clone().filter(|w| w.attempt == attempt) else {
             return Err(if attempt == 0 || attempt > self.issued {
                 Refused::NotIssued
@@ -815,23 +841,23 @@ impl Run {
                 Refused::Duplicate
             });
         };
-        if let End::Completed { result, .. } = &end
+        if let End::Completed(result) = &end
             && result.stage() != work.stage
         {
             return Err(Refused::WrongStage);
         }
         self.under_way = None;
+        // Even a failed attempt can have found a risk, and the next one may not mention it again.
+        self.flags.extend(flags);
         let stage = work.stage;
         let current = self.is_current(&work);
-        if matches!(end, End::Completed { .. } | End::Incomplete(_)) {
+        if matches!(end, End::Completed(_) | End::Incomplete(_)) {
             self.counters.attempts += 1;
         } else {
             self.counters.interruptions += 1;
         }
         let failure = match end {
-            End::Completed { result, flags } => {
-                // Flags count even if the rest of the result does not.
-                self.flags.extend(flags);
+            End::Completed(result) => {
                 if let StageResult::Merge(result) = result {
                     self.merge_ended(work, result);
                     return Ok(());
@@ -1039,7 +1065,22 @@ impl Run {
         }
         let commit = self.commit();
         let known = |id: &FindingId| self.findings.get(id);
-        let mut raised_again = BTreeSet::new();
+        // What makes a change harmless that is still there has to be said, because it can cease to be true.
+        let unassessed = |tracked: &TrackedFinding| {
+            let changed = self.candidate.iter().flat_map(|c| c.inventory.keys());
+            let mut changed = changed.filter(|item| tracked.item.as_ref() == Some(*item));
+            changed.any(|item| !review.assessments.contains_key(item))
+        };
+        // The same loss is the same claim. Another one in the same place may well be new.
+        let lost = review.assessments.iter().filter_map(|(item, assessment)| {
+            let finding = self.loss(item, assessment)?;
+            let mut findings = self.findings.iter();
+            let same = |t: &TrackedFinding| {
+                t.item.as_ref() == Some(item) && t.forms().any(|form| *form == finding)
+            };
+            findings.find(|(_, t)| same(t)).map(|(id, _)| *id)
+        });
+        let mut raised_again: BTreeSet<_> = lost.collect();
         for raised in &review.findings {
             match raised.relation {
                 None if !self.findings.is_empty() => {
@@ -1063,6 +1104,16 @@ impl Run {
             match review.rechecks.get(id) {
                 Some(Recheck::Fixed { .. }) if raised_again.contains(id) => {
                     return Some("a finding was called fixed and raised again");
+                }
+                Some(Recheck::Holds { .. }) if raised_again.contains(id) && tracked.closed() => {
+                    return Some("a closed finding was confirmed as closed and raised again");
+                }
+                Some(Recheck::Fixed { .. })
+                    if tracked.disposition != Disposition::Fixed && unassessed(tracked) =>
+                {
+                    return Some(
+                        "lost validation was called fixed, but the change not assessed again",
+                    );
                 }
                 _ if !tracked.disposition.needs_recheck() => {}
                 None if !raised_again.contains(id) => {
@@ -1092,6 +1143,60 @@ impl Run {
             };
             results.get(name) == Some(&CheckStatus::Passed)
                 && self.validity_of(position) == Validity::Valid
+                && self.passes(name) == Some(true)
+        })
+    }
+
+    /// Whether a check passes on the current candidate, wherever it was run. `None` as long as it may still be run.
+    fn passes(&self, name: &str) -> Option<bool> {
+        let mut passes = None;
+        let mut outstanding = false;
+        for stage in [Stage::Test, Stage::PreMerge] {
+            if !self.checks(stage).any(|(check, _)| check == name) {
+                continue;
+            }
+            match self.valid_result(stage) {
+                Some(StageResult::Test(results) | StageResult::PreMerge(results)) => {
+                    let passed = results.get(name) == Some(&CheckStatus::Passed);
+                    passes = Some(passes.unwrap_or(true) && passed);
+                }
+                _ => outstanding = true,
+            }
+        }
+        passes.or((!outstanding).then_some(false))
+    }
+
+    /// Whether the last assessment of an item relied on checks of which none passes any more.
+    fn replacement_lost(&self, reviewed: &Reviewed, item: &str) -> bool {
+        let Some(checks) = reviewed.replacements.get(item) else {
+            return false;
+        };
+        let checks: Vec<_> = checks.iter().map(|name| self.passes(name)).collect();
+        // While a check of the reviewed candidate is repeated, its result decides. On another candidate, it has to be there.
+        let pending = reviewed.commit == self.commit() && checks.contains(&None);
+        !checks.contains(&Some(true)) && !pending
+    }
+
+    fn replacements_lost(&self) -> Vec<String> {
+        let reviewed = self.reviewed.iter();
+        let lost = reviewed.flat_map(|reviewed| {
+            let items = reviewed.replacements.keys();
+            items.filter(|item| self.replacement_lost(reviewed, item))
+        });
+        lost.cloned().collect()
+    }
+
+    /// The finding that an assessment stands for, if it says that validation was lost.
+    fn loss(&self, item: &str, assessment: &Assessment) -> Option<Finding> {
+        let Assessment::ValidationLost(reason) = assessment else {
+            return None;
+        };
+        Some(Finding {
+            kind: FindingKind::Validation,
+            severity: self.process.blocking_severity,
+            summary: format!("{item}: {reason}"),
+            behavior: None,
+            evidence: Vec::new(),
         })
     }
 
@@ -1112,6 +1217,7 @@ impl Run {
     fn reviewed(&mut self, review: Review) {
         let commit = self.commit();
         let blocking = self.process.blocking_severity;
+        let replacements = self.replacements(&review);
         let Review {
             findings,
             assessments,
@@ -1151,36 +1257,24 @@ impl Run {
                 self.track(finding, None, caused_by);
                 continue;
             };
-            // An explicit answer to the earlier finding says more than raising it again.
-            let answered = earlier.is_some_and(|id| rechecks.contains_key(&id));
-            let reopen = (!answered).then(|| again(&finding));
+            // An answer that leaves it closed would contradict this, and make the review incomplete.
+            let reason = again(&finding);
             tracked.restate(finding);
-            tracked.seen(&commit, reopen, blocking);
+            tracked.seen(&commit, Some(reason), blocking);
         }
         for (item, assessment) in assessments {
-            let Assessment::ValidationLost(reason) = assessment else {
+            let Some(finding) = self.loss(&item, &assessment) else {
                 continue;
             };
-            let finding = Finding {
-                kind: FindingKind::Validation,
-                severity: blocking,
-                summary: format!("{item}: {reason}"),
-                behavior: None,
-                evidence: Vec::new(),
-            };
-            let mut known = self.findings.iter_mut();
-            let known = known.find(|(_, tracked)| tracked.item.as_ref() == Some(&item));
-            let Some((id, tracked)) = known else {
+            let mut known = self.findings.values_mut();
+            let Some(tracked) = known.find(|tracked| tracked.item.as_ref() == Some(&item)) else {
                 self.track(finding, Some(item), None);
                 continue;
             };
             // Another loss in the same place was not considered when the finding was settled.
-            let answered = rechecks.contains_key(id)
-                && tracked.disposition != Disposition::Fixed
-                && tracked.forms().any(|form| *form == finding);
-            let reopen = (!answered).then(|| again(&finding));
+            let reason = again(&finding);
             tracked.restate(finding);
-            tracked.seen(&commit, reopen, blocking);
+            tracked.seen(&commit, Some(reason), blocking);
         }
         self.challenged = self
             .findings
@@ -1198,8 +1292,30 @@ impl Run {
                 .as_ref()
                 .map(|c| c.inventory.clone())
                 .unwrap_or_default(),
+            replacements,
         });
         self.settle_findings();
+    }
+
+    /// What the assessments rely on after this review, including those that carry over.
+    fn replacements(&self, review: &Review) -> BTreeMap<String, BTreeSet<String>> {
+        let earlier = self.focused_since(Stage::Review);
+        let items = self.candidate.iter().flat_map(|c| c.inventory.keys());
+        let relied_on = items.filter_map(|item| {
+            let checks = match review.assessments.get(item) {
+                Some(Assessment::Equivalent(evidence)) => {
+                    let names = evidence.iter().filter_map(|reference| match reference {
+                        Reference::Check { name, .. } => Some(name.clone()),
+                        _ => None,
+                    });
+                    names.collect()
+                }
+                Some(_) => return None,
+                None => earlier?.replacements.get(item)?.clone(),
+            };
+            Some((item.clone(), checks))
+        });
+        relied_on.collect()
     }
 
     /// The earlier finding that is raised again: the one it names, or one with exactly the same content.
@@ -1492,6 +1608,10 @@ impl Run {
                     self.replan_within_limit(Cause::Findings);
                 }
             }
+            Some(StageResult::Review(_)) => {
+                let lost = self.replacements_lost();
+                self.request(Stage::Review, Cause::ReplacementLost(lost));
+            }
             _ => unreachable!("only these results can be valid and unacceptable"),
         }
     }
@@ -1532,15 +1652,18 @@ impl Run {
     }
 
     fn request(&mut self, stage: Stage, cause: Cause) {
-        let source = match &cause {
-            Cause::PlanRejected => Some(Stage::CheckPlan),
-            Cause::Reconcile | Cause::Alternative => Some(Stage::ArbitratePlan),
-            Cause::ChecksFailed { stage, .. } | Cause::ChecksWithoutResult(stage) => Some(*stage),
-            Cause::Findings => Some(Stage::Verdict),
-            Cause::Person(_) => None,
+        let sources: &[Stage] = match &cause {
+            Cause::PlanRejected => &[Stage::CheckPlan],
+            Cause::Reconcile | Cause::Alternative => &[Stage::ArbitratePlan],
+            Cause::ChecksFailed { stage, .. } | Cause::ChecksWithoutResult(stage) => &[*stage],
+            Cause::Findings => &[Stage::Verdict],
+            Cause::ReplacementLost(_) => &[Stage::Test, Stage::PreMerge],
+            Cause::Person(_) => &[],
         };
-        let evidence =
-            source.and_then(|source| self.evidence.iter().rposition(|e| e.stage == source));
+        let evidence = self
+            .evidence
+            .iter()
+            .rposition(|e| sources.contains(&e.stage));
         self.requests.push(Request {
             number: self.requests.len() as u32 + 1,
             stage,
@@ -1597,6 +1720,7 @@ impl Run {
                 self.checks_with(stage, &results, |status| status != passed)
                     .is_empty()
             }
+            Some(StageResult::Review(_)) => self.replacements_lost().is_empty(),
             Some(StageResult::Verdict(verdict)) => verdict == Verdict::Pass,
             Some(_) => true,
         }
@@ -1776,22 +1900,34 @@ impl Run {
     }
 
     /// The last review, if the next one may be limited to what changed since. A new plan, a new base or a person's
-    /// request calls for a full review.
+    /// request calls for a full review. A lost replacement only concerns the items that relied on it.
     fn focused_since(&self, stage: Stage) -> Option<&Reviewed> {
+        let full = |request: &Request| {
+            request.stage == Stage::Review && !matches!(request.cause, Cause::ReplacementLost(_))
+        };
         self.reviewed.as_ref().filter(|reviewed| {
             stage == Stage::Review
-                && reviewed.answers == self.latest_request(Stage::Review)
+                && !self
+                    .requests
+                    .iter()
+                    .any(|r| r.number > reviewed.answers && full(r))
                 && reviewed.plan == self.plan_digest()
                 && reviewed.base == self.process.base
         })
     }
 
     fn items_to_assess(&self) -> impl Iterator<Item = &String> {
-        let known = self.focused_since(Stage::Review).map(|r| &r.inventory);
+        let last = self.focused_since(Stage::Review);
+        let carries_over = move |item: &String, digest: &Digest| {
+            last.is_some_and(|reviewed| {
+                reviewed.inventory.get(item) == Some(digest)
+                    && !self.replacement_lost(reviewed, item)
+            })
+        };
         self.candidate
             .iter()
             .flat_map(|candidate| &candidate.inventory)
-            .filter(move |(item, digest)| known.and_then(|k| k.get(*item)) != Some(*digest))
+            .filter(move |(item, digest)| !carries_over(item, digest))
             .map(|(item, _)| item)
     }
 

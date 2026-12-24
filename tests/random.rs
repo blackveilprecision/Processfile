@@ -79,11 +79,6 @@ impl Random {
             3 => return End::Blocked("no login".into()),
             _ => {}
         }
-        let flags = if self.one_in(60) {
-            BTreeSet::from([Flag::DataLoss])
-        } else {
-            BTreeSet::new()
-        };
         let result = match stage {
             Stage::Plan => {
                 let n = self.below(6);
@@ -119,6 +114,10 @@ impl Random {
             Stage::Implement => {
                 let n = self.below(12);
                 let mut candidate = candidate(&format!("commit {n}"));
+                if n >= 6 {
+                    let change = Digest::of(&(n % 2));
+                    candidate.inventory.insert("item".into(), change);
+                }
                 if n < 2 {
                     candidate.path_reasons.insert(PathReason::Unclassified);
                 }
@@ -135,16 +134,20 @@ impl Random {
                 let rechecks = run
                     .findings()
                     .iter()
-                    .filter(|(_, t)| t.disposition.needs_recheck())
-                    .map(|(id, t)| {
+                    .filter_map(|(id, t)| {
+                        let choice = self.below(6);
+                        // Sometimes one that is fixed is confirmed too, although nobody has to.
+                        if !t.disposition.needs_recheck() && choice > 1 {
+                            return None;
+                        }
                         let evidence = evidence();
-                        let recheck = match self.below(6) {
+                        let recheck = match choice {
                             0 => Recheck::Holds { evidence },
                             1 => Recheck::Reopened { evidence },
                             _ if t.seen_in == *commit => Recheck::Holds { evidence },
                             _ => Recheck::Fixed { evidence },
                         };
-                        (id.0, recheck)
+                        Some((id.0, recheck))
                     })
                     .collect();
                 let raised = (0..self.below(3)).map(|_| {
@@ -168,7 +171,14 @@ impl Random {
                     };
                     (finding, relation)
                 });
-                review_of(raised.collect(), rechecks)
+                let StageResult::Review(mut review) = review_of(raised.collect(), rechecks) else {
+                    unreachable!()
+                };
+                // Mostly the item is assessed, whether or not that is necessary.
+                if self.below(4) > 0 {
+                    review.assessments = self.assessments(run);
+                }
+                StageResult::Review(review)
             }
             Stage::Challenge => {
                 let ids = run.findings().keys();
@@ -190,7 +200,32 @@ impl Random {
             }
             Stage::Merge | Stage::Verdict | Stage::Approve => unreachable!("not made here"),
         };
-        End::Completed { result, flags }
+        End::Completed(result)
+    }
+
+    fn flags(&mut self) -> BTreeSet<Flag> {
+        self.one_in(60)
+            .then_some(Flag::DataLoss)
+            .into_iter()
+            .collect()
+    }
+
+    fn assessments(&mut self, run: &Run) -> BTreeMap<String, Assessment> {
+        let assessment = match self.below(8) {
+            0 => Assessment::Sound,
+            1 => Assessment::ValidationLost(format!("loss {}", self.below(2))),
+            _ => {
+                let tested = run.evidence().iter().rev().find(|e| e.stage == Stage::Test);
+                let named = Reference::Check {
+                    name: self.pick(&["advice", "advice", "unit"]).into(),
+                    attempt: tested.unwrap().attempt,
+                };
+                Assessment::Equivalent(vec![named])
+            }
+        };
+        let items = &run.candidate().unwrap().inventory;
+        let items = items.keys().map(|item| (item.clone(), assessment.clone()));
+        items.collect()
     }
 
     fn unclear_end(&mut self) -> End {
@@ -248,6 +283,8 @@ struct World {
     flags: BTreeSet<Flag>,
     results: BTreeMap<Checked, Results>,
     reviewed: BTreeSet<(String, String)>,
+    /// What the last complete review that says something about an item says, and about which change.
+    assessed: BTreeMap<String, (Digest, Assessment)>,
     approved: BTreeSet<Digest>,
 }
 
@@ -265,6 +302,7 @@ impl World {
             flags: BTreeSet::new(),
             results: BTreeMap::new(),
             reviewed: BTreeSet::new(),
+            assessed: BTreeMap::new(),
             approved: BTreeSet::new(),
         }
     }
@@ -302,6 +340,30 @@ impl World {
         needed.then(|| Digest::of(&(&candidate.commit, &self.process.base, reasons)))
     }
 
+    /// A replacement counts only as long as one of the checks that were named passes on the current candidate.
+    fn still_holds(&self, assessment: &Assessment) -> bool {
+        let Assessment::Equivalent(checks) = assessment else {
+            return true;
+        };
+        let results = &self.results[&self.checked(Stage::Test)];
+        checks.iter().any(|reference| {
+            let Reference::Check { name, .. } = reference else {
+                return false;
+            };
+            results.get(name) == Some(&CheckStatus::Passed)
+        })
+    }
+
+    /// Whether this review says nothing about a change that was replaced by a check that no longer passes.
+    fn overlooks_lost_replacement(&self, review: &Review) -> bool {
+        let inventory = &self.candidate.as_ref().unwrap().inventory;
+        inventory.iter().any(|(item, change)| {
+            let assessed = self.assessed.get(item).filter(|(last, _)| last == change);
+            !review.assessments.contains_key(item)
+                && assessed.is_some_and(|(_, assessment)| !self.still_holds(assessment))
+        })
+    }
+
     fn may_start(&self, work: &Work) {
         assert!(self.flight.is_none(), "two attempts at once");
         assert!(!self.unclear, "{:?} before the merge is clear", work.stage);
@@ -323,6 +385,11 @@ impl World {
         }
         let version = (commit, self.process.base.clone());
         assert!(self.reviewed.contains(&version), "not reviewed");
+        for (item, change) in &self.candidate.as_ref().unwrap().inventory {
+            let (assessed, assessment) = &self.assessed[item];
+            assert_eq!(assessed, change, "another change was assessed");
+            assert!(self.still_holds(assessment), "no replacement passes");
+        }
         if let Some(needed) = self.needs_approval() {
             assert!(self.approved.contains(&needed), "not approved");
         }
@@ -370,18 +437,23 @@ impl World {
                     superseded: false,
                 });
             }
-            Event::Finished { attempt, end } => {
+            Event::Finished {
+                attempt,
+                end,
+                flags,
+            } => {
+                // Nobody has to complete anything for a warning to count.
+                self.flags.extend(flags);
                 let flight = self.flight.take().expect("accepted without being issued");
                 assert_eq!(flight.attempt, *attempt);
                 if flight.stage == Stage::Merge {
                     let known = matches!(end, End::FailedToStart(_) | End::Blocked(_))
-                        || matches!(end, End::Completed { result, .. }
+                        || matches!(end, End::Completed(result)
                             if *result != StageResult::Merge(MergeResult::Unknown));
                     self.unclear = !known;
                 }
-                if let End::Completed { result, flags } = end {
+                if let End::Completed(result) = end {
                     assert_eq!(result.stage(), flight.stage);
-                    self.flags.extend(flags);
                     self.follow_result(result, flight.superseded, usable);
                 }
             }
@@ -419,9 +491,14 @@ impl World {
                 let checked = self.checked(result.stage());
                 self.results.insert(checked, results.clone());
             }
-            StageResult::Review(_) if usable => {
+            StageResult::Review(review) if usable => {
                 let version = (self.commit(), self.process.base.clone());
                 self.reviewed.insert(version);
+                for (item, assessment) in &review.assessments {
+                    let change = self.candidate.as_ref().unwrap().inventory[item].clone();
+                    let assessed = (change, assessment.clone());
+                    self.assessed.insert(item.clone(), assessed);
+                }
             }
             _ => {}
         }
@@ -494,7 +571,39 @@ impl Walk {
         }
         if result.is_ok() {
             let usable = names_known_findings(&before, &event);
-            self.world.follow(&event, usable);
+            let failed = |attempt| self.run.failures().contains_key(attempt);
+            let failed = matches!(&event, Event::Finished { attempt, .. } if failed(attempt));
+            let review = match &event {
+                Event::Finished {
+                    end: End::Completed(StageResult::Review(review)),
+                    ..
+                } => Some(review),
+                _ => None,
+            };
+            // A person asked for another review meanwhile, so this one is only kept as history.
+            let superseded = review.is_some()
+                && before.under_way().is_some_and(|work| {
+                    before.attempt(work.attempt) == AttemptState::UnderWay { superseded: true }
+                });
+            let counts = usable && !failed && !superseded;
+            if let Some(review) = review
+                && !superseded
+                && self.world.overlooks_lost_replacement(review)
+            {
+                assert!(
+                    !counts,
+                    "a replacement that no longer passes was overlooked"
+                );
+                self.count("replacement lost");
+            }
+            self.world.follow(&event, counts);
+            self.follow_review(&before, &event, counts);
+            if let Event::Finished { flags, .. } = &event
+                && failed
+                && !flags.is_empty()
+            {
+                self.count("flag from a failed attempt");
+            }
             check_identity(&before, &self.run, usable);
             if !usable {
                 self.count("wrong reference");
@@ -522,6 +631,35 @@ impl Walk {
         result
     }
 
+    /// What a review that counts raises is not closed afterwards, whatever else the review says.
+    fn follow_review(&mut self, before: &Run, event: &Event, counts: bool) {
+        let Event::Finished {
+            end: End::Completed(StageResult::Review(review)),
+            ..
+        } = event
+        else {
+            return;
+        };
+        for raised in &review.findings {
+            let Some(Relation::Continues(id)) = raised.relation else {
+                continue;
+            };
+            let Some(old) = before.findings().get(&id).filter(|old| closed(old)) else {
+                continue;
+            };
+            if counts {
+                let tracked = &self.run.findings()[&id];
+                assert!(!closed(tracked), "{id:?} was raised and stays closed");
+                let reopening = tracked.reopened.last().unwrap();
+                assert_eq!(reopening.disposition, old.disposition);
+                assert_eq!(reopening.seen_in, self.world.commit());
+                self.count("closed finding raised again");
+            } else if matches!(review.rechecks.get(&id), Some(Recheck::Holds { .. })) {
+                self.count("raised and confirmed as closed");
+            }
+        }
+    }
+
     fn decide(&mut self, action: Action) -> Result<(), Refused> {
         let at = self.run.decision_point();
         self.apply(Event::Decided { at, action })
@@ -538,7 +676,7 @@ impl Walk {
             0 => {
                 let attempt = self.random.below(attempt as u64 + 2) as u32;
                 let end = merged();
-                let event = Event::Finished { attempt, end };
+                let event = finished(attempt, end);
                 let before = self.run.clone();
                 assert_eq!(self.run.apply("other", event), Err(Refused::WrongRun));
                 assert_eq!(self.run, before);
@@ -547,12 +685,12 @@ impl Walk {
             1 => {
                 let attempt = attempt + 1 + self.random.below(3) as u32;
                 let end = merged();
-                ("never issued", Event::Finished { attempt, end })
+                ("never issued", finished(attempt, end))
             }
             2 => match &self.world.flight {
                 Some(flight) if flight.stage != Stage::Merge => {
                     let end = merged();
-                    ("wrong stage", Event::Finished { attempt, end })
+                    ("wrong stage", finished(attempt, end))
                 }
                 _ => return,
             },
@@ -652,7 +790,11 @@ impl Walk {
                 } else {
                     self.random.end(&self.run, &self.world.process, work.stage)
                 };
-                Event::Finished { attempt, end }
+                Event::Finished {
+                    attempt,
+                    end,
+                    flags: self.random.flags(),
+                }
             }
             Next::CheckMerge { attempt } => {
                 assert!(self.world.unclear);
@@ -719,7 +861,7 @@ impl Walk {
                     self.count("stopped");
                     let attempt = self.world.flight.as_ref()?.attempt;
                     let end = End::Interrupted;
-                    Event::Finished { attempt, end }
+                    finished(attempt, end)
                 }
                 Status::Running => panic!("nothing to do"),
             },
@@ -810,8 +952,10 @@ fn random_runs_never_break_the_rules() {
         "approval",
         "cancelled during a merge",
         "caused by a fix",
+        "closed finding raised again",
         "completed",
         "delivered twice",
+        "flag from a failed attempt",
         "limit",
         "misrouted",
         "missing information",
@@ -819,6 +963,8 @@ fn random_runs_never_break_the_rules() {
         "outdated decision",
         "paused",
         "plan deadlock",
+        "raised and confirmed as closed",
+        "replacement lost",
         "request during work",
         "restated",
         "retried",
@@ -839,11 +985,7 @@ fn random_runs_never_break_the_rules() {
 
 fn names_known_findings(run: &Run, event: &Event) -> bool {
     let Event::Finished {
-        end:
-            End::Completed {
-                result: StageResult::Review(review),
-                ..
-            },
+        end: End::Completed(StageResult::Review(review)),
         ..
     } = event
     else {
@@ -859,6 +1001,10 @@ fn names_known_findings(run: &Run, event: &Event) -> bool {
         Some(Relation::New) => true,
         None => run.findings().is_empty(),
     })
+}
+
+fn closed(tracked: &TrackedFinding) -> bool {
+    tracked.disposition.settled() || tracked.disposition == Disposition::Fixed
 }
 
 /// Nothing is ever forgotten about a finding, and what refers to nothing changes none.
@@ -879,8 +1025,6 @@ fn check_identity(before: &Run, after: &Run, usable: bool) {
         assert!(new.reopened.starts_with(&old.reopened));
         assert!(new.severity() >= old.severity());
         // Only a reason lets a review open a closed finding again. A repeated challenge can end differently.
-        let closed =
-            |t: &TrackedFinding| t.disposition.settled() || t.disposition == Disposition::Fixed;
         let open = |t: &TrackedFinding| !closed(t);
         assert!(!(reviewed && closed(old) && open(new)) || new.reopened.len() > old.reopened.len());
     }

@@ -21,7 +21,7 @@ use std::{collections::BTreeSet, fmt};
 /// Marks the database as ours ("PrFi").
 const APPLICATION: i32 = 0x5072_4669;
 /// The version of the stored form of `Run`. Raise it with every change that older state cannot be read with.
-const STATE_VERSION: u32 = 3;
+const STATE_VERSION: u32 = 4;
 /// The schema, one step per version. Steps are only ever added.
 const MIGRATIONS: [&str; 2] = [
     include_str!("schema.sql"),
@@ -104,7 +104,7 @@ pub enum Error {
     OtherProcess,
     /// The output does not belong to the event.
     OtherOutput,
-    /// An attempt was reported as completed without its output.
+    /// An attempt was reported as completed, or raised a flag, without its output.
     NoOutput,
     Artifact(Digest, Flaw),
     /// Recorded by other rules, so that this program cannot repeat the decisions.
@@ -140,7 +140,10 @@ impl fmt::Display for Error {
             Self::NoSuchRun(id) => write!(f, "there is no run `{id}`"),
             Self::NoSuchSnapshot(id) => write!(f, "there is no snapshot {}", id.as_str()),
             Self::OtherProcess => write!(f, "the process does not follow from its snapshot"),
-            Self::NoOutput => write!(f, "a completed attempt needs its complete output"),
+            Self::NoOutput => write!(
+                f,
+                "an attempt that completed or raised a flag needs its output"
+            ),
             Self::OtherOutput => write!(f, "the output does not belong to the event"),
             Self::Artifact(id, flaw) => write!(f, "artifact {} is {flaw:?}", id.as_str()),
             Self::OtherRules { sequence, rules } => write!(
@@ -573,28 +576,29 @@ fn check_rules(db: &Connection, run: &str, sequence: u32) -> Result<(), Error> {
     Ok(())
 }
 
-/// A completed attempt has an output that says what the event says. Any other attempt may have one that claims no result.
+/// A completed attempt has an output that says what the event says. Any other attempt may have one that claims no result,
+/// and needs it if it raises a flag.
 fn check_output(run: &Run, event: &Event, output: Option<&Output>) -> Result<(), Error> {
-    let completed = match event {
+    let (result, flags) = match event {
         Event::Finished {
-            end: End::Completed { result, flags },
+            end: End::Completed(result),
+            flags,
             ..
-        } => Some((result, flags)),
-        _ => None,
+        } => (Some(result), flags),
+        Event::Finished { flags, .. } => (None, flags),
+        _ => return output.map_or(Ok(()), |_| Err(Error::OtherOutput)),
     };
     let Some(output) = output else {
-        return completed.map_or(Ok(()), |_| Err(Error::NoOutput));
+        let needed = result.is_some() || !flags.is_empty();
+        return (!needed).then_some(()).ok_or(Error::NoOutput);
     };
-    if !matches!(event, Event::Finished { .. }) {
-        return Err(Error::OtherOutput);
-    }
     let process = run.process();
     let same = run.under_way() == Some(&output.work)
         && output.snapshot == process.snapshot
         && output.base == process.base
         && output.candidate.as_ref() == run.candidate().map(|c| &c.commit)
-        && output.result.as_ref() == completed.map(|(result, _)| result)
-        && completed.is_none_or(|(_, flags)| output.flags == *flags);
+        && output.result.as_ref() == result
+        && output.flags == *flags;
     same.then_some(()).ok_or(Error::OtherOutput)
 }
 

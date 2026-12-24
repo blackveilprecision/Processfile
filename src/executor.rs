@@ -203,8 +203,12 @@ impl Executor<'_> {
                         summary(&end)
                     ));
                     let id = format!("{}/{}/finished", self.run.id(), work.attempt);
-                    let attempt = work.attempt;
-                    self.deliver(id, Event::Finished { attempt, end }, output)?;
+                    let finished = Event::Finished {
+                        attempt: work.attempt,
+                        end,
+                        flags: output.iter().flat_map(|o| o.flags.clone()).collect(),
+                    };
+                    self.deliver(id, finished, output)?;
                 }
                 Next::ReadTarget { evidence } => {
                     let reference = branch(&self.config.target);
@@ -336,8 +340,11 @@ impl Executor<'_> {
                 output.result = result;
                 Ok(ended(output))
             }
-            Err(end @ End::Incomplete(_)) => Ok((end, Some(output))),
-            Err(end) => Ok((end, None)),
+            // What it did and what it warned of is kept.
+            Err(end) => {
+                let ran = !output.executions.is_empty();
+                Ok((end, ran.then_some(output)))
+            }
         }
     }
 
@@ -394,7 +401,12 @@ impl Executor<'_> {
             Ok(execution) => execution,
             Err(reason) => return Ok(Err(End::FailedToStart(reason))),
         };
-        let (answer, notes) = runtime::read(&returned, work.stage);
+        let runtime::Read {
+            answer,
+            flags,
+            notes,
+        } = runtime::read(&returned, work.stage);
+        output.flags.extend(flags);
         output.notes.add(notes, self.config.limits.feedback);
         let failure = failure(&execution);
         output.executions.push(execution);
@@ -404,7 +416,6 @@ impl Executor<'_> {
         });
         let answer = answer.map(|answer| {
             agent.model = answer.model;
-            output.flags.extend(answer.flags);
             output.summary = answer.summary;
             answer.result
         });
@@ -583,10 +594,7 @@ impl Executor<'_> {
 /// The end that belongs to an output.
 fn ended(output: Output) -> Attempted {
     let end = match &output.result {
-        Some(result) => End::Completed {
-            result: result.clone(),
-            flags: output.flags.clone(),
-        },
+        Some(result) => End::Completed(result.clone()),
         None => End::Incomplete("there is no result".into()),
     };
     (end, Some(output))
@@ -622,7 +630,7 @@ fn check_status(execution: &Execution) -> CheckStatus {
 
 fn summary(end: &End) -> String {
     match end {
-        End::Completed { result, .. } => match result {
+        End::Completed(result) => match result {
             StageResult::Test(checks) | StageResult::PreMerge(checks) => {
                 let status = |(name, status): (&String, &CheckStatus)| match status {
                     CheckStatus::Passed => format!("{name} passed"),

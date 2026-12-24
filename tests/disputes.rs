@@ -492,7 +492,9 @@ fn uncommitted_files_get_one_follow_up() {
         .then("implement_follow_up", &[still])
         .then("review", &[pass()]);
     let project = script.project();
-    let run = project.run(0);
+    let run = project.run(11);
+    assert!(reason(&project, &run).contains("flagged Security"));
+    project.decide(&run, "approve", 0);
     let expected = "Plan CheckPlan Implement! Implement Test Review PreMerge Merge";
     assert_stages(&project, &run, expected);
     let failure = failures(&project, &run);
@@ -784,7 +786,7 @@ fn findings_keep_their_identity() {
     for expected in [
         "introduced by the fix of finding 1",
         "also described as: It insults people",
-        "reopened: \"raised again: It insults people\"",
+        "was Fixed: \"raised again: It insults people\"",
     ] {
         assert!(text.contains(expected), "{expected}: {text}");
     }
@@ -1266,4 +1268,112 @@ fn feedback_of_a_turn_that_was_cut_off_is_kept() {
     );
     let log = output["executions"][0]["stderr"]["file"].as_str().unwrap();
     assert!(fs::metadata(log).is_ok());
+}
+
+// What must survive
+
+#[test]
+fn replacement_that_fails_later_replaces_nothing() {
+    let named = |name: &str, attempt: u32| json!({ "tests/old.sh": { "Equivalent": [{ "Check": { "name": name, "attempt": attempt } }] } });
+    let raised = json!([finding("It is rude", Value::Null)]);
+    let change = |message: &str| {
+        json!([
+            { "write": { "path": "messages/greeting.txt", "content": message } },
+            { "run": "git rm -q --ignore-unmatch tests/old.sh" },
+            { "commit": "Change it" },
+            { "return": { "summary": "Done." } },
+        ])
+    };
+    let script = Script::new()
+        .then(
+            "implement",
+            &[change("Hello, fool\n"), change("Hello you\n")],
+        )
+        .then(
+            "review",
+            &[
+                assess(raised, named("comma", 4), json!({})),
+                review(json!([]), fixed()),
+                assess(json!([]), named("comma", 8), fixed()),
+                assess(json!([]), named("behavior", 8), fixed()),
+            ],
+        )
+        .then("challenge", &[answers(&[("1", "Confirmed", file())])]);
+    let project = script.project();
+    project.write("tests/old.sh", "sh greet.sh | grep -q ,\n");
+    let advisory = "checks:\n  comma: { command: 'grep -q , messages/greeting.txt', run_on: [post_implementation], required: false }";
+    project.replace("Processfile.yaml", "checks:", advisory);
+    let paths = "[\"messages/**\", \"tests/**\"]";
+    project.replace("Processfile.yaml", "[\"messages/**\"]", paths);
+    project.commit("An old test");
+    let run = project.run(0);
+    let tests = outputs(&project, &run, "Test");
+    assert_eq!(tests[1]["result"]["Test"]["comma"], "Failed");
+    let expected = "Plan CheckPlan Implement Test Review Challenge \
+                    Implement Test Review! Review! Review PreMerge Merge";
+    assert_stages(&project, &run, expected);
+}
+
+#[test]
+fn authorization_flag_survives_the_attempt_that_raised_it() {
+    let flagged = |mut turn: Value| {
+        let actions = turn.as_array_mut().unwrap();
+        let answer = actions.iter_mut().find(|a| a.get("return").is_some());
+        answer.unwrap()["return"]["flags"] = json!(["DataLoss"]);
+        turn
+    };
+    let and = |mut turn: Value, action: Value| {
+        turn.as_array_mut().unwrap().push(action);
+        turn
+    };
+    let write = json!({ "write": { "path": "messages/proof.txt", "content": "x\n" } });
+    let mut wrong = flagged(pass());
+    wrong[0]["return"]["result"] = json!({ "Review": "nothing to say" });
+    let text = |text: &str| json!([{ "return_text": text }]);
+    let complete = pass()[0]["return"].to_string();
+    let unknown = complete.replacen('{', "{\"flags\":[\"Risky\"],", 1);
+    let cases = [
+        ("review", and(flagged(pass()), json!({ "exit": 3 })), true),
+        ("review", and(flagged(pass()), write.clone()), true),
+        ("review", wrong, true),
+        (
+            "implement",
+            and(flagged(greet("Hello, you\n")), json!({ "exit": 3 })),
+            true,
+        ),
+        // Files that were not committed, and a follow-up that says nothing.
+        (
+            "implement",
+            and(flagged(greet("Hello, you\n")), write),
+            true,
+        ),
+        // Nothing that could be read.
+        ("review", text("{\"flags\":[\"DataLoss\"],"), false),
+        ("review", text("This may cause DataLoss."), false),
+        ("review", text("[\"DataLoss\"]"), false),
+        ("review", text(&unknown), false),
+    ];
+    each(cases, |(stage, turn, remembered)| {
+        let good = if stage == "review" {
+            pass()
+        } else {
+            greet(GOOD)
+        };
+        let script = Script::new()
+            .then("implement", &[greet(GOOD)])
+            .then("implement_follow_up", &[text("")])
+            .then("review", &[pass()])
+            .then(stage, &[turn, good]);
+        let project = script.project();
+        let old = project.main();
+        let run = project.run(if remembered { 11 } else { 0 });
+        let failed = attempts(&project, &run).iter().any(|a| a.ends_with('!'));
+        assert!(failed, "{stage}");
+        assert_eq!(project.main() == old, remembered);
+        if remembered {
+            let reason = reason(&project, &run);
+            assert!(reason.contains("DataLoss"), "{reason}");
+            project.decide(&run, "approve", 0);
+        }
+    });
 }

@@ -213,7 +213,7 @@ fn repeated_delivery_is_recognized_and_changes_nothing() {
     assert!(matches!(other, Err(Error::Refused(Refused::Stale))));
     // An identifier cannot be used for something else.
     let end = End::Interrupted;
-    let reused = send(&mut sim, "a", Event::Finished { attempt: 1, end });
+    let reused = send(&mut sim, "a", finished(1, end));
     assert!(matches!(reused, Err(Error::IdReused(_))));
     assert_eq!(sim.store().history("run").unwrap().len(), 2);
 }
@@ -240,10 +240,7 @@ fn repeated_retry_grants_only_once() {
     for n in 0.. {
         let event = match run.next() {
             Next::Run(work) => Event::Started(work),
-            Next::Await(work) => Event::Finished {
-                attempt: work.attempt,
-                end: End::Incomplete("malformed".into()),
-            },
+            Next::Await(work) => finished(work.attempt, End::Incomplete("malformed".into())),
             _ => break,
         };
         run = send(&mut sim, &format!("work {n}"), event).unwrap().run;
@@ -339,15 +336,12 @@ fn completed_attempt_needs_its_output_and_nothing_else_has_one() {
     let mut sim = stored();
     let before = sim.start_and_keep(Plan);
     let end = done(plan("p"));
-    let completed = Event::Finished { attempt: 1, end };
+    let completed = finished(1, end);
     let output = mirror(&mut sim).delivery(&before, &completed).output;
     let interrupted = |output| Delivery {
         run: "run".into(),
         id: "interrupted".into(),
-        event: Event::Finished {
-            attempt: 1,
-            end: End::Interrupted,
-        },
+        event: finished(1, End::Interrupted),
         output,
     };
     let result = sim.store().apply(&interrupted(output));
@@ -433,10 +427,10 @@ fn failure_at_any_point_leaves_no_partial_state() {
     let Next::Await(work) = sim.run.next() else {
         panic!("the checks are under way");
     };
-    let event = Event::Finished {
-        attempt: work.attempt,
-        end: done(StageResult::Test(checks("unit", CheckStatus::Failed))),
-    };
+    let event = finished(
+        work.attempt,
+        done(StageResult::Test(checks("unit", CheckStatus::Failed))),
+    );
     let run = sim.run.clone();
     let delivery = mirror(&mut sim).delivery(&run, &event);
     for (operation, table) in [
@@ -542,7 +536,7 @@ fn output_must_belong_to_its_event() {
     sim.start(Plan);
     let run = sim.run.clone();
     let end = done(plan("a plan"));
-    let event = Event::Finished { attempt: 1, end };
+    let event = finished(1, end);
     let delivery = mirror(&mut sim).delivery(&run, &event);
     let mut other = delivery.clone();
     other.output.as_mut().unwrap().result = Some(plan("another plan"));
@@ -554,10 +548,7 @@ fn output_must_belong_to_its_event() {
     assert!(matches!(result, Err(Error::OtherOutput)));
     // An attempt without a result may show what it did, but not claim one.
     let mut failed = delivery.clone();
-    failed.event = Event::Finished {
-        attempt: 1,
-        end: End::Incomplete("no output".into()),
-    };
+    failed.event = finished(1, End::Incomplete("no output".into()));
     let result = sim.store().apply(&failed);
     assert!(matches!(result, Err(Error::OtherOutput)));
     failed.output.as_mut().unwrap().result = None;
@@ -831,7 +822,7 @@ fn stored_form_does_not_change_unnoticed() {
     let artifact = sim.store().artifact(&digest).unwrap();
     let stored = json!({ "state": sim.run, "events": entries, "artifact": artifact });
     let stored = format!("{stored:#}\n");
-    let file = "tests/fixtures/stored-v3.json";
+    let file = "tests/fixtures/stored-v4.json";
     if std::env::var_os("PROCESSFILE_WRITE_FIXTURE").is_some() {
         fs::write(file, &stored).unwrap();
     }
@@ -839,4 +830,52 @@ fn stored_form_does_not_change_unnoticed() {
         fs::read_to_string(file).unwrap() == stored,
         "the stored form changed"
     );
+}
+
+#[test]
+fn flag_of_a_failed_attempt_is_recorded_exactly_once() {
+    let mut sim = stored();
+    sim.start(Plan);
+    let run = sim.run.clone();
+    let flagged = |flags: &[Flag]| Event::Finished {
+        attempt: 1,
+        end: End::Incomplete("exit code 3".into()),
+        flags: flags.iter().copied().collect(),
+    };
+    let delivery = mirror(&mut sim).delivery(&run, &flagged(&[Flag::DataLoss]));
+    // The event and the artifact say the same.
+    let mut silent = delivery.clone();
+    silent.output.as_mut().unwrap().flags.clear();
+    let result = sim.store().apply(&silent);
+    assert!(matches!(result, Err(Error::OtherOutput)));
+    let mut unnoticed = delivery.clone();
+    unnoticed.event = flagged(&[]);
+    let result = sim.store().apply(&unnoticed);
+    assert!(matches!(result, Err(Error::OtherOutput)));
+    let mut alone = delivery.clone();
+    alone.output = None;
+    let result = sim.store().apply(&alone);
+    assert!(matches!(result, Err(Error::NoOutput)));
+    assert_eq!(restart(&mut sim), run);
+
+    let first = sim.store().apply(&delivery).unwrap();
+    let again = sim.store().apply(&delivery).unwrap();
+    assert!(!first.repeated && again.repeated);
+    assert_eq!(first.run, again.run);
+    // The same attempt cannot end twice, whatever it is said to have warned of the second time.
+    let mut other = delivery.clone();
+    other.output.as_mut().unwrap().flags = [Flag::Security].into();
+    other.event = flagged(&[Flag::Security]);
+    let result = sim.store().apply(&other);
+    assert!(matches!(result, Err(Error::IdReused(_))));
+    other.id = "another".into();
+    let result = sim.store().apply(&other);
+    assert!(matches!(result, Err(Error::Refused(Refused::Duplicate))));
+
+    sim.run = first.run;
+    restart(&mut sim);
+    sim.drive();
+    let flag = processfile::policy::ApprovalReason::Flag(Flag::DataLoss);
+    assert_eq!(sim.wait(), &Wait::Approval([flag].into()));
+    sim.store().replay("run").unwrap();
 }

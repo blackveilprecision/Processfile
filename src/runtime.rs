@@ -20,7 +20,7 @@ use std::process::Command;
 pub const COMMAND: &str = "__mock";
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
 
-/// What an agent hands in as one JSON file, together with `notes`.
+/// What an agent hands in as one JSON file, together with `flags` and `notes`.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Returned {
@@ -31,8 +31,6 @@ struct Returned {
     #[serde(default)]
     summary: Option<String>,
     #[serde(default)]
-    flags: BTreeSet<Flag>,
-    #[serde(default)]
     model: Option<String>,
 }
 
@@ -41,12 +39,20 @@ pub struct Answer {
     pub model: Option<String>,
     pub result: Option<StageResult>,
     pub summary: Option<String>,
-    pub flags: BTreeSet<Flag>,
 }
 
-/// Reads the output file. The error says why it is not a complete answer for this stage. Notes are optional, so bad ones
-/// never spoil a good answer, and good ones are kept even if there is no answer.
-pub fn read(file: &Path, stage: Stage) -> (Result<Answer, String>, Notes) {
+#[derive(Debug)]
+pub struct Read {
+    /// The error says why there is no complete answer for the stage.
+    pub answer: Result<Answer, String>,
+    /// The risks that a person has to accept. They count even without a complete answer, but bad ones spoil it.
+    pub flags: BTreeSet<Flag>,
+    /// They are optional, so bad ones never spoil a good answer, and good ones are kept even if there is no answer.
+    pub notes: Notes,
+}
+
+/// Reads the output file.
+pub fn read(file: &Path, stage: Stage) -> Read {
     let content = match fs::metadata(file).map(|file| file.len()) {
         Err(_) => Err("no output was returned".into()),
         Ok(size) if size > MAX_BYTES => Err("the output is larger than 16 MiB".into()),
@@ -56,14 +62,39 @@ pub fn read(file: &Path, stage: Stage) -> (Result<Answer, String>, Notes) {
     let value = content.and_then(|c| serde_json::from_slice::<Value>(&c).map_err(malformed));
     let mut value = match value {
         Ok(value) => value,
-        Err(reason) => return (Err(reason), Notes::default()),
+        Err(reason) => {
+            return Read {
+                answer: Err(reason),
+                flags: BTreeSet::new(),
+                notes: Notes::default(),
+            };
+        }
     };
-    let notes = value
-        .as_object_mut()
-        .and_then(|object| object.remove("notes"));
-    let notes = notes.map_or_else(Notes::default, read_notes);
-    let answer = serde_json::from_value(value).map_err(malformed);
-    (answer.and_then(|answer| check_answer(answer, stage)), notes)
+    let mut take = |field| {
+        value
+            .as_object_mut()
+            .and_then(|object| object.remove(field))
+    };
+    let (flags, notes) = (take("flags"), take("notes"));
+    // Each one is taken by itself, so that a misspelled one does not hide another.
+    let items = flags
+        .as_ref()
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten();
+    let valid = items.filter_map(|flag| Flag::deserialize(flag).ok());
+    let valid: BTreeSet<Flag> = valid.collect();
+    let all = flags.map_or(
+        Ok(BTreeSet::new()),
+        serde_json::from_value::<BTreeSet<Flag>>,
+    );
+    let answer = all.and_then(|_| serde_json::from_value(value));
+    let answer = answer.map_err(malformed);
+    Read {
+        answer: answer.and_then(|answer| check_answer(answer, stage)),
+        flags: valid,
+        notes: notes.map_or_else(Notes::default, read_notes),
+    }
 }
 
 fn check_answer(returned: Returned, stage: Stage) -> Result<Answer, String> {
@@ -79,7 +110,6 @@ fn check_answer(returned: Returned, stage: Stage) -> Result<Answer, String> {
         model: returned.model,
         result: returned.result,
         summary: returned.summary,
-        flags: returned.flags,
     })
 }
 

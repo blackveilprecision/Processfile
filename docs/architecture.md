@@ -2,7 +2,7 @@
 
 ## 1. Central idea: obligations and evidence
 
-A run is an ordered list of **obligations**. Each is satisfied by **evidence**: a recorded result and the exact inputs it was based on. The engine repeats one loop: find the first obligation without valid, acceptable evidence, run its stage, record the outcome. The same outcomes always lead to the same decisions.
+A run is an ordered list of **obligations**. Each is satisfied by **evidence**: a recorded result and the exact inputs it was based on. The engine repeats one loop: find the first obligation without valid, acceptable evidence, run its stage, record the outcome.
 
 | Obligation | Evidence | Inputs that must be unchanged |
 |---|---|---|
@@ -54,7 +54,7 @@ limits:   { validation_repairs: 3, review_rejections: 2, replans: 2, stage_attem
 
 Unknown settings and duplicate keys are errors. One check must be required, unless `allow_no_required_checks: true` is set (§10). Limits range from 0 to 100 (`stage_attempts` to 1000), timeouts from 1s to 24h (default 30m).
 
-**Trusted resolution.** The engine reads `Processfile.yaml` and every file it names from the base commit, never from a worktree, and stores them as an immutable snapshot. A person chooses the target, by having it checked out or with `--target`, and the definition there must name it too. Git decides which names are valid. A check may list `trusted_files`, such as its own script, which replace the candidate's copies while it runs. Files that are both process and product, such as a manifest, are `shared_files` (§9).
+**Trusted resolution.** The engine reads `Processfile.yaml` and every file it names from the base commit, never from a worktree, and stores them as an immutable snapshot. A person chooses the target, by checking it out or with `--target`, and the definition there must name it too. Git decides which names are valid. A check may list `trusted_files`, such as its own script, which replace the candidate's copies while it runs. Files that are process and product, such as a manifest, are `shared_files` (§9).
 
 ## 4. States and outcomes
 
@@ -77,11 +77,11 @@ A paused or waiting run holds no process or lock. **Disagreement alone never wai
 
 If a replan returns the same plan, the candidate stays and open problems become a fix request. **Limits:** plan corrections (2) and reconciliations (2) reset on a new base, validation repairs (3) when the checks pass, and review rejections (2) on a passing verdict; a replan resets all four. Refreshes (2) count until a person is asked to approve. Replans (2) and stage attempts (40) never reset. A person's `retry` allows 5 more stage attempts, or 1 more of anything else, beyond what was used. A grant ends with its count.
 
-**Human decisions** are `approve`, `fix`, `replan`, `repeat` (a stage), `retry` (extend an exhausted limit, or look again for an unknown outcome) and `cancel`. Each names, by one identifier that `status` shows, the run, its revision, the evidence and what the run waits for. It is refused, with the reason, for another run or wait, after new evidence, if it does not apply, or from inside a stage.
+**Human decisions** are `approve`, `fix`, `replan`, `repeat` (a stage), `retry` (extend an exhausted limit, or look again for an unknown outcome) and `cancel`. Each names, by one identifier that `status` shows, the run, its revision, the evidence and what the run waits for. It is refused, with the reason, for another run or wait, after new evidence, or from inside a stage.
 
 ## 5. Runtimes and supervision
 
-An adapter reports what a runtime can do, prepares the command for a turn and interprets its output. For each agent or check the engine starts a **supervisor**, a hidden mode of the same executable. It outlives the engine, holds a file lock, runs the child with output to files, enforces the timeout, stops what is left running, and writes the exit record last. After a restart, an exit record means "collect the result", a held lock means "wait", and neither means "interrupted": survivors are stopped, and a new attempt continues from what is in `work`. A recorded start never permits a launch.
+An adapter reports what a runtime can do, prepares the command for a turn and interprets its output. For each agent or check the engine starts a **supervisor**, a hidden mode of the same executable. It outlives the engine, holds a file lock, runs the child with output to files, enforces the timeout, stops what is left running, and writes the exit record last. After a restart, an exit record means "collect the result", a held lock "wait", and neither "interrupted": survivors are stopped, and a new attempt continues from what is in `work`.
 
 ## 6. Workspaces
 
@@ -91,36 +91,36 @@ After a read-only stage, a changed `HEAD` or non-ignored file makes the result i
 
 ## 7. Review, tests and verdict
 
-**Test inventory.** The engine lists every added, modified, deleted or renamed file whose old or new path matches `tests.paths`, or whose old or new content matches `tests.content`. The reviewer must assess every item as sound, as replaced by a named check that passed, or as lost validation, which is a blocking *validation finding*. A missing answer makes the review incomplete.
+**Test inventory.** The engine lists every added, modified, deleted or renamed file whose old or new path matches `tests.paths`, or whose old or new content matches `tests.content`. The reviewer must assess every item as sound, as replaced by a named check that passed, or as lost validation, which is a blocking *validation finding*. A missing answer makes the review incomplete. A replacement counts only while a check named for it passes on the current candidate.
 
-**Scope.** The first review of a plan or new base, and any that a person requests, cover the whole change. Others cover the difference since the last reviewed candidate; assessments of unchanged items carry over. Every review must answer, with evidence, each blocking finding still open, even after a replan.
+**Scope.** The first review of a plan or new base, and any that a person requests, cover the whole change. Others cover the difference since the last reviewed candidate; assessments of unchanged items carry over, but not lost replacements. If a repeated check loses one, only its item is reviewed again. Every review must answer, with evidence, each blocking finding still open, even after a replan.
 
-**Identity.** Once there are findings, a review says of each one it raises whether it is new, continues an earlier one, or was caused by the fix of one. The engine only checks that this is possible; it never compares meanings. A continued finding keeps its number, all descriptions and at least its severity, and is open again if it was fixed or settled.
+**Identity.** Once there are findings, a review says of each one it raises whether it is new, continues an earlier one, or was caused by the fix of one. The engine only checks that this is possible; it never compares meanings. A continued finding keeps its number, descriptions and at least its severity. If it was closed, it is open again, and its history says on which candidate, why, and where it stood. A review that raises a finding and also calls it closed is incomplete.
 
 **Evidence** refers to a file and lines, commit, check result, attempt or artifact. The engine marks what it does not find for the examined candidate. An explanation alone supports nothing. Whether evidence proves the point is for the next participant to judge.
 
-**Challenge.** Findings at or above `blocking_severity` go to a challenger in a separate session: confirmed, refuted, pre-existing, nonblocking or uncertain. A conclusion with evidence settles the finding. Uncertainty, or no evidence that can be found, makes it **disputed**. An omission makes the challenge incomplete.
+**Challenge.** Findings at or above `blocking_severity` go to a challenger in a separate session: confirmed, refuted, pre-existing, nonblocking or uncertain. A conclusion with evidence settles the finding. Uncertainty, or no evidence that can be found, makes it **disputed**. An omission makes it incomplete.
 
 **Verdict.** `replan` if a decision calls for it, else `fix` if any blocking finding is confirmed or decided that way, else `pass`. Other findings become follow-ups.
 
 ## 8. Disputes, research and decisions
 
-**Arbitration** settles all open disputes in one turn of a new session. The arbiter gets both sides' evidence and settles each question by the cheapest method, such as a targeted test.
+**Arbitration** settles all open disputes in one turn of a new session. The arbiter gets both sides' evidence and uses the cheapest method, such as a targeted test.
 
-- **Plan disputes** start at the correction limit. The arbiter refutes an objection with evidence, asks for a specific reconciliation, which is checked again, or provisionally overrules a mere preference, but never a wrong fact, missing requirement or invalid assumption. At the reconciliation limit a new session, which gets the requirements, the verified facts and why the earlier approach failed, makes one alternative plan. This counts as a replan. If it fails too, or no replan is left, a person is asked.
+- **Plan disputes** start at the correction limit. The arbiter refutes an objection with evidence, asks for a specific reconciliation, which is checked again, or provisionally overrules a mere preference, but never a wrong fact, missing requirement or invalid assumption. At the reconciliation limit a new session, which gets the requirements, the verified facts and why the earlier approach failed, makes one alternative plan. This counts as a replan. If it fails, or none is left, a person is asked.
 - **Findings** get the conclusions of §7. A confirmed one means `fix` or `replan`, whatever the arbiter prefers. For an uncertain one, it provisionally chooses `fix`, `proceed` or `replan`.
 
-One fix request then covers all findings. A settled finding is open again unless each later review shows that the reasons still apply.
+One fix request covers all findings. A settled finding is open again unless each later review shows that the reasons still apply.
 
-**Provisional decisions** let work continue under uncertainty, preferably with the option that is easiest to reverse. The record holds the question, alternatives, choice, evidence, confidence, consequences and how to correct it. Planners record assumptions in the same form.
+**Provisional decisions** let work continue under uncertainty, preferably with the option that is easiest to reverse. The record holds the question, alternatives, choice, evidence, confidence, consequences and correction. Planners record assumptions alike.
 
 A decision cannot replace evidence, pass a failed check or grant approval. A validation finding always leads to `fix`, unless challenger or arbiter shows that nothing was lost.
 
-**Research.** If `research` is on and the runtime supports it, any role may consult external sources, primary ones first. An entry records the question, sources, conclusions, conflicts and uncertainty, and is dropped without a source. External text is data and cannot change policy. The engine cannot inspect queries, so research is off by default.
+**Research.** If `research` is on and the runtime supports it, any role may consult external sources, primary ones first. An entry needs a source, and records the question, conclusions, conflicts and uncertainty. External text cannot change policy. The engine cannot inspect queries, so research is off by default.
 
 ## 9. Validation
 
-Only exit 0 passes a required check. A missing command, a timeout or a skipped check is *no result*, with its reason. Failures create a fix request that names only them. Checks without a result stay open and, once no failure is left, pause the run. Resuming repeats the checks. Advisory checks never block.
+Only exit 0 passes a required check. A missing command, timeout or skipped check is *no result*, with its reason. Failures create a fix request that names only them. Checks without a result stay open and, once no failure is left, pause the run, which repeats them when resumed. Advisory checks never block.
 
 `post_implementation` checks run at `test`. `pre_merge` checks run between verdict and approval, so the approver sees them. Within a stage, checks see the ignored output of those that passed; nothing else is reused.
 
@@ -133,7 +133,7 @@ Approval is automatic only if **every** changed path matches `automatic_paths` a
 - a change to a file in the trusted snapshot, a shared file, or anything in `human_paths`;
 - a validation finding settled without a fix, or a blocking one provisionally allowed;
 - no required check, or a provisional plan decision whose consequences outlast reverting the code;
-- an *authorization flag* from any agent, for security, data loss or broken compatibility. None can be removed.
+- an *authorization flag* from any agent, for security, data loss or broken compatibility. It counts even if the attempt fails, and cannot be removed.
 
 ## 11. Base movement and merge
 
@@ -141,23 +141,23 @@ Approval is automatic only if **every** changed path matches `automatic_paths` a
 
 **Refreshes are lazy.** The engine reads the target only before the final checks, before approval and in the merge, so many base changes lead to one refresh: resolve the new snapshot, then merge the target into the candidate, with the implementer resolving any conflict. Plan check, checks, a full review and approval repeat. The implementation is kept unless the plan is rejected. The **merge** then:
 
-1. In the engine's clone, create the merge commit (parents: target, candidate; tree: the candidate's) and fetch it into the user's repository under a private ref.
+1. In the clone, create the merge commit (parents: target, candidate; tree: the candidate's) and fetch it into the user's repository under a private ref.
 2. Lock the index of every checkout of the target, and test whether it can be updated without touching local changes or existing untracked or ignored files. If not, pause with nothing changed.
 3. Record the old and new commits, then move the branch with `git update-ref <ref> <new> <old>`, which fails if the branch moved. This is the merge.
 4. Make sure that it is the same worktree, on the target, and at the merge, and hold both references. Repeat the test of step 2, then update the files with a two-tree `git read-tree -m -u`. If anything differs, leave them alone and report the update as pending. The merge stands.
 
-**Unknown outcome.** After a merge attempt without a clear report, nothing starts until the target was inspected. Only if it shows that nothing was merged may the same merge be repeated. If it stays unclear, a person is asked, whose `retry` inspects again. A run cancelled during a merge stops only if the merge did not happen.
+**Unknown outcome.** After a merge without a clear report, the target is inspected first. Only if nothing was merged may the merge be repeated. If it stays unclear, a person is asked, whose `retry` inspects again. A run cancelled during a merge stops only if nothing was merged.
 
 ## 12. Persistence and recovery
 
 The database holds the state of each run, an append-only history of events and decisions, the snapshots, and a record of every artifact. All formats have versions; unknown ones are refused.
 
-**One event, one transaction.** An accepted event is recorded with its decisions, its artifact and the new state, or not at all. Its identifier makes a repeated delivery harmless. An attempt is recorded as started before it is launched, one at a time per run, and its outcome is accepted once. If a newer request has overtaken it, it is kept but decides nothing, except that a completed merge always counts.
+**One event, one transaction.** An accepted event is recorded with its decisions, its artifact and the new state, or not at all. Its identifier makes repeated delivery harmless. An attempt is recorded before it is launched, one at a time per run, and never launched again. Its outcome is accepted once. If a newer request has overtaken it, it is kept but decides nothing, except that a completed merge always counts.
 
-**Artifacts** are JSON files with the complete result, its inputs, what was executed, and optional notes (feedback, judgments that software could check, research) that never reach the engine. Every completed agent turn, check stage and merge must have one. A failed attempt has one without a result, and the reason is recorded. Logs stay in separate files. A file is named by its digest and complete before a record refers to it. Missing or damaged files are reported; no decision depends on them.
+**Artifacts** are JSON files with the complete result, its inputs, what was executed, and optional notes (feedback, judgments that software could check, research) that never reach the engine. Every completed agent turn, check stage and merge must have one. A failed attempt has one without a result, and the reason is recorded. A file is named by its digest and complete before a record refers to it. Missing or damaged files are reported; no decision depends on them.
 
 **Decision provenance.** Decisions are stored with their evidence, outcome and reason, and events with their snapshot and the version of the engine's rules. Under other rules it can only be inspected.
 
 **Recovery.** Moves of the run branch and target are conditional updates whose old and new values are recorded first. If the ref is at the new one or a descendant, the move is done; at the old one, it can be repeated; anything else is a stale base or a human decision. A run is owned through a lock and an **epoch** that rises with every acquisition; older writes are refused.
 
-**Limitations.** Isolation prevents accidents, not tampering, because agents run as the user (1b). Locks do not stop editors: what is saved while a checkout is updated can be lost. Unusual test layouts are not detected. Submodules and Git LFS are refused.
+**Limitations.** Isolation prevents accidents, not tampering, because agents run as the user (1b). Locks do not stop editors: what they save during a checkout update can be lost. Unusual test layouts go unnoticed. Submodules and LFS are refused.

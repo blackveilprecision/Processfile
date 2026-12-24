@@ -76,9 +76,9 @@ Each is an automated end-to-end test that runs the real executable against tempo
 | 8 | Rejected reviews reach the limit | Replan; candidate and findings preserved |
 | 9 | The replan returns the same plan | Implementation stays valid; open findings get a fix request |
 | 10 | A person repeats a valid review | Full scope; if findings differ, dependent evidence is stale with the reason; `pre_merge` stays valid |
-| 11 | Test deleted, weakened, renamed or disabled | All in the inventory; a missing assessment makes the review incomplete |
-| 12 | Malformed review, challenge or arbitration; an omitted finding | Retried, then `paused`; never a pass |
-| 13 | Reviewer modifies files; arbiter does | Result discarded; changes saved as evidence, candidate unchanged |
+| 11 | Test deleted, weakened, renamed or disabled; its replacement fails later | All in the inventory; a missing assessment makes the review incomplete; assessed again |
+| 12 | Malformed review, challenge or arbitration; an omitted finding; a finding raised and called closed | Retried, then `paused`; never a pass; flags count |
+| 13 | Reviewer modifies files; arbiter does | Review incomplete; ruling counts. Changes kept as evidence, candidate unchanged |
 | 14 | Implementer leaves uncommitted files | One follow-up, then incomplete; files preserved |
 | 15 | Decision for an old candidate, for the same candidate with changed evidence, or from inside a stage | Refused |
 | 16 | Disputed finding, arbiter confirms it, beside a finding nobody disputes | One arbitration, then one fix request with both |

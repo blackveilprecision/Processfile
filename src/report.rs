@@ -400,9 +400,14 @@ fn show_finding(id: FindingId, tracked: &TrackedFinding) {
     for form in &tracked.restated {
         println!("      also described as: {}", form.summary);
     }
-    for reason in &tracked.reopened {
-        let reason: Vec<_> = reason.iter().map(cite).collect();
-        println!("      reopened: {}", reason.join(", "));
+    for reopening in &tracked.reopened {
+        let reason: Vec<_> = reopening.reason.iter().map(cite).collect();
+        println!(
+            "      reopened on {}, was {:?}: {}",
+            reopening.seen_in,
+            reopening.disposition,
+            reason.join(", ")
+        );
     }
     for reference in tracked.finding.evidence.iter().chain(&tracked.basis) {
         println!("      evidence: {}", cite(reference));
@@ -428,6 +433,9 @@ fn cite(reference: &Reference) -> String {
 }
 
 fn show_output(output: &Output) {
+    for flag in &output.flags {
+        println!("        a person has to authorize this: {flag:?}");
+    }
     if let Some(summary) = &output.summary {
         println!("        {summary}");
     }
@@ -476,8 +484,8 @@ fn describe(entry: &Entry) -> String {
         Entry::Event(Event::Started(work)) => {
             format!("started {} {}", work.attempt, work.stage.name())
         }
-        Entry::Event(Event::Finished { attempt, end }) => match end {
-            End::Completed { result, .. } => {
+        Entry::Event(Event::Finished { attempt, end, .. }) => match end {
+            End::Completed(result) => {
                 format!("finished {attempt} {}", result.stage().name())
             }
             End::Incomplete(_) | End::FailedToStart(_) => format!("finished {attempt}"),

@@ -131,16 +131,14 @@
           "attempt": 1,
           "end": {
             "Completed": {
-              "flags": [],
-              "result": {
-                "Plan": {
-                  "assumptions": [],
-                  "content": "plan 1",
-                  "missing_information": null
-                }
+              "Plan": {
+                "assumptions": [],
+                "content": "plan 1",
+                "missing_information": null
               }
             }
-          }
+          },
+          "flags": []
         }
       }
     },
@@ -165,12 +163,10 @@
           "attempt": 2,
           "end": {
             "Completed": {
-              "flags": [],
-              "result": {
-                "CheckPlan": []
-              }
+              "CheckPlan": []
             }
-          }
+          },
+          "flags": []
         }
       }
     },
@@ -193,18 +189,16 @@
           "attempt": 3,
           "end": {
             "Completed": {
-              "flags": [],
-              "result": {
-                "Implement": {
-                  "commit": "c",
-                  "inventory": {},
-                  "path_reasons": [
-                    "Unclassified"
-                  ]
-                }
+              "Implement": {
+                "commit": "c",
+                "inventory": {},
+                "path_reasons": [
+                  "Unclassified"
+                ]
               }
             }
-          }
+          },
+          "flags": []
         }
       }
     },
@@ -230,14 +224,12 @@
           "attempt": 4,
           "end": {
             "Completed": {
-              "flags": [],
-              "result": {
-                "Test": {
-                  "unit": "Failed"
-                }
+              "Test": {
+                "unit": "Failed"
               }
             }
-          }
+          },
+          "flags": []
         }
       }
     },
@@ -260,16 +252,14 @@
           "attempt": 5,
           "end": {
             "Completed": {
-              "flags": [],
-              "result": {
-                "Implement": {
-                  "commit": "commit 1",
-                  "inventory": {},
-                  "path_reasons": []
-                }
+              "Implement": {
+                "commit": "commit 1",
+                "inventory": {},
+                "path_reasons": []
               }
             }
-          }
+          },
+          "flags": []
         }
       }
     },
@@ -295,12 +285,10 @@
           "attempt": 6,
           "end": {
             "Completed": {
-              "flags": [],
-              "result": {
-                "Test": {}
-              }
+              "Test": {}
             }
-          }
+          },
+          "flags": []
         }
       }
     },
@@ -345,14 +333,12 @@
           "attempt": 7,
           "end": {
             "Completed": {
-              "flags": [],
-              "result": {
-                "Test": {
-                  "unit": "Passed"
-                }
+              "Test": {
+                "unit": "Passed"
               }
             }
-          }
+          },
+          "flags": []
         }
       }
     },
@@ -379,27 +365,25 @@
           "attempt": 8,
           "end": {
             "Completed": {
-              "flags": [],
-              "result": {
-                "Review": {
-                  "assessments": {},
-                  "findings": [
-                    {
-                      "finding": {
-                        "behavior": null,
-                        "evidence": [],
-                        "kind": "Ordinary",
-                        "severity": "High",
-                        "summary": "f"
-                      },
-                      "relation": "New"
-                    }
-                  ],
-                  "rechecks": {}
-                }
+              "Review": {
+                "assessments": {},
+                "findings": [
+                  {
+                    "finding": {
+                      "behavior": null,
+                      "evidence": [],
+                      "kind": "Ordinary",
+                      "severity": "High",
+                      "summary": "f"
+                    },
+                    "relation": "New"
+                  }
+                ],
+                "rechecks": {}
               }
             }
-          }
+          },
+          "flags": []
         }
       }
     },
@@ -425,27 +409,25 @@
           "attempt": 9,
           "end": {
             "Completed": {
-              "flags": [],
-              "result": {
-                "Challenge": {
-                  "1": {
-                    "conclusion": "Uncertain",
-                    "evidence": [
-                      {
-                        "File": {
-                          "lines": [
-                            1,
-                            1
-                          ],
-                          "path": "src/lib.rs"
-                        }
+              "Challenge": {
+                "1": {
+                  "conclusion": "Uncertain",
+                  "evidence": [
+                    {
+                      "File": {
+                        "lines": [
+                          1,
+                          1
+                        ],
+                        "path": "src/lib.rs"
                       }
-                    ]
-                  }
+                    }
+                  ]
                 }
               }
             }
-          }
+          },
+          "flags": []
         }
       }
     },
@@ -471,41 +453,39 @@
           "attempt": 10,
           "end": {
             "Completed": {
-              "flags": [],
-              "result": {
-                "Arbitrate": {
-                  "1": {
-                    "answer": {
-                      "conclusion": "Uncertain",
-                      "evidence": [
-                        {
-                          "File": {
-                            "lines": [
-                              1,
-                              1
-                            ],
-                            "path": "src/lib.rs"
-                          }
+              "Arbitrate": {
+                "1": {
+                  "answer": {
+                    "conclusion": "Uncertain",
+                    "evidence": [
+                      {
+                        "File": {
+                          "lines": [
+                            1,
+                            1
+                          ],
+                          "path": "src/lib.rs"
                         }
-                      ]
-                    },
-                    "choice": "Proceed",
-                    "judgment": {
-                      "alternatives": [
-                        "The larger change"
-                      ],
-                      "confidence": "Low",
-                      "consequences": null,
-                      "correction": "Revert it",
-                      "lasting_consequences": false,
-                      "question": "Which way?",
-                      "selected": "The smaller change"
-                    }
+                      }
+                    ]
+                  },
+                  "choice": "Proceed",
+                  "judgment": {
+                    "alternatives": [
+                      "The larger change"
+                    ],
+                    "confidence": "Low",
+                    "consequences": null,
+                    "correction": "Revert it",
+                    "lasting_consequences": false,
+                    "question": "Which way?",
+                    "selected": "The smaller change"
                   }
                 }
               }
             }
-          }
+          },
+          "flags": []
         }
       }
     },
@@ -539,14 +519,12 @@
           "attempt": 11,
           "end": {
             "Completed": {
-              "flags": [],
-              "result": {
-                "PreMerge": {
-                  "lint": "Passed"
-                }
+              "PreMerge": {
+                "lint": "Passed"
               }
             }
-          }
+          },
+          "flags": []
         }
       }
     },
@@ -601,12 +579,10 @@
           "attempt": 12,
           "end": {
             "Completed": {
-              "flags": [],
-              "result": {
-                "Merge": "Unknown"
-              }
+              "Merge": "Unknown"
             }
-          }
+          },
+          "flags": []
         }
       }
     },
@@ -1057,7 +1033,8 @@
       "base": "base",
       "commit": "commit 1",
       "inventory": {},
-      "plan": "4fb952c4c303e9678c3b5d7ae723741e6041c69324667c8c2946cf6a13dfc4da"
+      "plan": "4fb952c4c303e9678c3b5d7ae723741e6041c69324667c8c2946cf6a13dfc4da",
+      "replacements": {}
     },
     "revision": 4,
     "status": "Completed",

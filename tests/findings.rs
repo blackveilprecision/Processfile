@@ -345,13 +345,15 @@ fn reopened_finding_is_challenged_again_even_for_the_same_candidate() {
 }
 
 #[test]
-fn raising_a_settled_finding_again_changes_nothing() {
+fn settled_finding_is_either_raised_again_or_confirmed() {
     let mut sim = allowed();
     sim.drive();
     sim.decide(Action::Fix("rename it".into())).unwrap();
     sim.returns(Review, review(vec![finding("f")], vec![(1, holds())]));
-    assert_eq!(sim.drive(), [Implement, Test, Review, PreMerge]);
+    sim.returns(Review, review(vec![], vec![(1, holds())]));
+    assert_eq!(sim.drive(), [Implement, Test, Review, Review, PreMerge]);
     assert_eq!(sim.run.findings().len(), 1);
+    assert_eq!(sim.disposition(1), Disposition::Allowed);
 }
 
 #[test]
@@ -376,7 +378,7 @@ fn arbitration_overtaken_by_a_request_decides_nothing() {
     sim.decide(Action::Repeat(Challenge, "ask again".into()))
         .unwrap();
     let end = done(arbitrate(vec![(1, Conclusion::Uncertain, Choice::Proceed)]));
-    sim.apply(Event::Finished { attempt, end }).unwrap();
+    sim.apply(finished(attempt, end)).unwrap();
     assert!(sim.run.decisions().is_empty());
     assert_eq!(sim.disposition(1), Disposition::Disputed);
 }
@@ -465,10 +467,11 @@ fn another_loss_in_the_same_item_is_the_same_finding() {
     sim.trace.clear();
     assert_eq!(sim.drive(), [Challenge, PreMerge]);
 
-    // The same loss, although it was settled and still is, is not asked about again.
+    // The same loss cannot be refuted and reported at once. As long as it is refuted, nobody is asked again.
     sim.decide(Action::Fix("rename it".into())).unwrap();
     sim.returns(Review, lost("now it only runs one test", holds()));
-    assert_eq!(sim.drive(), [Implement, Test, Review, PreMerge]);
+    sim.returns(Review, review(vec![], vec![(1, holds())]));
+    assert_eq!(sim.drive(), [Implement, Test, Review, Review, PreMerge]);
     assert_eq!(sim.disposition(1), Disposition::Rejected);
 
     // What was settled says nothing about yet another loss.
@@ -481,7 +484,10 @@ fn another_loss_in_the_same_item_is_the_same_finding() {
     let mut sim = after_a_fix();
     sim.returns(Review, lost("suite no longer runs", fixed()));
     sim.step();
-    assert_eq!(sim.disposition(1), Disposition::Open);
+    let blocking = Disposition::Blocking { replan: false };
+    assert_eq!(sim.disposition(1), blocking);
+    let (_, failure) = sim.run.failures().last_key_value().unwrap();
+    assert!(failure.contains("raised again"), "{failure}");
 }
 
 #[test]
@@ -552,4 +558,385 @@ fn answer_about_an_unknown_finding_is_no_answer() {
     assert_eq!(sim.drive()[4..], [Review, Review, PreMerge, Merge]);
     let failure = &sim.run.failures()[&5];
     assert!(failure.contains("does not exist"), "{failure}");
+}
+
+/// Says that these checks, in their latest attempts, replace what the changed item validated.
+fn replaced_by(sim: &Sim, checks: &[&str], rechecks: Vec<(u32, Recheck)>) -> StageResult {
+    let attempt = |name: &str| {
+        let has = |e: &&Evidence| match &e.result {
+            StageResult::Test(results) | StageResult::PreMerge(results) => {
+                results.contains_key(name)
+            }
+            _ => false,
+        };
+        sim.run.evidence().iter().rev().find(has).unwrap().attempt
+    };
+    let references = checks.iter().map(|name| Reference::Check {
+        name: name.to_string(),
+        attempt: attempt(name),
+    });
+    let StageResult::Review(mut review) = review(vec![], rechecks) else {
+        unreachable!()
+    };
+    let equivalent = Assessment::Equivalent(references.collect());
+    review.assessments.insert("Cargo.toml".into(), equivalent);
+    StageResult::Review(review)
+}
+
+/// Adds advisory checks: two after the implementation, one before the merge, and one at both times.
+fn advised() -> Sim {
+    let mut process = process("base");
+    for (name, triggers) in [
+        ("first", vec![Trigger::PostImplementation]),
+        ("second", vec![Trigger::PostImplementation]),
+        ("late", vec![Trigger::PreMerge]),
+        ("both", vec![Trigger::PostImplementation, Trigger::PreMerge]),
+    ] {
+        let check = Check {
+            definition: Digest::of(name),
+            run_on: triggers.into_iter().collect(),
+            required: false,
+        };
+        process.checks.insert(name.into(), check);
+    }
+    Sim::with(process)
+}
+
+/// What checks said instead of passing. `None` stands for nothing at all.
+type Changes<'a> = Vec<(&'a str, Option<CheckStatus>)>;
+
+/// All these checks passed, except for what is said about some of them.
+fn results(
+    names: &[&str],
+    except: &[(&str, Option<CheckStatus>)],
+) -> BTreeMap<String, CheckStatus> {
+    let passed = names.iter().map(|n| (n.to_string(), CheckStatus::Passed));
+    let mut results: BTreeMap<_, _> = passed.collect();
+    for (name, status) in except {
+        match status {
+            Some(status) => results.insert(name.to_string(), status.clone()),
+            None => results.remove(*name),
+        };
+    }
+    results
+}
+
+const EARLY: [&str; 4] = ["unit", "first", "second", "both"];
+const LATE: [&str; 3] = ["lint", "late", "both"];
+
+#[test]
+fn replaced_test_is_assessed_again_once_no_replacement_passes() {
+    use CheckStatus::*;
+    let none = || Some(NoResult("no device".into()));
+    let cases: Vec<(&[&str], Changes, bool)> = vec![
+        (&["first"], vec![], true),
+        (&["first"], vec![("second", Some(Failed))], true),
+        (&["first"], vec![("first", Some(Failed))], false),
+        (&["first"], vec![("first", none())], false),
+        (&["first"], vec![("first", None)], false),
+        (&["unit"], vec![("first", Some(Failed))], true),
+        (&["first", "second"], vec![("first", Some(Failed))], true),
+        (&["first", "second"], vec![("second", None)], true),
+        (
+            &["first", "second"],
+            vec![("first", Some(Failed)), ("second", none())],
+            false,
+        ),
+    ];
+    for (named, changed, carries_over) in cases {
+        let mut sim = advised();
+        for commit in ["one", "two", "three"] {
+            sim.returns(Implement, with_inventory(commit, "v1"));
+        }
+        sim.returns(Test, StageResult::Test(results(&EARLY, &[])));
+        sim.returns(Test, StageResult::Test(results(&EARLY, &changed)));
+        sim.returns(Test, StageResult::Test(results(&EARLY, &changed)));
+        sim.returns(PreMerge, StageResult::PreMerge(checks("lint", Failed)));
+        sim.until(Review);
+        let StageResult::Review(mut first) = replaced_by(&sim, named, vec![]) else {
+            unreachable!()
+        };
+        first.findings.push(Raised {
+            finding: finding("something else"),
+            relation: None,
+        });
+        sim.returns(Review, StageResult::Review(first));
+        sim.returns(Challenge, challenge(vec![(1, Conclusion::Confirmed)]));
+        sim.step();
+        // The next candidate leaves the item alone, and so does its review, which stays a focused one.
+        let work = sim.until(Review);
+        assert_eq!(work.since.as_deref(), Some("one"));
+        let fixed = || {
+            vec![(
+                1,
+                Recheck::Fixed {
+                    evidence: evidence(),
+                },
+            )]
+        };
+        sim.returns(Review, review(vec![], fixed()));
+        sim.step();
+        let failure = sim.run.failures().get(&work.attempt).cloned();
+        assert_eq!(failure.is_none(), carries_over, "{named:?} {changed:?}");
+        if carries_over {
+            continue;
+        }
+        assert!(failure.unwrap().contains("was not assessed"));
+        // Naming the same check again does not help. Another one that passed does, also for the candidate after that.
+        for (named, usable) in [(named, false), (&["unit"], true)] {
+            let work = sim.until(Review);
+            let answer = replaced_by_any(&sim, named, fixed());
+            sim.returns(Review, answer);
+            sim.step();
+            let failed = sim.run.failures().contains_key(&work.attempt);
+            assert_eq!(failed, !usable, "{named:?} {changed:?}");
+        }
+        sim.trace.clear();
+        assert_eq!(
+            sim.drive(),
+            [PreMerge, Implement, Test, Review, PreMerge, Merge]
+        );
+        assert_eq!(sim.run.status(), &Status::Completed);
+    }
+}
+
+/// Like `replaced_by`, for checks that may not have been reported.
+fn replaced_by_any(sim: &Sim, checks: &[&str], rechecks: Vec<(u32, Recheck)>) -> StageResult {
+    let attempt = sim.run.evidence().iter().rev().find(|e| e.stage == Test);
+    let attempt = attempt.unwrap().attempt;
+    let StageResult::Review(mut review) = replaced_by(sim, &["unit"], rechecks) else {
+        unreachable!()
+    };
+    let named = checks.iter().map(|name| Reference::Check {
+        name: name.to_string(),
+        attempt,
+    });
+    let equivalent = Assessment::Equivalent(named.collect());
+    review.assessments.insert("Cargo.toml".into(), equivalent);
+    StageResult::Review(review)
+}
+
+/// A run that waits for approval, and whose review names this check as a replacement.
+fn waiting_with_replacement(named: &str) -> Sim {
+    let mut sim = advised();
+    let StageResult::Implement(mut candidate) = with_inventory("one", "v1") else {
+        unreachable!()
+    };
+    candidate.path_reasons.insert(PathReason::Unclassified);
+    sim.returns(Implement, StageResult::Implement(candidate));
+    sim.returns(Test, StageResult::Test(results(&EARLY, &[])));
+    sim.returns(PreMerge, StageResult::PreMerge(results(&LATE, &[])));
+    sim.until(Review);
+    let sound = replaced_by(&sim, &["unit"], vec![]);
+    sim.returns(Review, sound);
+    sim.drive();
+    // Only now can a check be named that runs last.
+    sim.decide(Action::Repeat(Review, "look again".into()))
+        .unwrap();
+    let named = replaced_by(&sim, &[named], vec![]);
+    sim.returns(Review, named);
+    assert_eq!(sim.drive(), [Review]);
+    assert!(matches!(sim.wait(), Wait::Approval(_)));
+    sim
+}
+
+#[test]
+fn repeated_check_that_no_longer_passes_reopens_the_assessment_it_supported() {
+    use CheckStatus::*;
+    for (named, stage) in [
+        ("first", Test),
+        ("late", PreMerge),
+        ("both", Test),
+        ("both", PreMerge),
+    ] {
+        let names: &[&str] = if stage == Test { &EARLY } else { &LATE };
+        let repeated = |except: &[(&str, Option<CheckStatus>)]| match stage {
+            Test => StageResult::Test(results(names, except)),
+            _ => StageResult::PreMerge(results(names, except)),
+        };
+        // As long as it passes, nobody has to look again.
+        let mut sim = waiting_with_replacement(named);
+        sim.returns(stage, repeated(&[]));
+        sim.decide(Action::Repeat(stage, "flaky?".into())).unwrap();
+        assert_eq!(sim.drive(), [stage], "{named}");
+
+        for status in [Some(Failed), Some(NoResult("no device".into())), None] {
+            let mut sim = waiting_with_replacement(named);
+            let seen = sim.run.decision_point();
+            sim.returns(stage, repeated(&[(named, status)]));
+            sim.decide(Action::Repeat(stage, "flaky?".into())).unwrap();
+            // The candidate is the same, so the review is only about that item.
+            let work = sim.until(Review);
+            assert_eq!(work.since.as_deref(), Some("one"), "{named} {stage:?}");
+            let request = sim.run.requests().last().unwrap();
+            assert_eq!(request.stage, Review);
+            let source = &sim.run.evidence()[request.evidence.unwrap()];
+            assert_eq!(source.stage, stage);
+            sim.returns(Review, review(vec![], vec![]));
+            // That it passed in another stage does not count either.
+            let other = replaced_by_any(&sim, &[named], vec![]);
+            sim.returns(Review, other);
+            let answer = replaced_by(&sim, &["unit"], vec![]);
+            sim.returns(Review, answer);
+            sim.trace.clear();
+            assert_eq!(sim.drive(), [Review; 3], "{named} {stage:?}");
+            assert_eq!(sim.run.failures().len(), 2);
+            let approve = Event::Decided {
+                at: seen,
+                action: Action::Approve,
+            };
+            assert_eq!(sim.apply(approve), Err(Refused::Stale));
+        }
+    }
+}
+
+#[test]
+fn replacement_has_to_pass_on_every_later_candidate() {
+    use CheckStatus::*;
+    // It passes on the second candidate, where nobody mentions it, and fails on the third.
+    let mut sim = advised();
+    for (commit, status) in [("one", Passed), ("two", Passed), ("three", Failed)] {
+        sim.returns(Implement, with_inventory(commit, "v1"));
+        let tested = results(&EARLY, &[("first", Some(status))]);
+        sim.returns(Test, StageResult::Test(tested));
+    }
+    for _ in 0..2 {
+        sim.returns(PreMerge, StageResult::PreMerge(checks("lint", Failed)));
+    }
+    sim.until(Review);
+    let named = replaced_by(&sim, &["first"], vec![]);
+    sim.returns(Review, named);
+    sim.step();
+    sim.until(Review);
+    sim.step();
+    assert!(sim.run.failures().is_empty());
+    sim.until(Review);
+    sim.step();
+    assert_eq!(sim.run.failures().len(), 1);
+
+    // A check that only runs before the merge has not passed on a new candidate when that is reviewed.
+    let mut sim = waiting_with_replacement("late");
+    sim.returns(Implement, with_inventory("two", "v1"));
+    sim.returns(Test, StageResult::Test(results(&EARLY, &[])));
+    sim.decide(Action::Fix("rename it".into())).unwrap();
+    sim.until(Review);
+    sim.step();
+    assert_eq!(sim.run.failures().len(), 1);
+}
+
+#[test]
+fn loss_that_a_replacement_fixed_depends_on_that_replacement() {
+    let mut sim = after_a_fix();
+    let fixed = || {
+        vec![(
+            1,
+            Recheck::Fixed {
+                evidence: evidence(),
+            },
+        )]
+    };
+    // The changed test is still changed, so what makes that harmless now has to be said.
+    let work = sim.until(Review);
+    sim.returns(Review, review(vec![], fixed()));
+    sim.step();
+    let failure = &sim.run.failures()[&work.attempt];
+    assert!(failure.contains("assessed again"), "{failure}");
+    let answer = replaced_by(&sim, &["unit"], fixed());
+    sim.returns(Review, answer);
+    sim.step();
+    assert_eq!(sim.disposition(1), Disposition::Fixed);
+}
+
+/// A run with one finding in this state, right before the review of another candidate.
+fn standing(disposition: Disposition) -> Sim {
+    use Conclusion::*;
+    let mut sim = Sim::new();
+    sim.returns(Review, review(vec![finding("f")], vec![]));
+    let conclusion = match disposition {
+        Disposition::Rejected => Refuted,
+        Disposition::PreExisting => PreExisting,
+        Disposition::Nonblocking => Nonblocking,
+        Disposition::Allowed => Uncertain,
+        _ => Confirmed,
+    };
+    sim.returns(Challenge, challenge(vec![(1, conclusion)]));
+    let proceed = arbitrate(vec![(1, Uncertain, Choice::Proceed)]);
+    sim.returns(Arbitrate, proceed);
+    if !matches!(disposition, Disposition::Blocking { .. }) {
+        for _ in 0..2 {
+            let failed = StageResult::PreMerge(checks("lint", CheckStatus::Failed));
+            sim.returns(PreMerge, failed);
+        }
+    }
+    sim.until(Review);
+    sim.step();
+    sim.until(Review);
+    if disposition == Disposition::Fixed {
+        sim.step();
+        sim.until(Review);
+    }
+    assert_eq!(sim.disposition(1), disposition);
+    sim
+}
+
+#[test]
+fn review_cannot_raise_a_finding_and_leave_it_closed() {
+    let recheck = |name: &str| {
+        let evidence = evidence();
+        match name {
+            "fixed" => vec![(1, Recheck::Fixed { evidence })],
+            "holds" => vec![(1, Recheck::Holds { evidence })],
+            "reopened" => vec![(1, Recheck::Reopened { evidence })],
+            _ => vec![],
+        }
+    };
+    let worse = Finding {
+        kind: FindingKind::Validation,
+        severity: Severity::Critical,
+        ..finding("much worse")
+    };
+    let raised = [
+        (finding("other words"), Relation::Continues(FindingId(1))),
+        (worse, Relation::Continues(FindingId(1))),
+        // The same content is the same finding, whatever the review calls it.
+        (finding("f"), Relation::New),
+    ];
+    use Disposition::*;
+    let blocking = Blocking { replan: false };
+    for before in [Fixed, Rejected, PreExisting, Nonblocking, Allowed, blocking] {
+        for raised in &raised {
+            for answer in ["none", "fixed", "holds", "reopened"] {
+                let case = format!("{before:?}, {answer}, {raised:?}");
+                let mut sim = standing(before);
+                let work = sim.until(Review);
+                let old = sim.run.findings().clone();
+                sim.returns(Review, review_of(vec![raised.clone()], recheck(answer)));
+                sim.step();
+                let failure = sim.run.failures().get(&work.attempt);
+                let tracked = &sim.run.findings()[&FindingId(1)];
+                let contradiction = answer == "fixed" || (answer == "holds" && before != blocking);
+                assert_eq!(failure.is_some(), contradiction, "{case}");
+                if contradiction {
+                    assert!(failure.unwrap().contains("raised again"), "{case}");
+                    assert_eq!(sim.run.findings(), &old, "{case}");
+                } else if before == blocking {
+                    // It is still there, and still has to be fixed.
+                    assert_eq!(tracked.disposition, blocking, "{case}");
+                } else {
+                    assert_eq!(tracked.disposition, Open, "{case}");
+                    assert_eq!(tracked.reopened.len(), 1, "{case}");
+                    assert!(matches!(sim.run.next(), Next::Run(w) if w.stage == Challenge));
+                }
+            }
+        }
+        // Answered without being raised, a closed finding stays closed if the reasons hold, and is reopened if not.
+        if before != blocking {
+            for (answer, after) in [("holds", before), ("reopened", Open)] {
+                let mut sim = standing(before);
+                sim.returns(Review, review(vec![], recheck(answer)));
+                sim.step();
+                assert_eq!(sim.disposition(1), after, "{before:?}, {answer}");
+            }
+        }
+    }
 }
