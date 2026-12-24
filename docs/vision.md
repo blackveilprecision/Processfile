@@ -18,17 +18,18 @@ The goal is to complete as much useful, verified work as possible without a pers
 - **Engineering judgment** is automated. Agents settle disagreements through evidence, reproduction, research and independent arbitration. If uncertainty remains, they choose the best-supported option, record it as provisional and continue.
 - **Feedback and preferences** arrive later, attached to the recorded decision. They guide future work and never hold up current work.
 
-This will sometimes cause rework, which we accept in exchange for progress. It never excuses failed validation or skipped approval.
+We accept occasional rework in exchange for progress, but never failed validation or skipped approval.
 
 ## Guiding principles
 
 - **Explicit and deterministic.** The same recorded inputs lead to the same decision, and the engine can explain it.
+- **Software checks what software can.** Prefer deterministic verification wherever a reliable executable rule exists. Use agent judgment for interpretation, investigation and tradeoffs, and never trade correctness for determinism.
 - **Evidence over assertion.** A finished stage is not a passing one. Missing or malformed evidence never counts as success.
 - **The candidate never writes its own rules.** Process definitions come from the trusted base revision.
 - **Protect the user's work.** Nothing uncommitted is discarded, and no work is lost by replanning or interruption.
 - **Recoverable.** Every run can stop at any moment and continue from a known state.
 - **Local first.** No hosted service or permanent server is required.
-- **Automatic merging is earned.** Human approval is the default until evidence supports relaxing it.
+- **Automatic merging is earned.** Human approval is the default.
 - **Measure outcomes and overhead.** The process must justify its own cost, especially for small changes.
 
 ## Relationship to Work Distributor
@@ -39,13 +40,13 @@ This will sometimes cause rework, which we accept in exchange for progress. It n
 
 - **Whole lifecycle:** from task to release, with defects traced back to the run that introduced them.
 - **Configurable workflows** that need no programming language.
-- **Interchangeable participants:** any coding agent, local model, script or person can fill a role.
-- **Research:** agents consult documentation, source code, issue trackers and standards when the repository does not hold the answer. Findings are hypotheses until checked against the project.
+- **Interchangeable participants:** any agent, local model, script or person can fill a role.
+- **Research:** agents consult documentation, source code, issue trackers and standards when the repository does not hold the answer.
 - **Reuse:** find existing functionality and record why it was or was not used.
-- **Better decisions over time:** feedback and outcomes show which kinds of decisions can be relied on. Agreement and correctness are measured separately. Improvements are proposed as reviewable changes; the system never edits its own trusted policy.
-- **Integrations and distribution:** optional issue, CI and release integrations; native executables with safe upgrades.
+- **Learning from every run:** agents may report what slowed them down or had to be checked by hand, in failed runs too. Together with measurements and outcomes, this shows which judgments recur and which can be relied on. Recurring ones are turned into tests, static checks, scripts or documentation that have proved reliable. The system proposes such changes and never edits its own trusted policy.
+- **Integrations:** issues, CI and releases, always optional.
 
-**Testing.** Unit, integration, snapshot/expect, golden, property-based, fuzz, mutation, model-based, contract and differential tests all run through one configurable subsystem. Failing inputs are preserved. Domain-specific acceptance criteria are never optimized away.
+**Testing.** Unit, integration, snapshot/expect, golden, property-based, fuzz, mutation, model-based, contract and differential tests all run through one subsystem. Domain-specific acceptance criteria are never optimized away.
 
 **Experimentation.** Workflows, agents, models and prompts can be compared on the same tasks from the same revisions, with repeated trials and stated uncertainty. "No clear difference" is a valid result.
 
@@ -59,4 +60,4 @@ This will sometimes cause rework, which we accept in exchange for progress. It n
 
 **4: Composition and integrations.** After about 20 real changes, we evaluate shared process packages, GitHub, CI, merge queues and release workflows.
 
-**5 and 6: Experimentation, then evidence-driven optimization.** Controlled comparisons come first, then reversible recommendations. A project's explicit policy always wins.
+**5 and 6: Experimentation, then optimization.** Controlled comparisons and retrospectives come first, then reversible recommendations.
