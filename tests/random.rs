@@ -223,9 +223,11 @@ impl Random {
                 Assessment::Equivalent(vec![named])
             }
         };
-        let items = &run.candidate().unwrap().inventory;
-        let items = items.keys().map(|item| (item.clone(), assessment.clone()));
-        items.collect()
+        let items = run.candidate().unwrap().inventory.keys().cloned();
+        // Sometimes also what has disappeared.
+        let gone = (self.below(3) > 0).then(|| "item".to_string());
+        let items = items.chain(gone);
+        items.map(|item| (item, assessment.clone())).collect()
     }
 
     fn unclear_end(&mut self) -> End {
@@ -287,6 +289,10 @@ struct World {
     /// What the last complete review that says something about an item says, and about which change.
     assessed: BTreeMap<String, (Digest, Assessment)>,
     approved: BTreeSet<Digest>,
+    /// The base that is in the candidate.
+    contains: String,
+    /// The changed items that the last review saw, and the base that it was made for.
+    seen: (String, BTreeSet<String>),
 }
 
 impl World {
@@ -305,7 +311,17 @@ impl World {
             reviewed: BTreeSet::new(),
             assessed: BTreeMap::new(),
             approved: BTreeSet::new(),
+            contains: String::new(),
+            seen: Default::default(),
         }
+    }
+
+    /// Whether this review says nothing about a change that has disappeared since the base moved.
+    fn overlooks_what_is_gone(&self, review: &Review) -> bool {
+        let inventory = &self.candidate.as_ref().unwrap().inventory;
+        let (base, items) = &self.seen;
+        let mut gone = items.iter().filter(|item| !inventory.contains_key(*item));
+        *base != self.process.base && gone.any(|item| !review.assessments.contains_key(item))
     }
 
     fn merging(&self) -> bool {
@@ -370,6 +386,9 @@ impl World {
         assert!(!self.unclear, "{:?} before the merge is clear", work.stage);
         assert_eq!(self.landed, None, "{:?} after the merge", work.stage);
         assert_eq!(work.attempt, self.issued + 1);
+        if work.stage > Stage::Implement {
+            assert_eq!(self.contains, self.process.base, "the base is missing");
+        }
         if work.stage != Stage::Merge {
             return;
         }
@@ -459,11 +478,18 @@ impl World {
                 }
             }
             Event::Refreshed {
-                process, candidate, ..
+                process, outcome, ..
             } => {
                 self.process = (**process).clone();
-                self.candidate = Some(candidate.clone());
+                match outcome {
+                    Refresh::Merged(candidate) => {
+                        self.contains = process.base.clone();
+                        self.candidate = Some(candidate.clone());
+                    }
+                    Refresh::Conflicts(_) => {}
+                }
             }
+            Event::NotRefreshed { .. } => {}
             Event::MergeChecked { found, .. } => self.unclear = *found == MergeFound::Unknown,
             Event::Decided { action, .. } => {
                 if *action == Action::Approve {
@@ -486,6 +512,7 @@ impl World {
                 self.lasting = plan.assumptions.iter().any(|a| a.lasting_consequences);
             }
             StageResult::Implement(candidate) if !superseded => {
+                self.contains = self.process.base.clone();
                 self.candidate = Some(candidate.clone());
             }
             StageResult::Test(results) | StageResult::PreMerge(results) => {
@@ -495,10 +522,17 @@ impl World {
             StageResult::Review(review) if usable => {
                 let version = (self.commit(), self.process.base.clone());
                 self.reviewed.insert(version);
+                let inventory = &self.candidate.as_ref().unwrap().inventory;
+                self.seen = (
+                    self.process.base.clone(),
+                    inventory.keys().cloned().collect(),
+                );
                 for (item, assessment) in &review.assessments {
-                    let change = self.candidate.as_ref().unwrap().inventory[item].clone();
-                    let assessed = (change, assessment.clone());
-                    self.assessed.insert(item.clone(), assessed);
+                    let inventory = &self.candidate.as_ref().unwrap().inventory;
+                    if let Some(change) = inventory.get(item) {
+                        let assessed = (change.clone(), assessment.clone());
+                        self.assessed.insert(item.clone(), assessed);
+                    }
                 }
             }
             _ => {}
@@ -596,6 +630,13 @@ impl Walk {
                     "a replacement that no longer passes was overlooked"
                 );
                 self.count("replacement lost");
+            }
+            if let Some(review) = review
+                && !superseded
+                && self.world.overlooks_what_is_gone(review)
+            {
+                assert!(!counts, "a change that disappeared was overlooked");
+                self.count("disappeared change");
             }
             self.world.follow(&event, counts);
             self.follow_review(&before, &event, counts);
@@ -722,7 +763,10 @@ impl Walk {
                 }
                 let event = self.random.pick(&self.events);
                 match &event {
+                    // The question is asked again after a retry or `resume`, and this is still an answer to it. Nothing
+                    // comes of it but the same wait. Only the store knows that it was delivered before.
                     Event::MergeChecked { found, .. } if *found == MergeFound::Unknown => return,
+                    Event::NotRefreshed { problem, .. } if problem.is_some() => return,
                     _ => ("delivered twice", event),
                 }
             }
@@ -774,6 +818,36 @@ impl Walk {
         process.unwrap()
     }
 
+    fn refresh(&mut self, evidence: Digest, step: u32) -> Event {
+        let problem = if self.world.target == self.world.process.base {
+            self.count("target at the base again");
+            None
+        } else if self.random.one_in(8) {
+            self.count("unusable target");
+            Some("no process".into())
+        } else {
+            let outcome = if self.random.one_in(3) {
+                self.count("conflict");
+                Refresh::Conflicts(["file".into()].into())
+            } else {
+                self.count("refreshed");
+                let mut candidate = self.world.candidate.clone().unwrap();
+                candidate.commit = format!("refreshed {step}");
+                // The target may contain the same change.
+                if self.random.one_in(2) {
+                    candidate.inventory.clear();
+                }
+                Refresh::Merged(candidate)
+            };
+            return Event::Refreshed {
+                evidence,
+                process: Box::new(self.refreshed_process()),
+                outcome,
+            };
+        };
+        Event::NotRefreshed { evidence, problem }
+    }
+
     /// The next regular event, or `None` at the end.
     fn regular(&mut self, step: u32) -> Option<Event> {
         Some(match self.run.next() {
@@ -814,14 +888,7 @@ impl Walk {
                 evidence,
                 moved: self.world.target != self.world.process.base,
             },
-            Next::Refresh { evidence } => Event::Refreshed {
-                evidence,
-                process: Box::new(self.refreshed_process()),
-                candidate: Candidate {
-                    commit: format!("refreshed {step}"),
-                    ..self.world.candidate.clone().unwrap()
-                },
-            },
+            Next::Refresh { evidence } => self.refresh(evidence, step),
             Next::Wait => match self.run.status().clone() {
                 Status::Paused { .. } => {
                     self.count("paused");
@@ -876,6 +943,8 @@ impl Walk {
             }
             if self.random.one_in(30) {
                 self.world.target = format!("base {step}");
+            } else if self.world.landed.is_none() && self.random.one_in(60) {
+                self.world.target = self.world.process.base.clone();
             }
             let merging = self.world.merging() || self.world.unclear;
             if self.patience > 0 && self.random.one_in(if merging { 3 } else { 12 }) {
@@ -955,7 +1024,9 @@ fn random_runs_never_break_the_rules() {
         "caused by a fix",
         "closed finding raised again",
         "completed",
+        "conflict",
         "delivered twice",
+        "disappeared change",
         "flag from a failed attempt",
         "limit",
         "misrouted",
@@ -970,12 +1041,15 @@ fn random_runs_never_break_the_rules() {
         "restated",
         "retried",
         "stopped",
+        "refreshed",
         "stored",
+        "target at the base again",
         "unasked check",
         "unasked read",
         "unclear merge did not happen",
         "unclear merge happened",
         "unknown outcome",
+        "unusable target",
         "wrong reference",
         "wrong stage",
     ] {

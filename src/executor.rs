@@ -413,6 +413,7 @@ impl Executor<'_> {
             summary: None,
             executions: Vec::new(),
             kept: BTreeMap::new(),
+            given_up: Vec::new(),
             recovered: Vec::new(),
             merge: None,
         }

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The version of the format below. Raise it with every change that older files or programs would not understand.
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -45,6 +45,9 @@ pub struct Output {
     /// Files that were left behind and belong to no candidate, each as a commit in the engine's clone. The name says which
     /// attempt and execution left them.
     pub kept: BTreeMap<String, String>,
+    /// The files that the earlier candidate had changed, and that are as in the base since an implementer has merged a new
+    /// base into it.
+    pub given_up: Vec<String>,
     /// What had to be done because an earlier process was cut off.
     pub recovered: Vec<String>,
     /// What a merge did.

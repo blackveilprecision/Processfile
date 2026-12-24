@@ -824,6 +824,110 @@ fn replacement_has_to_pass_on_every_later_candidate() {
     assert_eq!(sim.run.failures().len(), 1);
 }
 
+/// Continues on a new base, with this candidate.
+fn refresh(sim: &mut Sim, candidate: StageResult) {
+    let StageResult::Implement(candidate) = candidate else {
+        unreachable!()
+    };
+    sim.until_refresh();
+    let process = Process {
+        base: "new base".into(),
+        ..sim.run.process().clone()
+    };
+    sim.apply(Event::Refreshed {
+        evidence: sim.run.evidence_id(),
+        process: Box::new(process),
+        outcome: Refresh::Merged(candidate),
+    })
+    .unwrap();
+}
+
+#[test]
+fn replacement_has_to_pass_on_the_refreshed_candidate() {
+    use CheckStatus::*;
+    let mut sim = advised();
+    sim.returns(Implement, with_inventory("one", "v1"));
+    sim.returns(Test, StageResult::Test(results(&EARLY, &[])));
+    sim.until(Review);
+    let named = replaced_by(&sim, &["first"], vec![]);
+    sim.returns(Review, named.clone());
+    sim.step();
+    refresh(&mut sim, with_inventory("two", "v1"));
+    let tested = results(&EARLY, &[("first", Some(Failed))]);
+    sim.returns(Test, StageResult::Test(tested));
+    sim.returns(PreMerge, StageResult::PreMerge(results(&LATE, &[])));
+    sim.until(Review);
+    // It passed before the base moved. Now it fails, and saying nothing about it does not help.
+    let now = replaced_by(&sim, &["first"], vec![]);
+    let answer = replaced_by(&sim, &["unit"], vec![]);
+    sim.returns(Review, named)
+        .returns(Review, now)
+        .returns(Review, answer);
+    sim.trace.clear();
+    assert_eq!(sim.drive(), [Review, Review, Review, PreMerge, Merge]);
+    assert_eq!(sim.run.failures().len(), 2);
+}
+
+#[test]
+fn changed_test_that_disappears_with_the_base_is_assessed_once_more() {
+    for merged in [true, false] {
+        let mut sim = Sim::new();
+        sim.returns(Implement, with_inventory("one", "v1"));
+        sim.until(Review);
+        let sound = || {
+            let StageResult::Review(mut review) = review(vec![], vec![]) else {
+                unreachable!()
+            };
+            let item = "Cargo.toml".to_string();
+            review.assessments.insert(item, Assessment::Sound);
+            review
+        };
+        sim.returns(Review, StageResult::Review(sound()));
+        sim.step();
+        refresh(&mut sim, candidate_result("two"));
+        // Neither a review that says nothing about it nor a fix in between hides it.
+        if !merged {
+            sim.returns(Test, StageResult::Test(checks("unit", CheckStatus::Failed)));
+            sim.returns(Implement, candidate_result("three"));
+        }
+        sim.returns(Review, review(vec![], vec![]));
+        let mut lost = sound();
+        let loss = Assessment::ValidationLost("nothing covers it now".into());
+        lost.assessments.insert("Cargo.toml".into(), loss);
+        sim.returns(Review, StageResult::Review(lost));
+        sim.returns(Challenge, challenge(vec![(1, Conclusion::Confirmed)]));
+        sim.until(Challenge);
+        assert_eq!(sim.run.failures().len(), 1);
+        assert_eq!(
+            sim.run.findings()[&FindingId(1)].item.as_deref(),
+            Some("Cargo.toml")
+        );
+        sim.step();
+        assert_eq!(sim.until(Implement).stage, Implement);
+    }
+
+    // On the same base, taking such a change back loses nothing.
+    let mut sim = Sim::new();
+    sim.returns(Implement, with_inventory("one", "v1"));
+    let StageResult::Review(mut sound) = review(vec![], vec![]) else {
+        unreachable!()
+    };
+    sound.assessments = [("Cargo.toml".to_string(), Assessment::Sound)].into();
+    sim.returns(Review, StageResult::Review(sound));
+    sim.returns(
+        PreMerge,
+        StageResult::PreMerge(checks("lint", CheckStatus::Failed)),
+    );
+    sim.returns(Implement, candidate_result("two"));
+    sim.drive();
+    assert!(sim.run.failures().is_empty());
+    assert_eq!(sim.run.status(), &Status::Completed);
+}
+
+fn candidate_result(commit: &str) -> StageResult {
+    StageResult::Implement(candidate(commit))
+}
+
 #[test]
 fn loss_that_a_replacement_fixed_depends_on_that_replacement() {
     let mut sim = after_a_fix();

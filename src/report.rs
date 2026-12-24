@@ -2,12 +2,14 @@
 
 use processfile::artifact::{Body, Checkout, Ending, Log, Output, Research};
 use processfile::engine::{
-    Action, End, Event, Next, PauseReason, Run, StageResult, Status, Subject, TrackedFinding, Wait,
+    Action, End, Event, Next, PauseReason, Refresh, Run, StageResult, Status, Subject,
+    TrackedFinding, Wait,
 };
 use processfile::executor::{self, Outside};
 use processfile::git::Failure;
 use processfile::model::{Finding, FindingId, PathReason, Reference, Stage};
 use processfile::policy::ApprovalReason;
+use processfile::provenance::Kind;
 use processfile::store::{Entry, Recorded, Store};
 use processfile::workspace::clone_directory;
 use serde_json::{Value, json};
@@ -408,6 +410,14 @@ pub fn inspect(store: &Store, home: &Path, id: &str, as_json: bool) -> Result<()
         }
         for decision in &recorded.decisions {
             println!("        -> {:?}: {}", decision.kind, decision.outcome);
+            if decision.kind == Kind::Refresh {
+                println!("           from {}", decision.reason["from"]);
+                println!("           changed process: {}", decision.reason["process"]);
+                println!(
+                    "           evidence that is stale now: {}",
+                    decision.reason["stale"]
+                );
+            }
         }
     }
     Ok(())
@@ -500,6 +510,11 @@ fn show_output(output: &Output) {
     for what in &output.recovered {
         println!("        recovery: {what}");
     }
+    for path in &output.given_up {
+        println!(
+            "        {path}: the change of the earlier candidate is gone, and it is as in the new base"
+        );
+    }
     for (name, commit) in &output.kept {
         println!("        files that {name} left behind are kept in commit {commit}");
     }
@@ -553,7 +568,22 @@ fn describe(entry: &Entry) -> String {
             true => "the target has moved".into(),
             false => "the target is still at the base".into(),
         },
-        Entry::Event(Event::Refreshed { .. }) => "refreshed the base".into(),
+        Entry::Event(Event::Refreshed {
+            process, outcome, ..
+        }) => match outcome {
+            Refresh::Merged(candidate) => format!(
+                "merged the new base {} into the candidate: {}",
+                process.base, candidate.commit
+            ),
+            Refresh::Conflicts(paths) => format!(
+                "the new base {} conflicts with the candidate: {paths:?}",
+                process.base
+            ),
+        },
+        Entry::Event(Event::NotRefreshed { problem, .. }) => match problem {
+            Some(problem) => format!("not refreshed: {problem}"),
+            None => "the target is at the base again".into(),
+        },
         Entry::Event(Event::MergeChecked { attempt, found }) => {
             format!("looked for the merge of attempt {attempt}: {found:?}")
         }

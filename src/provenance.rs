@@ -2,10 +2,11 @@
 //! not have to know about it.
 
 use crate::engine::{AttemptState, Run, StageResult, TrackedFinding, Validity};
-use crate::model::{Limit, Stage};
+use crate::model::{Limit, Process, Stage};
 use crate::policy::Disposition;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Decision {
@@ -28,9 +29,40 @@ pub enum Kind {
     Approval,
     /// A stage has to be repeated.
     Request,
+    /// The base moved. Says what became stale, and how the process changed.
+    Refresh,
     /// A person's retry added to a limit.
     Grant,
     Status,
+}
+
+/// The parts of the process that decisions depend on and that are different now. Planner and implementer are not among them:
+/// a new definition of these applies from their next turn, and makes nothing stale.
+fn changed(before: &Process, after: &Process) -> Vec<String> {
+    let parts = |process: &Process| -> BTreeMap<String, Value> {
+        let mut parts = BTreeMap::from(
+            [
+                ("plan_checker", json!(process.plan_checker)),
+                ("reviewer", json!(process.reviewer)),
+                ("challenger", json!(process.challenger)),
+                ("arbiter", json!(process.arbiter)),
+                ("environment", json!(process.environment)),
+                ("blocking_severity", json!(process.blocking_severity)),
+                ("approval_policy", json!(process.approval_policy)),
+                ("limits", json!(process.limits)),
+            ]
+            .map(|(name, value)| (name.to_string(), value)),
+        );
+        let checks = process.checks.iter();
+        parts.extend(checks.map(|(name, check)| (format!("checks.{name}"), json!(check))));
+        parts
+    };
+    let (before, after) = (parts(before), parts(after));
+    let names: BTreeSet<_> = before.keys().chain(after.keys()).collect();
+    let different = names
+        .into_iter()
+        .filter(|n| before.get(*n) != after.get(*n));
+    different.cloned().collect()
 }
 
 /// `before` is `None` for a new run.
@@ -56,6 +88,24 @@ pub fn decisions(before: Option<&Run>, after: &Run) -> Vec<Decision> {
         valid.filter_map(|stage| last(*stage)).collect()
     };
 
+    if let Some(before) = before.filter(|run| run.process().base != after.process().base) {
+        let known = |run: &Run| {
+            let process = run.process();
+            json!({ "base": process.base, "snapshot": process.snapshot,
+                    "candidate": run.candidate().map(|c| &c.commit) })
+        };
+        let stale = Stage::ORDER.into_iter().filter_map(|stage| {
+            let now = after.validity(stage);
+            let lost = before.validity(stage) == Validity::Valid && now != Validity::Valid;
+            lost.then(|| (stage.name(), json!(now)))
+        });
+        let reason = json!({
+            "from": known(before),
+            "process": changed(before.process(), after.process()),
+            "stale": stale.collect::<serde_json::Map<_, _>>(),
+        });
+        add(Kind::Refresh, known(after), reason, Vec::new());
+    }
     let ended = before
         .and_then(Run::under_way)
         .filter(|_| after.under_way().is_none());

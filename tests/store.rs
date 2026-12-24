@@ -696,17 +696,14 @@ fn snapshot_and_history_never_change() {
 fn base_change_records_the_new_snapshot() {
     let mut sim = stored();
     let before = sim.run.process().snapshot.clone();
-    sim.moves.push_back(true);
-    while !matches!(sim.run.next(), Next::Refresh { .. }) {
-        sim.step();
-    }
+    sim.until_refresh();
     let changed = files(&Limits::default(), true, "Review.");
     let changed = processfile::config::Snapshot::resolve(&changed).unwrap();
     let process = changed.process("base 2", environment()).unwrap();
     let event = Event::Refreshed {
         evidence: sim.run.evidence_id(),
         process: Box::new(process),
-        candidate: candidate("refreshed"),
+        outcome: Refresh::Merged(candidate("refreshed")),
     };
     let unsaved = send(&mut sim, "too early", event.clone());
     assert!(matches!(unsaved, Err(Error::NoSuchSnapshot(_))));
@@ -861,6 +858,11 @@ fn stored_form_does_not_change_unnoticed() {
             arbitrate(vec![(1, Conclusion::Uncertain, Choice::Proceed)]),
         )
         .returns(Merge, StageResult::Merge(MergeResult::Unknown));
+    sim.moves.push_back(true);
+    sim.refreshes.push_back(Refreshing::Fails);
+    sim.refreshes.push_back(Refreshing::Conflicts);
+    sim.drive();
+    sim.resume().unwrap();
     sim.drive();
     sim.resume().unwrap();
     sim.drive();

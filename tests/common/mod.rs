@@ -246,6 +246,7 @@ fn output(before: &Run, work: &Work, result: Option<StageResult>, sent: u32) -> 
         summary: None,
         executions: Vec::new(),
         kept: BTreeMap::new(),
+        given_up: Vec::new(),
         recovered: Vec::new(),
         merge: None,
     }
@@ -387,11 +388,25 @@ pub fn finished(attempt: u32, end: End) -> Event {
     }
 }
 
+/// How the next refresh goes.
+#[derive(Clone, Copy)]
+pub enum Refreshing {
+    /// Git merges the new base, and the target has changed the process like this.
+    Merges(fn(&mut Process)),
+    Conflicts,
+    /// The run cannot continue on the target.
+    Fails,
+    /// The target is at the base again.
+    Returns,
+}
+
 pub struct Sim {
     pub run: Run,
     pub script: BTreeMap<Stage, VecDeque<(End, BTreeSet<Flag>)>>,
     /// Answers for successive target reads; `false` when empty.
     pub moves: VecDeque<bool>,
+    /// What changes with successive refreshes; nothing but the base, and without conflicts, when empty.
+    pub refreshes: VecDeque<Refreshing>,
     /// What successive checks of an unclear merge find.
     pub found: VecDeque<MergeFound>,
     pub trace: Vec<Stage>,
@@ -410,6 +425,7 @@ impl Sim {
             run: Run::new("run", "task", process),
             script: BTreeMap::new(),
             moves: VecDeque::new(),
+            refreshes: VecDeque::new(),
             found: VecDeque::new(),
             trace: Vec::new(),
             mirror: None,
@@ -508,9 +524,20 @@ impl Sim {
                 moved: self.moves.pop_front().unwrap_or(false),
             },
             Next::Refresh { evidence } => {
+                let going = self.refreshes.pop_front();
+                let problem = match going {
+                    Some(Refreshing::Fails) => Some(Some("it is unusable".into())),
+                    Some(Refreshing::Returns) => Some(None),
+                    _ => None,
+                };
+                if let Some(problem) = problem {
+                    let event = Event::NotRefreshed { evidence, problem };
+                    self.apply(event).unwrap();
+                    return true;
+                }
                 self.commits += 1;
                 let base = format!("base {}", self.commits);
-                let process = match &self.mirror {
+                let mut process = match &self.mirror {
                     Some(mirror) => {
                         let id = &self.run.process().snapshot;
                         let snapshot = mirror.store.snapshot(id).unwrap();
@@ -518,14 +545,20 @@ impl Sim {
                     }
                     None => process(&base),
                 };
-                let candidate = Candidate {
-                    commit: format!("commit {}", self.commits),
-                    ..self.run.candidate().unwrap().clone()
+                if let Some(Refreshing::Merges(change)) = going {
+                    change(&mut process);
+                }
+                let outcome = match going {
+                    Some(Refreshing::Conflicts) => Refresh::Conflicts(["file".into()].into()),
+                    _ => Refresh::Merged(Candidate {
+                        commit: format!("commit {}", self.commits),
+                        ..self.run.candidate().unwrap().clone()
+                    }),
                 };
                 Event::Refreshed {
                     evidence,
                     process: Box::new(process),
-                    candidate,
+                    outcome,
                 }
             }
             Next::CheckMerge { attempt } => Event::MergeChecked {
@@ -571,6 +604,15 @@ impl Sim {
             }
             assert!(self.step(), "never reached {stage:?}");
         }
+    }
+
+    /// Works until the run has to refresh, because the target moves.
+    pub fn until_refresh(&mut self) {
+        self.moves.push_back(true);
+        while !matches!(self.run.next(), Next::Refresh { .. }) {
+            assert!(self.step(), "never refreshed");
+        }
+        self.trace.clear();
     }
 
     /// Works until this stage is under way.

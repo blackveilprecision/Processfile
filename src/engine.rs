@@ -31,7 +31,7 @@ pub enum Input {
 
 /// The version of the decision rules. Raise it with every change that could make recorded events lead to other decisions,
 /// so that a run is only replayed by the rules that it was decided by.
-pub const RULES: u32 = 5;
+pub const RULES: u32 = 6;
 
 pub type Inputs = BTreeMap<Input, Digest>;
 
@@ -180,6 +180,12 @@ pub enum Cause {
     ReplacementLost(Vec<String>),
     /// Reconciliation failed, so the plan needs a different approach.
     Alternative,
+    /// Git could not merge the new base into the candidate by itself, because of these files. The next candidate has to
+    /// contain both.
+    BaseConflict {
+        base: String,
+        paths: BTreeSet<String>,
+    },
     Person(String),
 }
 
@@ -334,7 +340,8 @@ pub enum Next {
     Await(Work),
     /// Read the target branch and report `Event::TargetRead`.
     ReadTarget { evidence: Digest },
-    /// Merge the latest target into the candidate, resolving conflicts, and report `Event::Refreshed`.
+    /// Resolve the process of the latest target, merge that into the candidate, and report `Event::Refreshed` or
+    /// `Event::NotRefreshed`.
     Refresh { evidence: Digest },
     /// Find out whether this merge attempt changed the target and report `Event::MergeChecked`.
     CheckMerge { attempt: u32 },
@@ -374,7 +381,12 @@ pub enum Event {
     Refreshed {
         evidence: Digest,
         process: Box<Process>,
-        candidate: Candidate,
+        outcome: Refresh,
+    },
+    /// The base stays what it was, because of this problem of the target, or because the target is there again.
+    NotRefreshed {
+        evidence: Digest,
+        problem: Option<String>,
     },
     MergeChecked {
         attempt: u32,
@@ -389,6 +401,14 @@ pub enum Event {
         at: DecisionPoint,
         action: Action,
     },
+}
+
+/// What came of merging a new base into the candidate.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Refresh {
+    Merged(Candidate),
+    /// The candidate is still the earlier one, and these files need an implementer.
+    Conflicts(BTreeSet<String>),
 }
 
 /// What a person saw when they gave a command. The command is accepted for exactly this and nothing else: not for another
@@ -802,16 +822,31 @@ impl Run {
             Event::Refreshed {
                 evidence,
                 process,
-                candidate,
+                outcome,
             } => {
                 self.expect(&evidence, |evidence| Next::Refresh { evidence })?;
                 self.process = *process;
-                self.candidate = Some(candidate);
+                match outcome {
+                    Refresh::Merged(candidate) => self.candidate = Some(candidate),
+                    Refresh::Conflicts(paths) => {
+                        let base = self.process.base.clone();
+                        self.request(Stage::Implement, Cause::BaseConflict { base, paths });
+                    }
+                }
                 self.target_moved = false;
                 self.alternative = false;
                 self.counters.refreshes += 1;
                 self.counters.refreshes_in_a_row += 1;
                 self.new_plan_dispute();
+            }
+            Event::NotRefreshed { evidence, problem } => {
+                self.expect(&evidence, |evidence| Next::Refresh { evidence })?;
+                match (problem, self.first_unmet()) {
+                    (Some(problem), Some(stage)) => {
+                        self.pause(stage, PauseReason::Blocked(problem));
+                    }
+                    _ => self.target_moved = false,
+                }
             }
             Event::MergeChecked { attempt, found } => self.merge_checked(attempt, found)?,
             Event::Resumed { at } => {
@@ -1073,7 +1108,7 @@ impl Run {
 
     /// What a review leaves open, or contradicts itself in.
     fn gap(&self, review: &Review) -> Option<&'static str> {
-        let mut items = self.items_to_assess();
+        let mut items = self.items_to_assess().chain(self.items_gone());
         if items.any(|item| !review.assessments.contains_key(item)) {
             return Some("a changed test or shared file was not assessed");
         }
@@ -1685,7 +1720,7 @@ impl Run {
             Cause::ChecksFailed { stage, .. } | Cause::ChecksWithoutResult(stage) => &[*stage],
             Cause::Findings => &[Stage::Verdict],
             Cause::ReplacementLost(_) => &[Stage::Test, Stage::PreMerge],
-            Cause::Person(_) => &[],
+            Cause::Person(_) | Cause::BaseConflict { .. } => &[],
         };
         let evidence = self
             .evidence
@@ -1956,6 +1991,18 @@ impl Run {
             .flat_map(|candidate| &candidate.inventory)
             .filter(move |(item, digest)| !carries_over(item, digest))
             .map(|(item, _)| item)
+    }
+
+    /// What the last review saw changed, and what is the same as in the base since the base moved. The target may contain the
+    /// same change now, or it was lost when conflicts were resolved.
+    fn items_gone(&self) -> impl Iterator<Item = &String> {
+        let last = self.reviewed.iter();
+        let last = last.filter(|reviewed| reviewed.base != self.process.base);
+        last.flat_map(|reviewed| reviewed.inventory.keys())
+            .filter(|item| {
+                let candidate = self.candidate.as_ref();
+                candidate.is_none_or(|c| !c.inventory.contains_key(*item))
+            })
     }
 
     /// The questions a finding poses: its content, how serious it is, and whatever reopened it. Other words alone do not

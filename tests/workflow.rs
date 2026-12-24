@@ -533,6 +533,41 @@ fn alternative_plan_can_succeed_and_uses_the_replan_allowance() {
 }
 
 #[test]
+fn new_base_begins_a_new_plan_dispute() {
+    // All corrections of the plan were used up before.
+    let mut sim = Sim::new();
+    let rejected = objection(ObjectionKind::Preference);
+    sim.returns(CheckPlan, rejected.clone());
+    sim.returns(CheckPlan, rejected.clone());
+    sim.until_refresh();
+    sim.returns(CheckPlan, rejected.clone());
+    sim.returns(CheckPlan, rejected);
+    let corrected = [CheckPlan, Plan, CheckPlan, Plan, CheckPlan, Implement];
+    assert_eq!(sim.drive()[..6], corrected);
+
+    // So was the alternative, which has led back to the plan that is implemented already.
+    let mut sim = endless_dispute(Limits {
+        replans: 5,
+        ..Limits::default()
+    });
+    let dispute = std::mem::take(&mut sim.script);
+    sim.returns(Plan, plan("p"));
+    sim.returns(Implement, needing_approval("c"));
+    sim.drive();
+    sim.decide(Action::Replan("simpler".into())).unwrap();
+    sim.script = dispute.clone();
+    while alternatives(&sim.run) == 0 {
+        assert!(sim.step(), "no alternative was asked for");
+    }
+    sim.script.clear();
+    sim.returns(Plan, plan("p"));
+    sim.until_refresh();
+    sim.script = dispute;
+    sim.drive();
+    assert_eq!(alternatives(&sim.run), 2);
+}
+
+#[test]
 fn missing_information_waits_only_if_the_checker_or_arbiter_agrees() {
     let blocked = |content: &str| {
         StageResult::Plan(processfile::model::Plan {
@@ -812,6 +847,234 @@ fn base_that_never_stands_still_stops_at_the_refresh_limit() {
     sim.drive();
     assert_eq!(sim.wait(), &Wait::Limit(Limit::Refreshes));
     assert_eq!(sim.run.counters().refreshes, 2);
+}
+
+#[test]
+fn conflict_with_the_base_is_resolved_by_an_implementer_after_the_plan_was_checked() {
+    let mut sim = Sim::new();
+    sim.until_refresh();
+    let earlier = sim.run.candidate().cloned();
+    sim.refreshes.push_back(Refreshing::Conflicts);
+    // Until then, the candidate is the earlier one, and nothing about it is valid any more.
+    let work = sim.until(Implement);
+    assert_eq!(sim.trace, [CheckPlan]);
+    assert_eq!(sim.run.candidate().cloned(), earlier);
+    assert_eq!(sim.run.validity(Implement), Validity::Superseded(1));
+    assert!(matches!(sim.run.validity(Test), Validity::Stale(_)));
+    assert_eq!(work.answers, 1);
+    let cause = &sim.run.requests()[0].cause;
+    let base = sim.run.process().base.clone();
+    let paths = ["file".to_string()].into();
+    assert_eq!(cause, &Cause::BaseConflict { base, paths });
+    // The whole change is reviewed again.
+    assert_eq!(sim.until(Review).since, None);
+    assert_eq!(sim.drive()[1..], [Implement, Test, Review, PreMerge, Merge]);
+
+    // If the plan does not fit the new base, nobody resolves conflicts for the old one.
+    let mut sim = Sim::new();
+    sim.until_refresh();
+    sim.refreshes.push_back(Refreshing::Conflicts);
+    sim.returns(CheckPlan, objections());
+    assert_eq!(
+        sim.drive(),
+        [
+            CheckPlan, Plan, CheckPlan, Implement, Test, Review, PreMerge, Merge
+        ]
+    );
+}
+
+fn objections() -> StageResult {
+    StageResult::CheckPlan(vec![Objection {
+        kind: ObjectionKind::WrongFact,
+        summary: "the base has changed this".into(),
+    }])
+}
+
+#[test]
+fn plan_that_does_not_fit_the_new_base_is_made_again() {
+    let mut sim = Sim::new();
+    sim.until_refresh();
+    sim.returns(CheckPlan, objections());
+    assert_eq!(
+        sim.drive(),
+        [
+            CheckPlan, Plan, CheckPlan, Implement, Test, Review, PreMerge, Merge
+        ]
+    );
+}
+
+#[test]
+fn run_waits_until_it_can_continue_on_the_target() {
+    let mut sim = Sim::new();
+    sim.until_refresh();
+    for _ in 0..5 {
+        sim.refreshes.push_back(Refreshing::Fails);
+    }
+    let before = sim.run.process().clone();
+    sim.drive();
+    for _ in 0..4 {
+        let reason = PauseReason::Blocked("it is unusable".into());
+        let stage = PreMerge;
+        assert_eq!(sim.run.status(), &Status::Paused { stage, reason });
+        assert_eq!(sim.run.process(), &before);
+        sim.resume().unwrap();
+        assert!(matches!(sim.run.next(), Next::Refresh { .. }));
+        assert_eq!(sim.drive(), []);
+    }
+    assert_eq!(sim.run.counters().refreshes, 0);
+    sim.resume().unwrap();
+    sim.drive();
+    assert_eq!(sim.run.status(), &Status::Completed);
+    assert_eq!(sim.run.counters().refreshes, 1);
+}
+
+#[test]
+fn target_that_is_at_the_base_again_needs_no_refresh_and_no_new_approval() {
+    let mut sim = Sim::new();
+    sim.returns(Implement, needing_approval("c"));
+    sim.drive();
+    sim.returns(Merge, StageResult::Merge(MergeResult::TargetMoved));
+    sim.refreshes.push_back(Refreshing::Returns);
+    sim.decide(Action::Approve).unwrap();
+    assert_eq!(sim.drive(), [Merge, Merge]);
+    assert_eq!(sim.run.counters().refreshes, 0);
+}
+
+/// A run at the moment at which it has to refresh, although a person has approved it.
+fn approved_too_late() -> Sim {
+    let mut sim = Sim::new();
+    sim.flags(Implement, done(needing_approval("c")), [Flag::DataLoss]);
+    sim.returns(Review, review(vec![finding("f")], vec![]))
+        .returns(Challenge, challenge(vec![(1, Conclusion::Refuted)]));
+    sim.drive();
+    sim.returns(Merge, StageResult::Merge(MergeResult::TargetMoved));
+    sim.decide(Action::Approve).unwrap();
+    sim.until(Merge);
+    sim.step();
+    sim.trace.clear();
+    assert!(matches!(sim.run.next(), Next::Refresh { .. }));
+    sim
+}
+
+#[test]
+fn change_of_the_process_makes_stale_what_depends_on_it() {
+    type Change = fn(&mut Process);
+    let base = vec![Input::Base, Input::Candidate];
+    let with = |more: Input| [base.clone(), vec![more]].concat();
+    let cases: [(Change, &[&str], Stage, Vec<Input>); 7] = [
+        (|_| {}, &[], Test, base.clone()),
+        (
+            |p| p.reviewer = Digest::of("other"),
+            &["reviewer"],
+            Review,
+            with(Input::Definition),
+        ),
+        (
+            |p| p.approval_policy = Digest::of("other"),
+            &["approval_policy"],
+            Approve,
+            [base.clone(), vec![Input::Policy]].concat(),
+        ),
+        (
+            |p| p.checks.get_mut("unit").unwrap().definition = Digest::of("other"),
+            &["checks.unit"],
+            Test,
+            with(Input::Checks),
+        ),
+        (
+            |p| p.plan_checker = Digest::of("other"),
+            &["plan_checker"],
+            CheckPlan,
+            vec![Input::Base, Input::Definition],
+        ),
+        (
+            |p| p.challenger = Digest::of("other"),
+            &["challenger"],
+            Challenge,
+            vec![Input::Candidate, Input::Definition],
+        ),
+        (|p| p.limits.replans = 7, &["limits"], Test, base.clone()),
+    ];
+    for (change, changed, stage, expected) in cases {
+        let mut sim = approved_too_late();
+        let before = sim.run.clone();
+        sim.refreshes.push_back(Refreshing::Merges(change));
+        sim.step();
+        let Validity::Stale(mut inputs) = sim.run.validity(stage) else {
+            panic!("{changed:?}: {stage:?} is {:?}", sim.run.validity(stage));
+        };
+        inputs.sort();
+        let mut expected = expected.clone();
+        expected.sort();
+        assert_eq!(inputs, expected, "{changed:?}");
+        // Neither the plan nor the implementation depends on any of this.
+        for stage in [Plan, Implement] {
+            assert_eq!(sim.run.validity(stage), Validity::Valid);
+        }
+        // The record says so too, and names both versions.
+        let decisions = processfile::provenance::decisions(Some(&before), &sim.run);
+        let refresh = &decisions[0];
+        assert_eq!(refresh.kind, processfile::provenance::Kind::Refresh);
+        assert_eq!(refresh.outcome["base"], sim.run.process().base.as_str());
+        let reason = &refresh.reason;
+        assert_eq!(reason["from"]["base"], before.process().base.as_str());
+        assert_eq!(reason["process"], serde_json::json!(changed));
+        let stale = reason["stale"].as_object().unwrap();
+        assert!(stale.contains_key(&stage.name()), "{stale:?}");
+        assert!(!stale.contains_key("plan") && !stale.contains_key("implement"));
+        // The run goes on with the first obligation that is affected.
+        assert_eq!(sim.drive(), [CheckPlan, Test, Review, PreMerge]);
+    }
+}
+
+#[test]
+fn what_was_found_and_decided_outlasts_the_base() {
+    for conflicts in [false, true] {
+        let mut sim = approved_too_late();
+        let old_approval = sim.decision(Action::Approve);
+        let before = sim.run.clone();
+        if conflicts {
+            sim.refreshes.push_back(Refreshing::Conflicts);
+        }
+        sim.step();
+        assert_eq!(sim.run.findings(), before.findings());
+        assert_eq!(sim.run.evidence(), before.evidence());
+        assert_eq!(sim.run.decisions(), before.decisions());
+        // A review that says nothing about the settled finding is no answer.
+        sim.returns(Review, review(vec![], vec![]));
+        sim.drive();
+        assert_eq!(sim.run.failures().len(), 1);
+        // The flag still needs a person, and what the person approved was something else.
+        let Wait::Approval(reasons) = sim.wait() else {
+            panic!("{:?}", sim.run.status());
+        };
+        assert!(reasons.contains(&ApprovalReason::Flag(Flag::DataLoss)));
+        refused(&mut sim, old_approval, Refused::Stale);
+        sim.decide(Action::Approve).unwrap();
+        assert_eq!(sim.drive(), [Merge]);
+    }
+}
+
+#[test]
+fn refresh_is_refused_if_a_person_has_decided_something_meanwhile() {
+    let mut sim = approved_too_late();
+    let evidence = sim.run.evidence_id();
+    sim.decide(Action::Fix("rename it".into())).unwrap();
+    let late = |evidence| Event::Refreshed {
+        evidence,
+        process: Box::new(process("other")),
+        outcome: Refresh::Merged(candidate("other")),
+    };
+    refused(&mut sim, late(evidence.clone()), Refused::Stale);
+    let problem = Some("it is unusable".into());
+    let cannot = Event::NotRefreshed { evidence, problem };
+    refused(&mut sim, cannot, Refused::Stale);
+    // What the person asked for comes first. The base is refreshed once, for its result.
+    assert_eq!(
+        sim.drive(),
+        [Implement, Test, Review, CheckPlan, Test, Review, PreMerge]
+    );
+    assert_eq!(sim.run.counters().refreshes, 1);
 }
 
 fn merged() -> End {
@@ -1094,7 +1357,7 @@ fn late_observations_are_refused() {
     let unasked = Event::Refreshed {
         evidence: sim.run.evidence_id(),
         process: Box::new(process("other")),
-        candidate: candidate("other"),
+        outcome: Refresh::Merged(candidate("other")),
     };
     refused(&mut sim, unasked, Refused::NotApplicable);
 }
