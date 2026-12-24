@@ -7,7 +7,7 @@ use processfile::store::Store;
 use serde_json::Value;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -207,6 +207,8 @@ fn agent_that_finished_without_the_engine_is_collected() {
         project.status(&run)["under_way"]["outside"] == "AwaitingOutcome"
     });
     assert_eq!(project.cli(&["resume", &run]).code, 0);
+    // Taking it up again is no retry.
+    assert_eq!(project.status(&run)["counters"]["interruptions"], 0);
     assert_launched_once(&project);
     assert_merged_once(&project, &old);
 }
@@ -256,6 +258,178 @@ fn survivors_of_a_lost_supervisor_are_stopped_and_their_commit_is_continued() {
     }
 }
 
+/// An implementer that starts a process in its own group just before it ends, long after its supervisor was killed. The
+/// process writes into the workspace once `go` exists. Returns the project, the first commit and the run.
+fn left_behind() -> (Project, String, String) {
+    let late = "touch \"$PROCESSFILE_HOME/../waits\"; sleep 4\n\
+         (until [ -e \"$PROCESSFILE_HOME/../go\" ]; do sleep 0.05; done; echo late > late.txt) &";
+    let first = format!("implement:\n  - - run: {late:?}\n    - exit: 1\n");
+    let project = counted(&AUTOMATIC.replace("implement:\n", &first));
+    let old = project.main();
+    let (engine, run) = until_waiting(&project);
+    let (supervisor, group) = launched(&project, &run, "3/implementer");
+    kill(engine);
+    signal(&supervisor.to_string());
+    let leader = || Command::new("ps").args(["-p", &group.to_string()]).output();
+    until("the end of the command", || {
+        !leader().unwrap().status.success()
+    });
+    assert!(exists(group), "its child is still there");
+    (project, old, run)
+}
+
+#[test]
+fn workspace_with_a_process_that_nobody_can_identify_is_not_used() {
+    let (project, old, run) = left_behind();
+    let (_, group) = launched(&project, &run, "3/implementer");
+    let work = project.home().join("runs").join(&run).join("work");
+    let result = project.cli(&["resume", &run]);
+    assert_eq!(result.code, 10, "{}", result.text);
+    // It says what a person can do, now and later, and nothing was stopped, started or removed.
+    for text in [result.text, project.status(&run)["reason"].to_string()] {
+        assert!(text.contains(&format!("process group {group}")), "{text}");
+        assert!(text.contains("--ignore-group"), "{text}");
+    }
+    assert!(exists(group));
+    assert_eq!(project.status(&run)["under_way"]["attempt"], 3);
+    assert!(ends(&project, &run, 3).is_empty());
+    // Not even for a run that is cancelled.
+    project.decide(&run, "cancel", 12);
+    assert!(work.exists());
+    // Other runs do not have to wait for that. This one has nothing to do with the first.
+    let script = project.read(".processfile/mock.yaml");
+    let (start, rest) = script.split_once("implement:\n").unwrap();
+    let rest = &rest[rest.find("  - - run: sh note.sh implement").unwrap()..];
+    let rest = &rest[rest[5..].find("  - - ").unwrap() + 5..];
+    project.write(
+        ".processfile/mock.yaml",
+        &format!("{start}implement:\n{rest}"),
+    );
+    let base = project.commit("Without it");
+    fs::remove_file(project.path("../launches")).unwrap();
+    project.run(0);
+    assert_eq!(project.git(&["rev-parse", "main^1"]), base);
+    // Once it has ended, what it wrote is not lost.
+    let_go(&project);
+    until("the end of the process", || !exists(group));
+    assert_eq!(project.cli(&["resume", &run]).code, 12);
+    assert!(!work.exists());
+    let files = format!("refs/processfile/{run}/kept/final-files:late.txt");
+    assert_eq!(project.clone(&["show", &files]), "late");
+    assert_ne!(base, old);
+}
+
+#[test]
+fn next_attempt_begins_after_the_last_process_of_the_one_before() {
+    // It ends while the program still looks.
+    let (project, old, run) = left_behind();
+    let resumed = project.start(&["resume", &run]);
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(project.status(&run)["under_way"]["attempt"], 3);
+    let_go(&project);
+    let (code, text) = finish(resumed);
+    assert_eq!(code, Some(11), "{text}");
+    // The next attempt found what it had left, which nobody has expected.
+    project.decide(&run, "approve", 0);
+    assert_merged_once(&project, &old);
+    let late = project.git(&["show", "main:late.txt"]);
+    assert_eq!(late, "late");
+
+    // Or a person says that it is none of ours.
+    let (project, _, run) = left_behind();
+    let (_, group) = launched(&project, &run, "3/implementer");
+    assert_eq!(project.cli(&["resume", &run]).code, 10);
+    let other = project.cli(&["resume", &run, "--ignore-group", "1"]);
+    assert_eq!(other.code, 10, "{}", other.text);
+    let ignored = ["resume", &run, "--ignore-group", &group.to_string()];
+    let result = project.cli(&ignored);
+    assert_eq!(result.code, 0, "{}", result.text);
+    assert!(exists(group), "it is not stopped");
+    assert!(recovered(&ends(&project, &run, 3)[0]).contains("a person"));
+    let_go(&project);
+}
+
+#[test]
+fn process_group_that_only_has_the_same_number_is_not_stopped() {
+    let project = waiting(counted);
+    let old = project.main();
+    let (engine, run) = until_waiting(&project);
+    let (supervisor, group) = launched(&project, &run, "3/implementer");
+    kill(engine);
+    // All of the attempt is gone, and its number is given to somebody else at once.
+    signal(&supervisor.to_string());
+    signal(&format!("-{group}"));
+    // Not in the same second, which is as exactly as some systems know it.
+    thread::sleep(Duration::from_secs(1));
+    let mut stranger = Command::new("sleep");
+    let mut stranger = stranger.arg("60").process_group(0).spawn().unwrap();
+    let place = attempts(&project, &run).join("3/implementer/child");
+    let mut child: Value = serde_json::from_slice(&fs::read(&place).unwrap()).unwrap();
+    child["group"] = stranger.id().into();
+    fs::write(&place, child.to_string()).unwrap();
+    let result = project.cli(&["resume", &run]);
+    let alive = stranger.try_wait().unwrap().is_none();
+    let _ = stranger.kill();
+    stranger.wait().unwrap();
+    assert!(alive, "a stranger was killed");
+    assert_eq!(result.code, 10, "{}", result.text);
+    // After a restart of the computer, no process can be one of ours.
+    let mut stranger = Command::new("sleep");
+    let mut stranger = stranger.arg("60").process_group(0).spawn().unwrap();
+    child["group"] = stranger.id().into();
+    child["boot"] = "earlier".into();
+    fs::write(&place, child.to_string()).unwrap();
+    let_go(&project);
+    let script_ends = project.cli(&["resume", &run]);
+    assert!(stranger.try_wait().unwrap().is_none());
+    stranger.kill().unwrap();
+    stranger.wait().unwrap();
+    // The script has no second turn for the implementer, but it was asked for one.
+    assert_eq!(script_ends.code, 10, "{}", script_ends.text);
+    assert!(recovered(&ends(&project, &run, 3)[0]).contains("restarted"));
+    assert_eq!(project.main(), old);
+}
+
+/// A command counts as ended when nothing of it is left, however it ended.
+#[test]
+fn process_that_cannot_be_stopped_keeps_the_workspace_occupied() {
+    for (command, timeout) in [("true", "1m"), ("sleep 30", "1s")] {
+        let project = counted(AUTOMATIC);
+        // One process of the check is still listed after it was killed, as if it hung in the kernel.
+        let stuck = project.path("../stuck");
+        let check = format!(
+            "sh test.sh && {{ [ -e '{0}' ] || {{ ps -o pgid= -p $$ > '{0}'; {command}; }}; }}",
+            stuck.display()
+        );
+        project.write("stuck.sh", &check);
+        project.replace("Processfile.yaml", "sh test.sh", "sh stuck.sh");
+        let limit = format!("required: true, timeout: {timeout}");
+        project.replace("Processfile.yaml", "required: true, timeout: 1m", &limit);
+        let old = project.commit("Stuck");
+        let place = project.path("../bin");
+        fs::create_dir(&place).unwrap();
+        let find = Command::new("sh").args(["-c", "command -v ps"]).output();
+        let ps = String::from_utf8(find.unwrap().stdout).unwrap();
+        let slow = format!(
+            "#!/bin/sh\n{} \"$@\"\ncase \"$*\" in *stat*) [ ! -s '{1}' ] || echo \"$(cat '{1}') D\";; esac\n",
+            ps.trim(),
+            stuck.display()
+        );
+        fs::write(place.join("ps"), slow).unwrap();
+        fs::set_permissions(place.join("ps"), fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", place.display(), std::env::var("PATH").unwrap());
+        let result = project.cli_with(&RUN, &[("PATH", &path)]);
+        assert_eq!(result.code, 10, "{command}: {}", result.text);
+        let run = project.latest().unwrap();
+        assert!(ends(&project, &run, 4).is_empty());
+        assert_eq!(project.main(), old);
+        // Then it is gone.
+        fs::write(&stuck, "").unwrap();
+        assert_eq!(project.cli(&["resume", &run]).code, 0);
+        assert_merged_once(&project, &old);
+    }
+}
+
 #[test]
 fn owner_that_was_replaced_cannot_do_anything_any_more() {
     let project = waiting(counted);
@@ -280,28 +454,40 @@ fn owner_that_was_replaced_cannot_do_anything_any_more() {
     assert_merged_once(&project, &old);
 }
 
-#[test]
-fn run_stays_occupied_until_the_last_git_command_of_its_owner_has_ended() {
-    let project = counted(AUTOMATIC);
-    let old = project.main();
-    // A `git` that is slow at one place.
+/// Starts a run in which this happens before a `git` command with these arguments. `$real` is the usual `git`.
+fn with_own_git(project: &Project, arguments: &str, before: &str) -> Child {
     let find = Command::new("sh").args(["-c", "command -v git"]).output();
     let git = String::from_utf8(find.unwrap().stdout).unwrap();
     let place = project.path("../bin");
     fs::create_dir(&place).unwrap();
-    let slow = format!(
-        "#!/bin/sh\ncase \"$*\" in *'worktree add'*)\n\
-         touch '{0}/waits'; until [ -e '{0}/go' ]; do sleep 0.05; done;;\nesac\nexec {1} \"$@\"\n",
-        project.path("..").display(),
+    let own = format!(
+        "#!/bin/sh\nreal='{}'\ncase \"$*\" in *'{arguments}'*)\n{before};;\nesac\nexec \"$real\" \"$@\"\n",
         git.trim()
     );
-    fs::write(place.join("git"), slow).unwrap();
+    fs::write(place.join("git"), own).unwrap();
     fs::set_permissions(place.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
     let path = std::env::var("PATH").unwrap();
     let mut engine = project.command(&RUN);
     engine.env("PATH", format!("{}:{path}", place.display()));
-    let engine = engine.stdout(Stdio::null()).spawn().unwrap();
+    engine.stdout(Stdio::null()).spawn().unwrap()
+}
+
+/// Starts a run with a `git` that waits for `go` before a command with these arguments, and returns when it does.
+fn with_slow_git(project: &Project, arguments: &str) -> Child {
+    let wait = format!(
+        "touch '{0}/waits'; until [ -e '{0}/go' ]; do sleep 0.05; done",
+        project.path("..").display()
+    );
+    let engine = with_own_git(project, arguments, &wait);
     until("git", || project.path("../waits").exists());
+    engine
+}
+
+#[test]
+fn run_stays_occupied_until_the_last_git_command_of_its_owner_has_ended() {
+    let project = counted(AUTOMATIC);
+    let old = project.main();
+    let engine = with_slow_git(&project, "worktree add");
     kill(engine);
     let run = project.latest().unwrap();
     let result = project.cli(&["resume", &run]);

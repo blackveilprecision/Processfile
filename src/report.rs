@@ -76,12 +76,16 @@ fn other_rules(history: &[Recorded]) -> Option<u32> {
     (rules != processfile::engine::RULES).then_some(rules)
 }
 
-/// The state in a word, the reason, and what the outside knows about work under way.
-fn state(run: &Run) -> (&'static str, String) {
+/// The state in a word, and the reason, for example why nobody can go on with it.
+fn state(run: &Run, home: &Path, busy: bool) -> (&'static str, String) {
+    let occupied = || {
+        let occupied = (!busy).then(|| executor::occupied(home, run)).flatten();
+        occupied.map_or_else(String::new, |occupied| occupied.to_string())
+    };
     match run.status() {
-        Status::Running => ("running", String::new()),
+        Status::Running => ("running", occupied()),
         Status::Completed => ("completed", String::new()),
-        Status::Stopped => ("stopped", String::new()),
+        Status::Stopped => ("stopped", occupied()),
         Status::Paused { stage, reason } => {
             let reason = match reason {
                 PauseReason::Blocked(reason) => reason.clone(),
@@ -162,7 +166,7 @@ fn facts(store: &Store, home: &Path, run: &Run) -> Result<Facts, Failure> {
 
 pub fn status_json(store: &Store, home: &Path, run: &Run) -> Result<Value, Failure> {
     let facts = facts(store, home, run)?;
-    let (state, reason) = state(run);
+    let (state, reason) = state(run, home, facts.busy);
     let next = match run.next() {
         Next::Run(work) => Some(work.stage.name()),
         _ => None,
@@ -199,7 +203,7 @@ pub fn status_json(store: &Store, home: &Path, run: &Run) -> Result<Value, Failu
 
 pub fn status(store: &Store, home: &Path, run: &Run) -> Result<(), Failure> {
     let facts = facts(store, home, run)?;
-    let (state, reason) = state(run);
+    let (state, reason) = state(run, home, facts.busy);
     println!("Run {}: {state}", run.id());
     if !reason.is_empty() {
         println!("  Reason:    {reason}");

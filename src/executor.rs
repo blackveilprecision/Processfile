@@ -17,7 +17,7 @@ use crate::merge;
 use crate::model::{CheckStatus, Digest, Stage};
 use crate::runtime;
 use crate::store::{Delivery, Entry, Store};
-use crate::supervisor::{self, Outcome, Progress, Standing, write_whole};
+use crate::supervisor::{self, Occupied, Outcome, Progress, Standing, write_whole};
 use crate::workspace::{Refusal, Workspace, clone_directory};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -114,6 +114,14 @@ pub fn outside(home: &Path, run: &Run) -> Option<Outside> {
     })
 }
 
+/// What keeps an attempt that nobody works on from being settled, if there is anything.
+pub fn occupied(home: &Path, run: &Run) -> Option<Occupied> {
+    let work = run.under_way()?;
+    let directory = attempt_directory(home, run.id(), work.attempt);
+    let mut entries = fs::read_dir(directory).ok()?.flatten();
+    entries.find_map(|entry| supervisor::occupied(&entry.path()))
+}
+
 /// Why the executor returned.
 #[derive(Debug)]
 pub enum Stop {
@@ -121,6 +129,8 @@ pub enum Stop {
     Waiting,
     /// The next step belongs to a later milestone. Nothing was done.
     NotSupported(String),
+    /// Something of an earlier attempt may still be at work in the workspace.
+    Occupied(Occupied),
 }
 
 /// How one attempt went.
@@ -135,6 +145,8 @@ struct Executor<'a> {
     config: Config,
     run: Run,
     epoch: u32,
+    /// A process group that has nothing to do with the run, according to a person.
+    ignored: Option<u32>,
     /// The last event of the run that this process knows of, to give its own events new identifiers.
     sequence: u32,
     /// What had to be done for the current attempt because an earlier process was cut off.
@@ -148,13 +160,15 @@ struct Judged {
     execution: Option<Execution>,
 }
 
-/// Works on a run until there is nothing left to do. The caller holds the run.
+/// Works on a run until there is nothing left to do. The caller holds the run. A person can say that a process group has
+/// nothing to do with it.
 pub fn work(
     store: &mut Store,
     home: &Path,
     run: &str,
     report: &mut dyn FnMut(&str),
     hold: &Hold,
+    ignored: Option<u32>,
 ) -> Result<(Run, Stop), Failure> {
     let epoch = store.take_over(run)?;
     let (state, repository, sequence) = store.open_run(run)?;
@@ -189,10 +203,17 @@ pub fn work(
         config,
         run: state,
         epoch,
+        ignored,
         sequence,
         recovered: RefCell::default(),
     };
-    let stop = executor.drive(report)?;
+    let stop = executor.drive(report).or_else(|e| {
+        // The attempt is still under way, so the next process looks again.
+        e.downcast::<Occupied>().map(|e| Stop::Occupied(*e))
+    })?;
+    if matches!(stop, Stop::Occupied(_)) {
+        return Ok((executor.run, stop));
+    }
     if matches!(executor.run.status(), Status::Completed | Status::Stopped) {
         executor.clean_up(report);
     }
@@ -361,7 +382,14 @@ impl Executor<'_> {
             return Ok(None);
         }
         let mut recovered = self.recovered.borrow_mut();
-        supervisor::run(place, request, &|| self.standing(), &mut recovered).map(Some)
+        supervisor::run(
+            place,
+            request,
+            &|| self.standing(),
+            self.ignored,
+            &mut recovered,
+        )
+        .map(Some)
     }
 
     /// The commit that a stage is about. Plans are made for the base.

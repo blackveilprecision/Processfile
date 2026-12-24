@@ -7,9 +7,8 @@
 //! - `lock` is held by the supervisor as long as it lives.
 //! - `child` is created by the one supervisor that may start the command, or by an engine that rules out that one still
 //!   does. It then says which process group the command has.
-//! - `alive` is touched as long as the supervisor watches.
 //! - `stop` asks the supervisor to end the command.
-//! - `exit.json` is written last.
+//! - `exit.json` is written last, when nothing of the command is left.
 
 use crate::artifact::{Ending, Execution, Log};
 use crate::fault;
@@ -17,6 +16,7 @@ use crate::git::{Failure, without_redirections};
 use crate::model::Digest;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
+use std::fmt;
 use std::fs::{self, File, TryLockError};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::process::CommandExt;
@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 /// The hidden command of this program that supervises.
 pub const COMMAND: &str = "__supervise";
@@ -34,9 +34,9 @@ pub const LAUNCH: &str = "__launch";
 /// How much of a log is kept from its beginning, and as much again from its end.
 const LOG_PART: usize = 4 * 1024 * 1024;
 const TICK: Duration = Duration::from_millis(50);
-/// How often the supervisor shows that it is there.
-const BEAT: Duration = Duration::from_secs(1);
-/// How long to wait for what was killed.
+/// How often to ask whether the outcome is still wanted.
+const QUESTION: Duration = Duration::from_millis(250);
+/// How long to wait for processes that were killed, or that nobody can identify.
 const PATIENCE: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -75,7 +75,32 @@ struct Captured {
 struct Launched {
     supervisor: u32,
     group: u32,
+    /// When the first process of the group was started. Together with its number, that identifies it.
+    started: Option<String>,
+    /// Which start of the computer that was.
+    boot: Option<String>,
 }
+
+/// Something may still run that belongs to an execution, and cannot be stopped or identified.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Occupied {
+    pub group: u32,
+}
+
+impl fmt::Display for Occupied {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let group = self.group;
+        write!(
+            f,
+            "process group {group} still has processes. Either they cannot be stopped, or it cannot be shown that they \
+             belong to this attempt, and they were left alone. Until they have ended, the workspace is not used or \
+             removed. Look at them with `ps -A -o pgid,pid,lstart,command`. `resume` continues when they are gone, or \
+             with `--ignore-group {group}` if they have nothing to do with the run"
+        )
+    }
+}
+
+impl std::error::Error for Occupied {}
 
 /// What came of an execution.
 #[derive(Debug)]
@@ -124,12 +149,14 @@ pub fn progress(directory: &Path) -> Progress {
 /// Runs the command to its end, or waits for the end of what an earlier engine launched for it. A command is only ever
 /// launched once: by whoever creates its directory.
 ///
-/// A failure means that something may still run. `standing` is asked again and again, and its failure is passed on without
-/// touching the command.
+/// A failure means that something may still run, and `Occupied` that this is all that is known. `standing` is asked again and
+/// again, and its failure is passed on without touching the command. `ignored` is a process group that has nothing to do with
+/// the run, according to a person.
 pub fn run(
     directory: &Path,
     request: &Request,
     standing: &dyn Fn() -> Result<Standing, Failure>,
+    ignored: Option<u32>,
     recovered: &mut Vec<String>,
 ) -> Result<Outcome, Failure> {
     match fs::create_dir(directory) {
@@ -156,7 +183,7 @@ pub fn run(
         }
         Err(e) => return Err(e.into()),
     }
-    let exit = settle(directory, standing, recovered)?;
+    let exit = settle(directory, standing, ignored, recovered)?;
     fault::point("execution-ended");
     let log = |name: &str, captured: Captured| -> Result<Log, Failure> {
         let file = directory.join(name);
@@ -208,7 +235,7 @@ fn wait(
     let begin = Instant::now();
     let mut asked = begin;
     while !over()? {
-        if asked.elapsed() > BEAT / 4 {
+        if asked.elapsed() > QUESTION {
             if standing()? == Standing::Cancelled {
                 File::create(directory.join("stop"))?;
             }
@@ -223,6 +250,7 @@ fn wait(
 fn settle(
     directory: &Path,
     standing: &dyn Fn() -> Result<Standing, Failure>,
+    ignored: Option<u32>,
     recovered: &mut Vec<String>,
 ) -> Result<Exit, Failure> {
     let lock = File::create(directory.join("lock"))?;
@@ -241,7 +269,7 @@ fn settle(
     let exit = match File::create_new(directory.join("child")) {
         Ok(_) => Exit::NeverBegan,
         Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-            recovered.extend(stop_survivors(directory)?);
+            recovered.extend(stop_survivors(directory, ignored)?);
             Exit::Ended {
                 code: None,
                 ending: Ending::Unseen,
@@ -292,9 +320,10 @@ fn launch(directory: &Path, request: &Request, mut claim: File) -> Result<(Child
     let launched = Launched {
         supervisor: std::process::id(),
         group: child.id(),
+        started: started(child.id())?,
+        boot: boot(),
     };
     claim.write_all(&serde_json::to_vec(&launched)?)?;
-    fs::write(directory.join("alive"), "")?;
     fault::point("supervisor-recorded");
     let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
     let logs = [
@@ -332,7 +361,6 @@ fn watch(
     let begin = Instant::now();
     let limit = Duration::from_secs(request.seconds.into());
     let group = child.id();
-    let mut beat = begin;
     let (status, ending): (ExitStatus, _) = loop {
         if let Some(status) = child.try_wait()? {
             break (status, Ending::Exited);
@@ -342,19 +370,15 @@ fn watch(
         } else if begin.elapsed() >= limit {
             Ending::TimedOut
         } else {
-            if beat.elapsed() >= BEAT {
-                beat = Instant::now();
-                fs::write(directory.join("alive"), "")?;
-            }
             thread::sleep(pace(begin));
             continue;
         };
-        kill(group);
+        signal(group, "KILL")?;
         break (child.wait()?, ending);
     };
-    // Nothing that it left behind may write into the workspace any more.
+    // Nothing that it left behind may write into the workspace any more. Until that is shown, it has not ended.
     // shortcut: processes that left the group are not found; use the platform's own containment when real agents run.
-    kill(group);
+    stop(group)?;
     let milliseconds = begin.elapsed().as_millis() as u64;
     if let Ok(reason) = fs::read(directory.join("not-started.json")) {
         let reason: String = serde_json::from_slice(&reason)?;
@@ -446,87 +470,128 @@ fn capture(
     Ok((log, end))
 }
 
-/// Kills a process group, if there still is one.
-fn kill(group: u32) {
-    let _ = Command::new("sh")
-        .args(["-c", "kill -s KILL -- \"-$0\"", &group.to_string()])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-}
-
-/// Ends what is left of a command whose supervisor is gone, and says what it did.
+/// Kills a process group and waits until it is gone. The caller knows that it is ours.
 ///
-/// The number of a process group is not enough to know whose it is, because it can be used again. But as long as the
-/// supervisor lived, the number belonged to the command. So a process that has it and is older than the last sign of the
-/// supervisor belongs to the command, and with it all others of the group.
-fn stop_survivors(directory: &Path) -> Result<Option<String>, Failure> {
-    let child = directory.join("child");
-    // Without a record, the command was never told to begin.
-    let Ok(Launched { group, .. }) = serde_json::from_slice(&fs::read(&child)?) else {
-        return Ok(None);
-    };
-    let sign = fs::metadata(directory.join("alive")).or_else(|_| fs::metadata(&child))?;
-    // Ages are only known in whole seconds.
-    let last_seen = sign.modified()? + Duration::from_secs(2);
-    let (begin, mut ours) = (Instant::now(), false);
-    loop {
-        let ages = members(group)?;
-        let Some(oldest) = ages.iter().max() else {
-            break;
-        };
+/// The number stays ours meanwhile. Numbers are given out in turn, so it cannot come up again between two looks.
+fn stop(group: u32) -> Result<(), Failure> {
+    let begin = Instant::now();
+    while signal(group, "KILL")? {
         if begin.elapsed() > PATIENCE {
-            return Err(format!("processes of group {group} cannot be stopped").into());
+            return Err(Occupied { group }.into());
         }
-        // Once shown to be ours, the group stays ours until it is empty.
-        let started = SystemTime::now().checked_sub(*oldest);
-        ours |= started.is_some_and(|started| started <= last_seen);
-        if !ours {
-            return Ok(Some(format!(
-                "left process group {group} alone, because its processes are newer than the attempt's"
-            )));
-        }
-        kill(group);
-        thread::sleep(TICK);
+        thread::sleep(pace(begin));
     }
-    Ok(ours.then(|| "stopped processes that were left running".into()))
+    Ok(())
 }
 
-/// How long ago each living process of a group was started.
-fn members(group: u32) -> Result<Vec<Duration>, Failure> {
+/// Sends a signal to all processes of a group, and says whether any of them still lives. The signal `0` does nothing.
+fn signal(group: u32, signal: &str) -> Result<bool, Failure> {
+    let script = "kill -s \"$1\" -- \"-$0\" 2>/dev/null; echo $?; exec ps -A -o pgid=,stat=";
+    let output = Command::new("sh")
+        .args(["-c", script, &group.to_string(), signal])
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .output()?;
+    if !output.status.success() {
+        return Err(NO_PS.into());
+    }
+    let output = String::from_utf8_lossy(&output.stdout);
+    let mut lines = output.lines();
+    let reached = lines.next() == Some("0");
+    let states: Vec<_> = lines
+        .filter_map(|line| line.trim().split_once(' '))
+        .filter(|(of, _)| *of == group.to_string())
+        .map(|(_, state)| state.trim())
+        .collect();
+    // While `ps` looks at one process after the other, one that was not there yet can take the place of one that it has
+    // seen. So if the signal reached something that is not listed, somebody has to look again.
+    Ok(states.iter().any(|state| !state.starts_with('Z')) || reached && states.is_empty())
+}
+
+const NO_PS: &str = "`ps` is needed to look for processes, and it failed";
+
+/// When a process was started, as exactly as the system says. `None` if there is no such process.
+fn started(process: u32) -> Result<Option<String>, Failure> {
+    // On Linux, the 22nd field, in ticks since the computer was started. The name before it can contain anything.
+    if let Ok(stat) = fs::read_to_string(format!("/proc/{process}/stat")) {
+        let fields = stat.rsplit_once(')').map_or("", |(_, fields)| fields);
+        return Ok(fields.split_whitespace().nth(19).map(String::from));
+    }
     let output = Command::new("ps")
-        .args(["-A", "-o", "pgid=,stat=,etime="])
+        .args(["-o", "lstart=", "-p", &process.to_string()])
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .output()
-        .map_err(|e| format!("`ps` is needed to look for processes: {e}"))?;
-    if !output.status.success() {
-        return Err("`ps` failed".into());
-    }
-    let mut ages = Vec::new();
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        let fields: Vec<_> = line.split_whitespace().collect();
-        if let [of, state, age] = fields[..]
-            && of == group.to_string()
-            && !state.starts_with('Z')
-        {
-            ages.push(elapsed(age).ok_or_else(|| format!("unexpected output of `ps`: {line}"))?);
-        }
-    }
-    Ok(ages)
+        .map_err(|e| format!("{NO_PS}: {e}"))?;
+    let started = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    Ok(Some(started).filter(|started| !started.is_empty()))
 }
 
-/// Reads `[[days-]hours:]minutes:seconds`.
-fn elapsed(text: &str) -> Option<Duration> {
-    let (days, time) = text.split_once('-').unwrap_or(("0", text));
-    let mut seconds = 0;
-    for part in time.split(':') {
-        seconds = seconds * 60 + part.parse::<u64>().ok()?;
+/// Tells one start of the computer from another, if the system does.
+fn boot() -> Option<String> {
+    let id = fs::read_to_string("/proc/sys/kernel/random/boot_id").or_else(|_| {
+        let mut sysctl = Command::new("sysctl");
+        let output = sysctl.args(["-n", "kern.bootsessionuuid"]).output()?;
+        Ok::<_, io::Error>(String::from_utf8_lossy(&output.stdout).into_owned())
+    });
+    let id = id.ok()?.trim().to_string();
+    (!id.is_empty()).then_some(id)
+}
+
+/// Makes sure that nothing is left of a command whose supervisor is gone, and says what it did.
+///
+/// The number of a process group is not enough to know whose it is, because it can be used again. It is ours if its first
+/// process still is the one that the supervisor has started. If that one has ended, nobody can tell a process that it
+/// started late from somebody else's. Such processes are not touched, only waited for.
+fn stop_survivors(directory: &Path, ignored: Option<u32>) -> Result<Option<String>, Failure> {
+    // Without a record, the command was never told to begin.
+    let Some(launched) = launched(directory)? else {
+        return Ok(None);
+    };
+    let group = launched.group;
+    if !signal(group, "0")? {
+        return Ok(None);
     }
-    Some(Duration::from_secs(
-        days.parse::<u64>().ok()? * 86_400 + seconds,
-    ))
+    if let (Some(then), Some(now)) = (&launched.boot, boot())
+        && *then != now
+    {
+        let done = format!("left process group {group} alone, because the computer was restarted");
+        return Ok(Some(done));
+    }
+    if launched.started.is_some() && launched.started == started(group)? {
+        stop(group)?;
+        return Ok(Some("stopped processes that were left running".into()));
+    }
+    if ignored == Some(group) {
+        return Ok(Some(format!(
+            "left process group {group} alone, because a person said that it has nothing to do with the run"
+        )));
+    }
+    let begin = Instant::now();
+    while signal(group, "0")? {
+        if begin.elapsed() > PATIENCE {
+            return Err(Occupied { group }.into());
+        }
+        thread::sleep(TICK);
+    }
+    Ok(Some(format!(
+        "waited for the last process of group {group}"
+    )))
+}
+
+fn launched(directory: &Path) -> Result<Option<Launched>, Failure> {
+    match fs::read(directory.join("child")) {
+        Ok(record) => Ok(serde_json::from_slice(&record).ok()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// What keeps an execution from being settled now, as far as that can be seen without changing anything.
+pub fn occupied(directory: &Path) -> Option<Occupied> {
+    let Launched { group, .. } = launched(directory).ok()??;
+    let unclear = progress(directory) == Progress::Unclear;
+    (unclear && signal(group, "0").ok()?).then_some(Occupied { group })
 }
 
 /// Writes a file that is either complete or not there at all, and stays there.
@@ -571,7 +636,7 @@ mod tests {
         write_whole(&place.join("request.json"), &request).unwrap();
         assert_eq!(progress(&place), Progress::Unclear);
         for _ in 0..2 {
-            let outcome = run(&place, &request, &wanted, &mut Vec::new()).unwrap();
+            let outcome = run(&place, &request, &wanted, None, &mut Vec::new()).unwrap();
             assert!(matches!(outcome, Outcome::NeverBegan), "{outcome:?}");
         }
         // What other tests start holds a copy of the lock until it is executed.
@@ -587,35 +652,58 @@ mod tests {
 
     #[test]
     fn only_processes_that_can_be_shown_to_belong_to_a_lost_execution_are_stopped() {
-        for ours in [false, true] {
+        let sleep = || {
+            let mut process = Command::new("sleep");
+            process.arg("30").process_group(0).spawn().unwrap()
+        };
+        let boot = super::boot();
+        assert!(boot.is_some(), "the computer has no identity");
+        let earlier = || Some("earlier".to_string());
+        for (started, boot, ignore, expected) in [
+            // The very process that was launched.
+            (None, boot.clone(), false, "were left running"),
+            (None, None, false, "were left running"),
+            // Another one, although it may be seconds old or have been started at almost the same time.
+            (earlier(), boot.clone(), false, "still has processes"),
+            (earlier(), None, false, "still has processes"),
+            (earlier(), boot, true, "a person said"),
+            (None, earlier(), false, "restarted"),
+        ] {
             let directory = tempfile::tempdir().unwrap();
             let place = directory.path();
-            write_whole(&place.join("request.json"), &request(place)).unwrap();
-            let mut process = Command::new("sleep");
-            let mut process = process.arg("30").process_group(0).spawn().unwrap();
+            let mut process = sleep();
+            let group = process.id();
+            let started = started.or_else(|| super::started(group).unwrap());
             let launched = Launched {
                 supervisor: 0,
-                group: process.id(),
+                group,
+                started,
+                boot,
             };
             let launched = serde_json::to_vec(&launched).unwrap();
             fs::write(place.join("child"), launched).unwrap();
             fs::write(place.join("stdout"), "half").unwrap();
-            // The number of the group was recorded long before this process got it, or the supervisor was there with it.
-            let alive = File::create(place.join("alive")).unwrap();
-            if !ours {
-                alive.set_modified(SystemTime::UNIX_EPOCH).unwrap();
-            }
-            let mut recovered = Vec::new();
-            let outcome = run(place, &request(place), &wanted, &mut recovered).unwrap();
-            let Outcome::Ran(execution) = outcome else {
-                panic!("{outcome:?}");
+            let (mut recovered, ignored) = (Vec::new(), ignore.then_some(group));
+            // The process is a child of the test, which has to see its end before it is gone.
+            let outcome = run(place, &request(place), &wanted, ignored, &mut recovered);
+            let text = match &outcome {
+                Ok(_) => recovered[1].clone(),
+                Err(e) => e.to_string(),
             };
-            // An end that nobody saw is no result.
-            assert_eq!((execution.code, execution.ending), (None, Ending::Unseen));
-            assert_eq!(execution.stdout.bytes, 4);
-            let expected = if ours { "stopped" } else { "alone" };
-            assert!(recovered[1].contains(expected), "{recovered:?}");
-            assert_eq!(process.try_wait().unwrap().is_some(), ours);
+            assert!(text.contains(expected), "{text}");
+            assert_eq!(
+                process.try_wait().unwrap().is_some(),
+                expected == "were left running",
+                "{text}"
+            );
+            if let Ok(Outcome::Ran(execution)) = &outcome {
+                // An end that nobody saw is no result.
+                assert_eq!((execution.code, execution.ending), (None, Ending::Unseen));
+                assert_eq!(execution.stdout.bytes, 4);
+            } else {
+                assert!(outcome.unwrap_err().is::<Occupied>());
+                assert!(!place.join("exit.json").exists());
+            }
             let _ = process.kill();
             process.wait().unwrap();
         }
@@ -649,18 +737,5 @@ mod tests {
                 assert_eq!(fs::read_to_string(file.path()).unwrap(), kept);
             }
         }
-    }
-
-    #[test]
-    fn ages_of_processes_are_read() {
-        for (text, seconds) in [
-            ("00:07", 7),
-            ("03:07", 187),
-            ("02:03:07", 7387),
-            ("31-02:03:07", 31 * 86_400 + 7387),
-        ] {
-            assert_eq!(elapsed(text), Some(Duration::from_secs(seconds)));
-        }
-        assert_eq!(elapsed("ELAPSED"), None);
     }
 }

@@ -65,7 +65,12 @@ enum Command {
         json: bool,
     },
     /// Continue a run that is paused, or that no process works on
-    Resume { run: String },
+    Resume {
+        run: String,
+        /// Take a person's word that this process group has nothing to do with the run. Nothing in it is stopped
+        #[arg(long, value_name = "GROUP")]
+        ignore_group: Option<u32>,
+    },
     /// Decide what a run waits for, and continue it
     Decide {
         run: String,
@@ -197,7 +202,7 @@ fn execute(command: Command) -> Result<u8, Trouble> {
             report::inspect(&store, &home, &run, json)?;
             Ok(0)
         }
-        Command::Resume { run } => resume(&run),
+        Command::Resume { run, ignore_group } => resume(&run, ignore_group),
         Command::Decide {
             run,
             action,
@@ -332,7 +337,7 @@ fn run(input: &Path, target: Option<&str>) -> Result<u8, Trouble> {
     let hold = executor::hold(&home, &id)?.ok_or_else(|| Error::RunExists(id.clone()))?;
     store.create(&id, &task, process, Some(&repository))?;
     println!("Run {id} on `{}` at {base}", definition.config.target);
-    proceed(&mut store, &home, &id, &hold)
+    proceed(&mut store, &home, &id, hold, None)
 }
 
 /// Works on the run, and then says where it stands.
@@ -340,10 +345,13 @@ fn proceed(
     store: &mut Store,
     home: &Path,
     run: &str,
-    hold: &executor::Hold,
+    hold: executor::Hold,
+    ignored: Option<u32>,
 ) -> Result<u8, Trouble> {
     let mut report = |line: &str| println!("  {line}");
-    let (state, stop) = executor::work(store, home, run, &mut report, hold)?;
+    let (state, stop) = executor::work(store, home, run, &mut report, &hold, ignored)?;
+    // From here on, others may work on it.
+    drop(hold);
     if let Stop::NotSupported(what) = stop {
         println!("Cannot continue: {what}.");
     }
@@ -397,7 +405,7 @@ fn busy(run: &str) -> Invalid {
     Invalid(format!("another process works on run {run}"))
 }
 
-fn resume(id: &str) -> Result<u8, Trouble> {
+fn resume(id: &str, ignored: Option<u32>) -> Result<u8, Trouble> {
     outside_of_stages()?;
     let home = home()?;
     let mut store = Store::open(&home)?;
@@ -416,7 +424,7 @@ fn resume(id: &str) -> Result<u8, Trouble> {
             output: None,
         })?;
     }
-    proceed(&mut store, &home, id, &hold)
+    proceed(&mut store, &home, id, hold, ignored)
 }
 
 fn choice(
@@ -474,7 +482,7 @@ fn decide(id: &str, action: Action, point: &str) -> Result<u8, Trouble> {
         Err(e) => return Err(e.into()),
     }
     match executor::hold(&home, id)? {
-        Some(hold) => proceed(&mut store, &home, id, &hold),
+        Some(hold) => proceed(&mut store, &home, id, hold, None),
         None => {
             println!("Recorded. The process that works on run {id} goes on from there.");
             Ok(0)
