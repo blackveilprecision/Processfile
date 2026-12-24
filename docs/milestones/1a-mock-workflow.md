@@ -28,7 +28,7 @@ The full obligation loop with every stage of §1, trusted snapshots, isolated wo
 
 ## Technical decisions
 
-- **Crates:** `clap`, `serde`, `serde_json`, `schemars`, `jsonschema`, `rusqlite` with bundled SQLite, a SHA-256 crate, and a maintained YAML crate. `serde_yaml` is deprecated; `serde-saphyr` is the current candidate. Confirm that it rejects duplicate keys.
+- **Crates:** `clap`, `serde`, `serde_json`, `schemars`, `jsonschema`, `rusqlite` with bundled SQLite, a SHA-256 crate, and a maintained YAML crate. `serde-saphyr` reads YAML and rejects duplicate keys. Schemas (`schemars`, `jsonschema`) come with the first agent output.
 - **No async runtime** or Git library. Use threads and the `git` command, without hooks or prompts.
 - **SQLite:** WAL mode, one short transaction per outcome, numbered migrations from the first commit. Create each table in the increment that first uses it.
 - **State directory:** the platform's per-user location, or `PROCESSFILE_HOME`, which tests always set.
@@ -39,7 +39,7 @@ The full obligation loop with every stage of §1, trusted snapshots, isolated wo
 1. **Runtime adapter:** `capabilities()` (resume, structured output, research, usage, cost, read-only mode, limit reset time), `prepare(request)` (command, input files, environment) and `interpret(files)` (outcome, session, output, usage, cost, limit).
 2. **Supervisor:** takes an attempt directory; leaves output files, a lock while alive, an atomic exit record.
 3. **Engine:** `Run::next()` returns work to start, `Await` (work under way), `ReadTarget`, `Refresh`, `CheckMerge` or `Wait`. `Run::apply(run, event)` records what happened, or refuses it and changes nothing. The caller stores `Started` before it launches the work, and reports the end once all its processes are gone. The engine performs no I/O and reads no clock.
-4. **Artifacts:** an envelope (kind, schema version, run, stage, attempt, runtime, model, candidate, base, snapshot, inputs) around one of these bodies: `task`, `plan`, `plan_check`, `implementation_summary`, `test_inventory`, `check_report`, `review`, `challenge`, `arbitration`, `verdict`, `approval`, `merge_result`. Any agent may add `research` and `feedback`. Findings and evidence use structured references (file and lines, commit, check or attempt), and a finding names the earlier one it continues.
+4. **Artifacts:** an envelope (kind, schema version, run, stage, attempt, runtime, model, candidate, base, snapshot, inputs) around one of these bodies: `task`, `plan`, `plan_check`, `implementation_summary`, `test_inventory`, `check_report`, `review`, `challenge`, `arbitration`, `merge_result`. Verdicts and approvals are decision records. Any agent may add notes. Findings and evidence use structured references (file and lines, commit, check or attempt), and a finding names the earlier one it continues.
 
 A `plan` holds the problem, acceptance criteria, cited facts with source paths, proposed changes, reuse considered, project rules, risks, test strategy, and assumptions. A `plan_check` reports on **facts** (where each is stored, owned, read and written, and whether the plan is right), **reach** (dependents, interfaces, invalidated assumptions) and **rules** (examples tried, observed and expected results, or why one could not be run).
 
@@ -52,8 +52,8 @@ Each is reviewed separately. Outcomes that are not yet handled pause the run and
 | Increment | Contents | Show |
 |---|---|---|
 | **1a.1** Engine | Obligations, evidence, requests, limits, disputes, verdict and policy, without I/O | In-memory tests of §1, §4, §7, §8 and §10; replay |
-| **1a.2** Storage | Database, artifacts, issued work, provenance (§12), configuration, snapshots, `validate` | State survives a reload; invalid configuration is explained |
-| **1a.3** Successful path | Mock runtime, supervisor, clone, worktrees, checks, approval, merge | 1, 2, 27 |
+| **1a.2** Storage | Database, artifacts, issued work, provenance (§12), configuration, snapshots, `validate --worktree` | State survives a reload; invalid configuration is explained |
+| **1a.3** Successful path | Mock runtime, supervisor, clone, worktrees, target snapshots, checks, approval, merge | 1, 2, 27 |
 | **1a.4** Rejection and disputes | Remediation, replanning, test integrity, arbitration, decisions, matching of reworded findings, resolvable evidence | 3 to 22, 29 |
 | **1a.5** Recovery | Interruptions, usage limits, ownership, reconciliation | The recovery table |
 | **1a.6** Base movement | Refresh, process changes, conflicts, refused merges | 23 to 26 |

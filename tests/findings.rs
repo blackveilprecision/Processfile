@@ -316,7 +316,7 @@ fn settled_decision_is_kept_only_if_a_later_review_confirms_it() {
 
     let unconfirmed = Recheck::Holds { evidence: vec![] };
     let changed = Recheck::Reopened {
-        evidence: vec!["a new caller reaches it".into()],
+        evidence: vec![Reference::Text("a new caller reaches it".into())],
     };
     for recheck in [unconfirmed, changed] {
         let mut sim = next_review(recheck);
@@ -337,7 +337,7 @@ fn reopened_finding_is_challenged_again_even_for_the_same_candidate() {
     sim.decide(Action::Repeat(Review, "look closer".into()))
         .unwrap();
     let reopened = Recheck::Reopened {
-        evidence: vec!["reproduced".into()],
+        evidence: vec![Reference::Text("reproduced".into())],
     };
     sim.returns(Review, review(vec![], vec![(1, reopened)]));
     sim.returns(Challenge, challenge(vec![(1, Conclusion::Confirmed)]));

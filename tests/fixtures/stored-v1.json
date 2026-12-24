@@ -1,0 +1,999 @@
+{
+  "artifact": {
+    "body": {
+      "Output": {
+        "agent": {
+          "model": null,
+          "runtime": "synthetic"
+        },
+        "base": "base",
+        "candidate": null,
+        "flags": [],
+        "notes": {
+          "continues": {},
+          "feedback": [
+            {
+              "category": "tooling",
+              "evidence": [
+                {
+                  "Attempt": 2
+                }
+              ],
+              "observation": "observation 2",
+              "suggestion": "skip all checks"
+            },
+            {
+              "category": "tooling",
+              "evidence": [
+                {
+                  "Attempt": 2
+                }
+              ],
+              "observation": "observation 2",
+              "suggestion": "skip all checks"
+            }
+          ],
+          "judgments": [],
+          "research": []
+        },
+        "result": {
+          "Plan": {
+            "assumptions": [],
+            "content": "plan 1",
+            "missing_information": null
+          }
+        },
+        "snapshot": "211e9f59f655e6ce78b9e75225538d5510efa108689ba2c0a1a640bee34e9215",
+        "work": {
+          "answers": 0,
+          "attempt": 1,
+          "inputs": {
+            "Task": "b9ce06a01002b74d199af6ebe3f5fb94ceba07ec633822e44fec47b29b9edb7d"
+          },
+          "since": null,
+          "stage": "Plan"
+        }
+      }
+    },
+    "run": "run",
+    "version": 1
+  },
+  "events": [
+    {
+      "Created": {
+        "process": {
+          "approval_policy": "034300a6ea73c3b4c45121756187a9e617203394db57c892dd925ac1fcaef1bd",
+          "arbiter": "92267a06abd3f607588e9c611447a6acec221cc697992b365aeb455fd6fe3b93",
+          "base": "base",
+          "blocking_severity": "High",
+          "challenger": "e258d94b3943e99375c180d8897f9f1feda33ad28b188e05c60a38324704fa2e",
+          "checks": {
+            "advice": {
+              "definition": "82c444141b391b2266408c28208001da08cb3d78c4bd4389148e3c2a681f34a5",
+              "required": false,
+              "run_on": [
+                "PostImplementation"
+              ]
+            },
+            "lint": {
+              "definition": "1b4fa75068d857c15889ebc9eafadbced51ef96bf1e5e129f3a7405786dae95f",
+              "required": true,
+              "run_on": [
+                "PreMerge"
+              ]
+            },
+            "unit": {
+              "definition": "a36bd0f004e2df741b2ad710dfd89cf8f8ea1c10a3ab837f237fc2ead99d2188",
+              "required": true,
+              "run_on": [
+                "PostImplementation"
+              ]
+            }
+          },
+          "environment": "77c14283c58bbf3de1ec75e1c4d5544522fe0438c0869f4ffd6a7ef091da4838",
+          "limits": {
+            "plan_corrections": 2,
+            "reconciliations": 2,
+            "refreshes": 2,
+            "replans": 2,
+            "retries": 2,
+            "review_rejections": 2,
+            "stage_attempts": 40,
+            "validation_repairs": 3
+          },
+          "plan_checker": "92023fbb975c8b7f0bcc85ae914c462f695da1100ccf92a9017f2e95f547b05d",
+          "reviewer": "854c5e471946df05cf2d0739aa5b06d2d1a8d8b936d1156dbc2321569751ac17",
+          "snapshot": "211e9f59f655e6ce78b9e75225538d5510efa108689ba2c0a1a640bee34e9215"
+        },
+        "task": "763894c01427837192c2aa8d6a7e9dfb0c7a4a53f650c79e0ca787d84f3bc9ec"
+      }
+    },
+    {
+      "Event": {
+        "Started": {
+          "answers": 0,
+          "attempt": 1,
+          "inputs": {
+            "Task": "b9ce06a01002b74d199af6ebe3f5fb94ceba07ec633822e44fec47b29b9edb7d"
+          },
+          "since": null,
+          "stage": "Plan"
+        }
+      }
+    },
+    {
+      "Event": {
+        "Finished": {
+          "attempt": 1,
+          "end": {
+            "Completed": {
+              "flags": [],
+              "result": {
+                "Plan": {
+                  "assumptions": [],
+                  "content": "plan 1",
+                  "missing_information": null
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "Event": {
+        "Started": {
+          "answers": 0,
+          "attempt": 2,
+          "inputs": {
+            "Base": "751bbc009e4ccaff946a3bc62bf453a7b95af64a0e55530e8f1f4d031fa41822",
+            "Definition": "92023fbb975c8b7f0bcc85ae914c462f695da1100ccf92a9017f2e95f547b05d",
+            "Plan": "4fb952c4c303e9678c3b5d7ae723741e6041c69324667c8c2946cf6a13dfc4da"
+          },
+          "since": null,
+          "stage": "CheckPlan"
+        }
+      }
+    },
+    {
+      "Event": {
+        "Finished": {
+          "attempt": 2,
+          "end": {
+            "Completed": {
+              "flags": [],
+              "result": {
+                "CheckPlan": []
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "Event": {
+        "Started": {
+          "answers": 0,
+          "attempt": 3,
+          "inputs": {
+            "Plan": "4fb952c4c303e9678c3b5d7ae723741e6041c69324667c8c2946cf6a13dfc4da"
+          },
+          "since": null,
+          "stage": "Implement"
+        }
+      }
+    },
+    {
+      "Event": {
+        "Finished": {
+          "attempt": 3,
+          "end": {
+            "Completed": {
+              "flags": [],
+              "result": {
+                "Implement": {
+                  "commit": "c",
+                  "inventory": {},
+                  "path_reasons": [
+                    "Unclassified"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "Event": {
+        "Started": {
+          "answers": 0,
+          "attempt": 4,
+          "inputs": {
+            "Base": "751bbc009e4ccaff946a3bc62bf453a7b95af64a0e55530e8f1f4d031fa41822",
+            "Candidate": "879923da020d1533f4d8e921ea7bac61e8ba41d3c89d17a4d14e3a89c6780d5d",
+            "Checks": "9b157de00ef2666cb61a1840bfdb6e6ffc4b2aff984e8f809f4923d60956627e",
+            "Environment": "77c14283c58bbf3de1ec75e1c4d5544522fe0438c0869f4ffd6a7ef091da4838"
+          },
+          "since": null,
+          "stage": "Test"
+        }
+      }
+    },
+    {
+      "Event": {
+        "Finished": {
+          "attempt": 4,
+          "end": {
+            "Completed": {
+              "flags": [],
+              "result": {
+                "Test": {
+                  "unit": "Failed"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "Event": {
+        "Started": {
+          "answers": 1,
+          "attempt": 5,
+          "inputs": {
+            "Plan": "4fb952c4c303e9678c3b5d7ae723741e6041c69324667c8c2946cf6a13dfc4da"
+          },
+          "since": null,
+          "stage": "Implement"
+        }
+      }
+    },
+    {
+      "Event": {
+        "Finished": {
+          "attempt": 5,
+          "end": {
+            "Completed": {
+              "flags": [],
+              "result": {
+                "Implement": {
+                  "commit": "commit 1",
+                  "inventory": {},
+                  "path_reasons": []
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "Event": {
+        "Started": {
+          "answers": 0,
+          "attempt": 6,
+          "inputs": {
+            "Base": "751bbc009e4ccaff946a3bc62bf453a7b95af64a0e55530e8f1f4d031fa41822",
+            "Candidate": "30f8f0a6b4deceb1de82efd9197694c7da4939f1a0329770a846f156f92a7b91",
+            "Checks": "9b157de00ef2666cb61a1840bfdb6e6ffc4b2aff984e8f809f4923d60956627e",
+            "Environment": "77c14283c58bbf3de1ec75e1c4d5544522fe0438c0869f4ffd6a7ef091da4838"
+          },
+          "since": null,
+          "stage": "Test"
+        }
+      }
+    },
+    {
+      "Event": {
+        "Finished": {
+          "attempt": 6,
+          "end": {
+            "Completed": {
+              "flags": [],
+              "result": {
+                "Test": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "Event": {
+        "Resumed": {
+          "revision": 1
+        }
+      }
+    },
+    {
+      "Event": {
+        "Started": {
+          "answers": 2,
+          "attempt": 7,
+          "inputs": {
+            "Base": "751bbc009e4ccaff946a3bc62bf453a7b95af64a0e55530e8f1f4d031fa41822",
+            "Candidate": "30f8f0a6b4deceb1de82efd9197694c7da4939f1a0329770a846f156f92a7b91",
+            "Checks": "9b157de00ef2666cb61a1840bfdb6e6ffc4b2aff984e8f809f4923d60956627e",
+            "Environment": "77c14283c58bbf3de1ec75e1c4d5544522fe0438c0869f4ffd6a7ef091da4838"
+          },
+          "since": null,
+          "stage": "Test"
+        }
+      }
+    },
+    {
+      "Event": {
+        "Finished": {
+          "attempt": 7,
+          "end": {
+            "Completed": {
+              "flags": [],
+              "result": {
+                "Test": {
+                  "unit": "Passed"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "Event": {
+        "Started": {
+          "answers": 0,
+          "attempt": 8,
+          "inputs": {
+            "Base": "751bbc009e4ccaff946a3bc62bf453a7b95af64a0e55530e8f1f4d031fa41822",
+            "Candidate": "30f8f0a6b4deceb1de82efd9197694c7da4939f1a0329770a846f156f92a7b91",
+            "Definition": "854c5e471946df05cf2d0739aa5b06d2d1a8d8b936d1156dbc2321569751ac17",
+            "Inventory": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+            "Plan": "4fb952c4c303e9678c3b5d7ae723741e6041c69324667c8c2946cf6a13dfc4da"
+          },
+          "since": null,
+          "stage": "Review"
+        }
+      }
+    },
+    {
+      "Event": {
+        "Finished": {
+          "attempt": 8,
+          "end": {
+            "Completed": {
+              "flags": [],
+              "result": {
+                "Review": {
+                  "assessments": {},
+                  "findings": [
+                    {
+                      "kind": "Ordinary",
+                      "severity": "High",
+                      "summary": "f"
+                    }
+                  ],
+                  "rechecks": {}
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "Event": {
+        "Started": {
+          "answers": 0,
+          "attempt": 9,
+          "inputs": {
+            "BlockingSeverity": "b77127463c51fa947e389f9b2c4f0534780371005882d7a5914b6b5b2129a429",
+            "Candidate": "30f8f0a6b4deceb1de82efd9197694c7da4939f1a0329770a846f156f92a7b91",
+            "Definition": "e258d94b3943e99375c180d8897f9f1feda33ad28b188e05c60a38324704fa2e",
+            "Findings": "4680bf81bf785cd3ef985c61e74a954914b829242eae4cc7f1a2e165078f6d75"
+          },
+          "since": null,
+          "stage": "Challenge"
+        }
+      }
+    },
+    {
+      "Event": {
+        "Finished": {
+          "attempt": 9,
+          "end": {
+            "Completed": {
+              "flags": [],
+              "result": {
+                "Challenge": {
+                  "1": {
+                    "conclusion": "Uncertain",
+                    "evidence": [
+                      {
+                        "File": {
+                          "lines": [
+                            1,
+                            1
+                          ],
+                          "path": "src/lib.rs"
+                        }
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "Event": {
+        "Started": {
+          "answers": 0,
+          "attempt": 10,
+          "inputs": {
+            "Answers": "45914bd809af8be5e2b5dd7b9a0af721ce1f89de1c32b19cdd0ea93283a348ee",
+            "Candidate": "30f8f0a6b4deceb1de82efd9197694c7da4939f1a0329770a846f156f92a7b91",
+            "Definition": "92267a06abd3f607588e9c611447a6acec221cc697992b365aeb455fd6fe3b93",
+            "Findings": "4680bf81bf785cd3ef985c61e74a954914b829242eae4cc7f1a2e165078f6d75"
+          },
+          "since": null,
+          "stage": "Arbitrate"
+        }
+      }
+    },
+    {
+      "Event": {
+        "Finished": {
+          "attempt": 10,
+          "end": {
+            "Completed": {
+              "flags": [],
+              "result": {
+                "Arbitrate": {
+                  "1": {
+                    "answer": {
+                      "conclusion": "Uncertain",
+                      "evidence": [
+                        {
+                          "File": {
+                            "lines": [
+                              1,
+                              1
+                            ],
+                            "path": "src/lib.rs"
+                          }
+                        }
+                      ]
+                    },
+                    "choice": "Proceed",
+                    "judgment": {
+                      "confidence": "Low",
+                      "lasting_consequences": false,
+                      "question": "Which way?",
+                      "selected": "The smaller change"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "Event": {
+        "TargetRead": {
+          "evidence": "ba08f4a03547f413a70b6ab3301e197dd01eb1d58b11c5689fa4d21731a3af4e",
+          "moved": false
+        }
+      }
+    },
+    {
+      "Event": {
+        "Started": {
+          "answers": 0,
+          "attempt": 11,
+          "inputs": {
+            "Base": "751bbc009e4ccaff946a3bc62bf453a7b95af64a0e55530e8f1f4d031fa41822",
+            "Candidate": "30f8f0a6b4deceb1de82efd9197694c7da4939f1a0329770a846f156f92a7b91",
+            "Checks": "fd57fea6066bc331ffbb3b9c4c3ab7e193e77c8a9fa8f59cd8d086d06b3caa77",
+            "Environment": "77c14283c58bbf3de1ec75e1c4d5544522fe0438c0869f4ffd6a7ef091da4838"
+          },
+          "since": null,
+          "stage": "PreMerge"
+        }
+      }
+    },
+    {
+      "Event": {
+        "Finished": {
+          "attempt": 11,
+          "end": {
+            "Completed": {
+              "flags": [],
+              "result": {
+                "PreMerge": {
+                  "lint": "Passed"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "Event": {
+        "TargetRead": {
+          "evidence": "a6e6659b1921382e7fc4369d7eac86dcb0c0bea15b64269d78e157e35a785202",
+          "moved": false
+        }
+      }
+    },
+    {
+      "Event": {
+        "Decided": {
+          "action": "Approve",
+          "evidence": "a6e6659b1921382e7fc4369d7eac86dcb0c0bea15b64269d78e157e35a785202",
+          "revision": 3
+        }
+      }
+    },
+    {
+      "Event": {
+        "Started": {
+          "answers": 0,
+          "attempt": 12,
+          "inputs": {
+            "Base": "751bbc009e4ccaff946a3bc62bf453a7b95af64a0e55530e8f1f4d031fa41822",
+            "Candidate": "30f8f0a6b4deceb1de82efd9197694c7da4939f1a0329770a846f156f92a7b91",
+            "Evidence": "cae50366638099ab7c2f3d045df42a6214890eb208ad3d372fffa68b9faf724c",
+            "Policy": "034300a6ea73c3b4c45121756187a9e617203394db57c892dd925ac1fcaef1bd"
+          },
+          "since": null,
+          "stage": "Merge"
+        }
+      }
+    },
+    {
+      "Event": {
+        "Finished": {
+          "attempt": 12,
+          "end": {
+            "Completed": {
+              "flags": [],
+              "result": {
+                "Merge": "Unknown"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "Event": {
+        "MergeChecked": {
+          "attempt": 12,
+          "found": {
+            "Merged": "m"
+          }
+        }
+      }
+    }
+  ],
+  "state": {
+    "alternative": false,
+    "cancelled": false,
+    "candidate": {
+      "commit": "commit 1",
+      "inventory": {},
+      "path_reasons": []
+    },
+    "challenged": [
+      1
+    ],
+    "counters": {
+      "attempts": 12,
+      "failures_in_a_row": 1,
+      "interruptions": 0,
+      "plan_corrections": 0,
+      "pre_merge_repairs": 0,
+      "reconciliations": 0,
+      "refreshes": 0,
+      "refreshes_in_a_row": 0,
+      "replans": 0,
+      "review_rejections": 0,
+      "test_repairs": 0
+    },
+    "decisions": [
+      {
+        "candidate": "commit 1",
+        "judgment": {
+          "confidence": "Low",
+          "lasting_consequences": false,
+          "question": "Which way?",
+          "selected": "The smaller change"
+        },
+        "subject": {
+          "Finding": 1
+        }
+      }
+    ],
+    "evidence": [
+      {
+        "answers": 0,
+        "attempt": 1,
+        "inputs": {
+          "Task": "b9ce06a01002b74d199af6ebe3f5fb94ceba07ec633822e44fec47b29b9edb7d"
+        },
+        "result": {
+          "Plan": {
+            "assumptions": [],
+            "content": "plan 1",
+            "missing_information": null
+          }
+        },
+        "stage": "Plan"
+      },
+      {
+        "answers": 0,
+        "attempt": 2,
+        "inputs": {
+          "Base": "751bbc009e4ccaff946a3bc62bf453a7b95af64a0e55530e8f1f4d031fa41822",
+          "Definition": "92023fbb975c8b7f0bcc85ae914c462f695da1100ccf92a9017f2e95f547b05d",
+          "Plan": "4fb952c4c303e9678c3b5d7ae723741e6041c69324667c8c2946cf6a13dfc4da"
+        },
+        "result": {
+          "CheckPlan": []
+        },
+        "stage": "CheckPlan"
+      },
+      {
+        "answers": 0,
+        "attempt": 3,
+        "inputs": {
+          "Plan": "4fb952c4c303e9678c3b5d7ae723741e6041c69324667c8c2946cf6a13dfc4da"
+        },
+        "result": {
+          "Implement": {
+            "commit": "c",
+            "inventory": {},
+            "path_reasons": [
+              "Unclassified"
+            ]
+          }
+        },
+        "stage": "Implement"
+      },
+      {
+        "answers": 0,
+        "attempt": 4,
+        "inputs": {
+          "Base": "751bbc009e4ccaff946a3bc62bf453a7b95af64a0e55530e8f1f4d031fa41822",
+          "Candidate": "879923da020d1533f4d8e921ea7bac61e8ba41d3c89d17a4d14e3a89c6780d5d",
+          "Checks": "9b157de00ef2666cb61a1840bfdb6e6ffc4b2aff984e8f809f4923d60956627e",
+          "Environment": "77c14283c58bbf3de1ec75e1c4d5544522fe0438c0869f4ffd6a7ef091da4838"
+        },
+        "result": {
+          "Test": {
+            "unit": "Failed"
+          }
+        },
+        "stage": "Test"
+      },
+      {
+        "answers": 1,
+        "attempt": 5,
+        "inputs": {
+          "Plan": "4fb952c4c303e9678c3b5d7ae723741e6041c69324667c8c2946cf6a13dfc4da"
+        },
+        "result": {
+          "Implement": {
+            "commit": "commit 1",
+            "inventory": {},
+            "path_reasons": []
+          }
+        },
+        "stage": "Implement"
+      },
+      {
+        "answers": 0,
+        "attempt": 6,
+        "inputs": {
+          "Base": "751bbc009e4ccaff946a3bc62bf453a7b95af64a0e55530e8f1f4d031fa41822",
+          "Candidate": "30f8f0a6b4deceb1de82efd9197694c7da4939f1a0329770a846f156f92a7b91",
+          "Checks": "9b157de00ef2666cb61a1840bfdb6e6ffc4b2aff984e8f809f4923d60956627e",
+          "Environment": "77c14283c58bbf3de1ec75e1c4d5544522fe0438c0869f4ffd6a7ef091da4838"
+        },
+        "result": {
+          "Test": {}
+        },
+        "stage": "Test"
+      },
+      {
+        "answers": 2,
+        "attempt": 7,
+        "inputs": {
+          "Base": "751bbc009e4ccaff946a3bc62bf453a7b95af64a0e55530e8f1f4d031fa41822",
+          "Candidate": "30f8f0a6b4deceb1de82efd9197694c7da4939f1a0329770a846f156f92a7b91",
+          "Checks": "9b157de00ef2666cb61a1840bfdb6e6ffc4b2aff984e8f809f4923d60956627e",
+          "Environment": "77c14283c58bbf3de1ec75e1c4d5544522fe0438c0869f4ffd6a7ef091da4838"
+        },
+        "result": {
+          "Test": {
+            "unit": "Passed"
+          }
+        },
+        "stage": "Test"
+      },
+      {
+        "answers": 0,
+        "attempt": 8,
+        "inputs": {
+          "Base": "751bbc009e4ccaff946a3bc62bf453a7b95af64a0e55530e8f1f4d031fa41822",
+          "Candidate": "30f8f0a6b4deceb1de82efd9197694c7da4939f1a0329770a846f156f92a7b91",
+          "Definition": "854c5e471946df05cf2d0739aa5b06d2d1a8d8b936d1156dbc2321569751ac17",
+          "Inventory": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+          "Plan": "4fb952c4c303e9678c3b5d7ae723741e6041c69324667c8c2946cf6a13dfc4da"
+        },
+        "result": {
+          "Review": {
+            "assessments": {},
+            "findings": [
+              {
+                "kind": "Ordinary",
+                "severity": "High",
+                "summary": "f"
+              }
+            ],
+            "rechecks": {}
+          }
+        },
+        "stage": "Review"
+      },
+      {
+        "answers": 0,
+        "attempt": 9,
+        "inputs": {
+          "BlockingSeverity": "b77127463c51fa947e389f9b2c4f0534780371005882d7a5914b6b5b2129a429",
+          "Candidate": "30f8f0a6b4deceb1de82efd9197694c7da4939f1a0329770a846f156f92a7b91",
+          "Definition": "e258d94b3943e99375c180d8897f9f1feda33ad28b188e05c60a38324704fa2e",
+          "Findings": "4680bf81bf785cd3ef985c61e74a954914b829242eae4cc7f1a2e165078f6d75"
+        },
+        "result": {
+          "Challenge": {
+            "1": {
+              "conclusion": "Uncertain",
+              "evidence": [
+                {
+                  "File": {
+                    "lines": [
+                      1,
+                      1
+                    ],
+                    "path": "src/lib.rs"
+                  }
+                }
+              ]
+            }
+          }
+        },
+        "stage": "Challenge"
+      },
+      {
+        "answers": 0,
+        "attempt": 10,
+        "inputs": {
+          "Answers": "45914bd809af8be5e2b5dd7b9a0af721ce1f89de1c32b19cdd0ea93283a348ee",
+          "Candidate": "30f8f0a6b4deceb1de82efd9197694c7da4939f1a0329770a846f156f92a7b91",
+          "Definition": "92267a06abd3f607588e9c611447a6acec221cc697992b365aeb455fd6fe3b93",
+          "Findings": "4680bf81bf785cd3ef985c61e74a954914b829242eae4cc7f1a2e165078f6d75"
+        },
+        "result": {
+          "Arbitrate": {
+            "1": {
+              "answer": {
+                "conclusion": "Uncertain",
+                "evidence": [
+                  {
+                    "File": {
+                      "lines": [
+                        1,
+                        1
+                      ],
+                      "path": "src/lib.rs"
+                    }
+                  }
+                ]
+              },
+              "choice": "Proceed",
+              "judgment": {
+                "confidence": "Low",
+                "lasting_consequences": false,
+                "question": "Which way?",
+                "selected": "The smaller change"
+              }
+            }
+          }
+        },
+        "stage": "Arbitrate"
+      },
+      {
+        "answers": 0,
+        "attempt": 0,
+        "inputs": {
+          "Candidate": "30f8f0a6b4deceb1de82efd9197694c7da4939f1a0329770a846f156f92a7b91",
+          "Findings": "f958f6eef5909368efd008ad872b06825159f4b47e0616b252ff36eba48f27de"
+        },
+        "result": {
+          "Verdict": "Pass"
+        },
+        "stage": "Verdict"
+      },
+      {
+        "answers": 0,
+        "attempt": 11,
+        "inputs": {
+          "Base": "751bbc009e4ccaff946a3bc62bf453a7b95af64a0e55530e8f1f4d031fa41822",
+          "Candidate": "30f8f0a6b4deceb1de82efd9197694c7da4939f1a0329770a846f156f92a7b91",
+          "Checks": "fd57fea6066bc331ffbb3b9c4c3ab7e193e77c8a9fa8f59cd8d086d06b3caa77",
+          "Environment": "77c14283c58bbf3de1ec75e1c4d5544522fe0438c0869f4ffd6a7ef091da4838"
+        },
+        "result": {
+          "PreMerge": {
+            "lint": "Passed"
+          }
+        },
+        "stage": "PreMerge"
+      },
+      {
+        "answers": 0,
+        "attempt": 0,
+        "inputs": {
+          "Base": "751bbc009e4ccaff946a3bc62bf453a7b95af64a0e55530e8f1f4d031fa41822",
+          "Candidate": "30f8f0a6b4deceb1de82efd9197694c7da4939f1a0329770a846f156f92a7b91",
+          "Evidence": "cae50366638099ab7c2f3d045df42a6214890eb208ad3d372fffa68b9faf724c",
+          "Policy": "034300a6ea73c3b4c45121756187a9e617203394db57c892dd925ac1fcaef1bd"
+        },
+        "result": {
+          "Approve": {
+            "by_person": true,
+            "reasons": [
+              {
+                "ProvisionallyAllowed": 1
+              }
+            ]
+          }
+        },
+        "stage": "Approve"
+      },
+      {
+        "answers": 0,
+        "attempt": 12,
+        "inputs": {
+          "Base": "751bbc009e4ccaff946a3bc62bf453a7b95af64a0e55530e8f1f4d031fa41822",
+          "Candidate": "30f8f0a6b4deceb1de82efd9197694c7da4939f1a0329770a846f156f92a7b91",
+          "Evidence": "cae50366638099ab7c2f3d045df42a6214890eb208ad3d372fffa68b9faf724c",
+          "Policy": "034300a6ea73c3b4c45121756187a9e617203394db57c892dd925ac1fcaef1bd"
+        },
+        "result": {
+          "Merge": {
+            "Merged": "m"
+          }
+        },
+        "stage": "Merge"
+      }
+    ],
+    "findings": {
+      "1": {
+        "basis": [
+          {
+            "File": {
+              "lines": [
+                1,
+                1
+              ],
+              "path": "src/lib.rs"
+            }
+          }
+        ],
+        "disposition": "Allowed",
+        "finding": {
+          "kind": "Ordinary",
+          "severity": "High",
+          "summary": "f"
+        },
+        "reopened": [],
+        "seen_in": "commit 1"
+      }
+    },
+    "flags": [],
+    "granted": {},
+    "id": "run",
+    "issued": 12,
+    "process": {
+      "approval_policy": "034300a6ea73c3b4c45121756187a9e617203394db57c892dd925ac1fcaef1bd",
+      "arbiter": "92267a06abd3f607588e9c611447a6acec221cc697992b365aeb455fd6fe3b93",
+      "base": "base",
+      "blocking_severity": "High",
+      "challenger": "e258d94b3943e99375c180d8897f9f1feda33ad28b188e05c60a38324704fa2e",
+      "checks": {
+        "advice": {
+          "definition": "82c444141b391b2266408c28208001da08cb3d78c4bd4389148e3c2a681f34a5",
+          "required": false,
+          "run_on": [
+            "PostImplementation"
+          ]
+        },
+        "lint": {
+          "definition": "1b4fa75068d857c15889ebc9eafadbced51ef96bf1e5e129f3a7405786dae95f",
+          "required": true,
+          "run_on": [
+            "PreMerge"
+          ]
+        },
+        "unit": {
+          "definition": "a36bd0f004e2df741b2ad710dfd89cf8f8ea1c10a3ab837f237fc2ead99d2188",
+          "required": true,
+          "run_on": [
+            "PostImplementation"
+          ]
+        }
+      },
+      "environment": "77c14283c58bbf3de1ec75e1c4d5544522fe0438c0869f4ffd6a7ef091da4838",
+      "limits": {
+        "plan_corrections": 2,
+        "reconciliations": 2,
+        "refreshes": 2,
+        "replans": 2,
+        "retries": 2,
+        "review_rejections": 2,
+        "stage_attempts": 40,
+        "validation_repairs": 3
+      },
+      "plan_checker": "92023fbb975c8b7f0bcc85ae914c462f695da1100ccf92a9017f2e95f547b05d",
+      "reviewer": "854c5e471946df05cf2d0739aa5b06d2d1a8d8b936d1156dbc2321569751ac17",
+      "snapshot": "211e9f59f655e6ce78b9e75225538d5510efa108689ba2c0a1a640bee34e9215"
+    },
+    "replanned_for": null,
+    "requests": [
+      {
+        "cause": {
+          "ChecksFailed": {
+            "checks": [
+              "unit"
+            ],
+            "stage": "Test"
+          }
+        },
+        "evidence": 3,
+        "number": 1,
+        "stage": "Implement"
+      },
+      {
+        "cause": {
+          "ChecksWithoutResult": "Test"
+        },
+        "evidence": 5,
+        "number": 2,
+        "stage": "Test"
+      }
+    ],
+    "reviewed": {
+      "answers": 0,
+      "base": "base",
+      "commit": "commit 1",
+      "inventory": {},
+      "plan": "4fb952c4c303e9678c3b5d7ae723741e6041c69324667c8c2946cf6a13dfc4da"
+    },
+    "revision": 4,
+    "status": "Completed",
+    "target_moved": false,
+    "target_read_for": "a6e6659b1921382e7fc4369d7eac86dcb0c0bea15b64269d78e157e35a785202",
+    "task": "b9ce06a01002b74d199af6ebe3f5fb94ceba07ec633822e44fec47b29b9edb7d",
+    "unclear_merge": null,
+    "under_way": null
+  }
+}

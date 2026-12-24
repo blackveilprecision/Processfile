@@ -10,13 +10,25 @@ pub struct Digest(String);
 
 impl Digest {
     pub fn of<T: Serialize + ?Sized>(content: &T) -> Self {
-        let bytes = serde_json::to_vec(content).expect("engine values are plain data");
+        Self::of_bytes(&serde_json::to_vec(content).expect("engine values are plain data"))
+    }
+
+    pub fn of_bytes(bytes: &[u8]) -> Self {
         Digest(
-            Sha256::digest(&bytes)
+            Sha256::digest(bytes)
                 .iter()
                 .map(|b| format!("{b:02x}"))
                 .collect(),
         )
+    }
+
+    /// Reads back what `as_str` returned.
+    pub fn parse(text: &str) -> Self {
+        Digest(text.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
     }
 }
 
@@ -57,6 +69,8 @@ impl Stage {
 /// The trusted snapshot, as far as decisions depend on it. It always comes from the base commit.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Process {
+    /// Identifies the whole snapshot. No decision depends on it, only on the parts below.
+    pub snapshot: Digest,
     pub base: String,
     pub plan_checker: Digest,
     pub reviewer: Digest,
@@ -187,7 +201,7 @@ pub struct PlanArbitration {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PlanRuling {
-    Refuted { evidence: Vec<String> },
+    Refuted { evidence: Vec<Reference> },
     Reconcile { instruction: String },
     Proceed(Judgment),
 }
@@ -251,15 +265,15 @@ pub enum Assessment {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Recheck {
     Fixed {
-        evidence: Vec<String>,
+        evidence: Vec<Reference>,
     },
     /// An open finding is still there, or the assumptions behind a settled one still apply.
     Holds {
-        evidence: Vec<String>,
+        evidence: Vec<Reference>,
     },
     /// Something relevant to a settled finding changed.
     Reopened {
-        evidence: Vec<String>,
+        evidence: Vec<Reference>,
     },
 }
 
@@ -267,7 +281,7 @@ pub enum Recheck {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Answer {
     pub conclusion: Conclusion,
-    pub evidence: Vec<String>,
+    pub evidence: Vec<Reference>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -303,7 +317,33 @@ pub enum Flag {
     BrokenCompatibility,
 }
 
+/// Points to what supports a conclusion. Whether the target exists is checked from milestone 1a.4 on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Reference {
+    File {
+        path: String,
+        /// First and last line.
+        lines: Option<(u32, u32)>,
+    },
+    Commit(String),
+    /// The result of a check in this attempt.
+    Check {
+        name: String,
+        attempt: u32,
+    },
+    Attempt(u32),
+    Artifact(Digest),
+    /// Anything else, such as the observed output of an example.
+    Text(String),
+}
+
 /// Evidence needs at least one reference that says something.
-pub fn supported(evidence: &[String]) -> bool {
-    evidence.iter().any(|e| !e.trim().is_empty())
+pub fn supported(evidence: &[Reference]) -> bool {
+    evidence.iter().any(|reference| match reference {
+        Reference::File { path: text, .. }
+        | Reference::Commit(text)
+        | Reference::Check { name: text, .. }
+        | Reference::Text(text) => !text.trim().is_empty(),
+        Reference::Attempt(_) | Reference::Artifact(_) => true,
+    })
 }

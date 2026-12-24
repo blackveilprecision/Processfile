@@ -1,8 +1,13 @@
 //! Processfile: Development Process as Code.
 //!
-//! Milestone 1a.1 contains only the pure workflow engine. It performs no I/O and knows nothing about Git, SQLite,
-//! processes or agents; `docs/architecture.md` describes the behavior, and §N in comments refers to its sections.
+//! `engine`, `model` and `policy` make every decision and perform no I/O. `config` turns the files of a trusted revision
+//! into a process definition, `artifact` describes stored results, `provenance` explains decisions, and `store` keeps
+//! all of it. `docs/architecture.md` describes the behavior, and §N in comments refers to its sections.
 
+pub mod artifact;
+pub mod config;
 pub mod engine;
 pub mod model;
 pub mod policy;
+pub mod provenance;
+pub mod store;

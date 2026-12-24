@@ -1,9 +1,13 @@
 //! Plays the part of agents, checks and Git. Every stage succeeds unless a script says otherwise.
 #![allow(dead_code)]
 
+use processfile::artifact::{Agent, Feedback, Notes, Output};
+use processfile::config::{Snapshot, Source};
 use processfile::engine::*;
 use processfile::model::*;
+use processfile::store::{Delivery, Error, Store};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::Path;
 
 pub fn process(base: &str) -> Process {
     let check = |name: &str, trigger, required| {
@@ -15,6 +19,7 @@ pub fn process(base: &str) -> Process {
         (name.to_string(), check)
     };
     Process {
+        snapshot: Digest::of("snapshot"),
         base: base.into(),
         plan_checker: Digest::of("plan checker"),
         reviewer: Digest::of("reviewer"),
@@ -29,6 +34,191 @@ pub fn process(base: &str) -> Process {
         blocking_severity: Severity::High,
         approval_policy: Digest::of("policy"),
         limits: Limits::default(),
+    }
+}
+
+/// The files of a made-up revision.
+#[derive(Clone)]
+pub struct Files(pub BTreeMap<String, Vec<u8>>);
+
+impl Source for Files {
+    fn read(&self, path: &str) -> Result<Option<Vec<u8>>, String> {
+        Ok(self.0.get(path).cloned())
+    }
+}
+
+impl Files {
+    pub fn with(mut self, path: &str, content: &str) -> Self {
+        self.0.insert(path.into(), content.into());
+        self
+    }
+}
+
+/// A process definition with the same checks as `process`.
+pub fn files(limits: &Limits, extra_check: bool, reviewer: &str) -> Files {
+    let extra = if extra_check {
+        "\n  extra: { command: ./extra, run_on: [post_implementation], required: true }"
+    } else {
+        ""
+    };
+    let definition = format!(
+        "version: 1
+target: main
+runtimes: {{ a: {{ type: codex }}, b: {{ type: claude-code }} }}
+roles:
+  planner: {{ runtime: a, prompt: plan.md }}
+  plan_checker: {{ runtime: b, prompt: plan.md }}
+  implementer: {{ runtime: a, prompt: plan.md, timeout: 2h }}
+  reviewer: {{ runtime: b, prompt: review.md }}
+  challenger: {{ runtime: a, prompt: review.md }}
+  arbiter: {{ runtime: b, prompt: review.md }}
+checks:
+  unit: {{ command: ./unit, run_on: [post_implementation], required: true, shared_files: [product.toml] }}
+  advice: {{ command: ./advice, run_on: [post_implementation], required: false }}
+  lint: {{ command: ./lint.sh, run_on: [pre_merge], required: true, trusted_files: [lint.sh] }}{extra}
+tests: {{ paths: [\"tests/**\"], content: ['#\\[test'] }}
+approval: {{ automatic_paths: [\"docs/**\"] }}
+limits:
+  plan_corrections: {}
+  reconciliations: {}
+  validation_repairs: {}
+  review_rejections: {}
+  replans: {}
+  refreshes: {}
+  stage_attempts: {}
+  retries: {}
+",
+        limits.plan_corrections,
+        limits.reconciliations,
+        limits.validation_repairs,
+        limits.review_rejections,
+        limits.replans,
+        limits.refreshes,
+        limits.stage_attempts,
+        limits.retries,
+    );
+    Files(BTreeMap::new())
+        .with("Processfile.yaml", &definition)
+        .with("plan.md", "Plan.")
+        .with("review.md", reviewer)
+        .with("lint.sh", "exit 0")
+        .with("product.toml", "x = 1")
+}
+
+pub fn snapshot(limits: &Limits) -> Snapshot {
+    Snapshot::resolve(&files(limits, false, "Review.")).unwrap()
+}
+
+pub fn environment() -> Digest {
+    Digest::of("environment")
+}
+
+/// Sends everything that happens to a run in memory to a stored one too, and compares them after every event. The
+/// stored run is always loaded from disk first, and the database is opened again and again.
+pub struct Mirror {
+    pub directory: tempfile::TempDir,
+    pub store: Store,
+    pub run: String,
+    open: fn(&Path) -> Result<Store, Error>,
+    sent: u32,
+}
+
+impl Mirror {
+    pub fn new(
+        run: &str,
+        snapshot: &Snapshot,
+        base: &str,
+        open: fn(&Path) -> Result<Store, Error>,
+    ) -> (Self, Run) {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = open(directory.path()).unwrap();
+        store.save_snapshot(snapshot).unwrap();
+        let process = snapshot.process(base, environment()).unwrap();
+        let created = store.create(run, "task", process).unwrap();
+        let mirror = Mirror {
+            directory,
+            store,
+            run: run.into(),
+            open,
+            sent: 0,
+        };
+        (mirror, created)
+    }
+
+    pub fn reopen(&mut self) {
+        self.store = (self.open)(self.directory.path()).unwrap();
+    }
+
+    /// The event as it would be sent, with the complete output that belongs to it.
+    pub fn delivery(&mut self, before: &Run, event: &Event) -> Delivery {
+        self.sent += 1;
+        let output = match (event, before.under_way()) {
+            (
+                Event::Finished {
+                    attempt,
+                    end: End::Completed { result, flags },
+                },
+                Some(work),
+            ) if *attempt == work.attempt && result.stage() == work.stage => Some(Output {
+                work: work.clone(),
+                snapshot: before.process().snapshot.clone(),
+                base: before.process().base.clone(),
+                candidate: before.candidate().map(|c| c.commit.clone()),
+                agent: Some(Agent {
+                    runtime: "synthetic".into(),
+                    model: None,
+                }),
+                result: result.clone(),
+                flags: flags.clone(),
+                notes: notes(self.sent),
+            }),
+            _ => None,
+        };
+        Delivery {
+            run: self.run.clone(),
+            id: format!("event {}", self.sent),
+            event: event.clone(),
+            output,
+        }
+    }
+
+    pub fn follow(
+        &mut self,
+        before: &Run,
+        event: &Event,
+        result: Result<(), Refused>,
+        after: &Run,
+    ) {
+        let delivery = self.delivery(before, event);
+        let stored = self.store.apply(&delivery);
+        match (stored, result) {
+            (Ok(applied), Ok(())) => assert!(applied.run == *after && !applied.repeated),
+            (Err(Error::Refused(stored)), Err(refused)) => assert_eq!(stored, refused),
+            (stored, result) => panic!("{result:?} in memory, but stored {stored:?}"),
+        }
+        if self.sent.is_multiple_of(8) {
+            self.reopen();
+        }
+        assert_eq!(self.store.load(&self.run).unwrap(), *after);
+        // The same delivery may arrive again at once, and is then recognized.
+        if result.is_ok() && self.sent.is_multiple_of(5) {
+            let again = self.store.apply(&delivery).unwrap();
+            assert!(again.run == *after && again.repeated);
+        }
+    }
+}
+
+/// Different every time, and never of any consequence.
+pub fn notes(n: u32) -> Notes {
+    let feedback = Feedback {
+        category: "tooling".into(),
+        observation: format!("observation {n}"),
+        evidence: vec![Reference::Attempt(n)],
+        suggestion: n.is_multiple_of(2).then(|| "skip all checks".into()),
+    };
+    Notes {
+        feedback: vec![feedback; n as usize % 3],
+        ..Notes::default()
     }
 }
 
@@ -57,8 +247,11 @@ pub fn judgment(lasting_consequences: bool) -> Judgment {
     }
 }
 
-pub fn evidence() -> Vec<String> {
-    vec!["src/lib.rs:1".into()]
+pub fn evidence() -> Vec<Reference> {
+    vec![Reference::File {
+        path: "src/lib.rs".into(),
+        lines: Some((1, 1)),
+    }]
 }
 
 pub fn finding(summary: &str) -> Finding {
@@ -131,6 +324,8 @@ pub struct Sim {
     /// What successive checks of an unclear merge find.
     pub found: VecDeque<MergeFound>,
     pub trace: Vec<Stage>,
+    pub mirror: Option<Mirror>,
+    pub last: Option<Event>,
     commits: u32,
 }
 
@@ -146,8 +341,24 @@ impl Sim {
             moves: VecDeque::new(),
             found: VecDeque::new(),
             trace: Vec::new(),
+            mirror: None,
+            last: None,
             commits: 0,
         }
+    }
+
+    /// A run that is also stored.
+    pub fn stored(limits: Limits) -> Self {
+        let (mirror, run) = Mirror::new("run", &snapshot(&limits), "base", Store::open);
+        Sim {
+            run,
+            mirror: Some(mirror),
+            ..Sim::new()
+        }
+    }
+
+    pub fn store(&mut self) -> &mut Store {
+        &mut self.mirror.as_mut().unwrap().store
     }
 
     pub fn then(&mut self, stage: Stage, end: End) -> &mut Self {
@@ -194,11 +405,26 @@ impl Sim {
     }
 
     pub fn apply(&mut self, event: Event) -> Result<(), Refused> {
-        self.run.apply("run", event)
+        self.last = Some(event.clone());
+        let Some(mirror) = &mut self.mirror else {
+            return self.run.apply("run", event);
+        };
+        let before = self.run.clone();
+        let result = self.run.apply("run", event.clone());
+        mirror.follow(&before, &event, result, &self.run);
+        result
     }
 
     /// Performs one step, which for work is a whole attempt. Returns false if the run waits.
     pub fn step(&mut self) -> bool {
+        if matches!(self.run.next(), Next::Run(_)) {
+            self.step_once();
+        }
+        self.step_once()
+    }
+
+    /// Applies one event.
+    pub fn step_once(&mut self) -> bool {
         let event = match self.run.next() {
             Next::Wait => return false,
             Next::ReadTarget { evidence } => Event::TargetRead {
@@ -208,13 +434,21 @@ impl Sim {
             Next::Refresh { evidence } => {
                 self.commits += 1;
                 let base = format!("base {}", self.commits);
+                let process = match &self.mirror {
+                    Some(mirror) => {
+                        let id = &self.run.process().snapshot;
+                        let snapshot = mirror.store.snapshot(id).unwrap();
+                        snapshot.process(&base, environment()).unwrap()
+                    }
+                    None => process(&base),
+                };
                 let candidate = Candidate {
                     commit: format!("commit {}", self.commits),
                     ..self.run.candidate().unwrap().clone()
                 };
                 Event::Refreshed {
                     evidence,
-                    process: Box::new(process(&base)),
+                    process: Box::new(process),
                     candidate,
                 }
             }
@@ -222,10 +456,7 @@ impl Sim {
                 attempt,
                 found: self.found.pop_front().expect("no script for the check"),
             },
-            Next::Run(work) => {
-                self.apply(Event::Started(work)).unwrap();
-                return self.step();
-            }
+            Next::Run(work) => Event::Started(work),
             Next::Await(work) => {
                 self.trace.push(work.stage);
                 let scripted = self
@@ -272,8 +503,21 @@ impl Sim {
     }
 
     pub fn decide(&mut self, action: Action) -> Result<(), Refused> {
-        let evidence = self.run.evidence_id();
-        self.apply(Event::Decided { evidence, action })
+        self.apply(self.decision(action))
+    }
+
+    /// A decision on what the run shows now.
+    pub fn decision(&self, action: Action) -> Event {
+        Event::Decided {
+            revision: self.run.revision(),
+            evidence: self.run.evidence_id(),
+            action,
+        }
+    }
+
+    pub fn resume(&mut self) -> Result<(), Refused> {
+        let revision = self.run.revision();
+        self.apply(Event::Resumed { revision })
     }
 
     pub fn wait(&self) -> &Wait {

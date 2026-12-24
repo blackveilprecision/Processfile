@@ -1,0 +1,672 @@
+//! Durable runs (§12): one SQLite database, and one file per artifact.
+//!
+//! Every accepted event is one transaction that adds the event and the decisions it led to, and replaces the state of
+//! the run. What `Store::apply` returned as recorded therefore survives a crash, and nothing else exists. Work may only
+//! be launched after its `Event::Started` was recorded.
+
+use crate::artifact::{self, Artifact, Body, Output};
+use crate::config::{Problem, Snapshot};
+use crate::engine::{self, End, Event, Refused, Run};
+use crate::model::{Digest, Process};
+use crate::provenance::{self, Decision};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use std::fs::{self, File};
+use std::io::{self, ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use std::{collections::BTreeSet, fmt};
+
+/// Marks the database as ours ("PrFi").
+const APPLICATION: i32 = 0x5072_4669;
+/// The version of the stored form of `Run`. Raise it with every change that older state cannot be read with.
+const STATE_VERSION: u32 = 1;
+/// The schema, one step per version. Steps are only ever added.
+const MIGRATIONS: [&str; 1] = [include_str!("schema.sql")];
+
+pub struct Store {
+    db: Connection,
+    artifacts: PathBuf,
+    /// Whether everything is flushed to the device.
+    flush: bool,
+}
+
+/// One event on its way to a run.
+#[derive(Clone, Debug)]
+pub struct Delivery {
+    pub run: String,
+    /// Chosen by the sender, and never used for anything else. Repeating a delivery with the same identifier is safe.
+    pub id: String,
+    pub event: Event,
+    /// The complete result, if the event reports one.
+    pub output: Option<Output>,
+}
+
+#[derive(Debug)]
+pub struct Applied {
+    pub run: Run,
+    pub sequence: u32,
+    /// The event had been recorded before. Nothing was changed.
+    pub repeated: bool,
+}
+
+/// An entry of a run's history.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Recorded {
+    pub sequence: u32,
+    pub id: String,
+    pub recorded_at: String,
+    /// The version of the rules that accepted it.
+    pub rules: u32,
+    /// The process definition that applied afterwards.
+    pub snapshot: Digest,
+    pub entry: Entry,
+    pub artifact: Option<Digest>,
+    pub decisions: Vec<Decision>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Entry {
+    /// Always the first one.
+    Created {
+        task: Digest,
+        process: Box<Process>,
+    },
+    Event(Event),
+}
+
+/// The state of the artifact files.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ArtifactReport {
+    /// Recorded, but not readable as recorded.
+    pub flawed: Vec<(Digest, Flaw)>,
+    /// Not recorded. These are left over from deliveries that were refused or cut off, and harmless.
+    pub unused: Vec<PathBuf>,
+}
+
+#[derive(Debug)]
+pub enum Error {
+    /// The engine did not accept the event.
+    Refused(Refused),
+    /// Another event has this identifier.
+    IdReused(String),
+    RunExists(String),
+    NoSuchRun(String),
+    NoSuchSnapshot(Digest),
+    /// The process does not follow from its snapshot.
+    OtherProcess,
+    /// The output does not belong to the event.
+    OtherOutput,
+    Artifact(Digest, Flaw),
+    /// Recorded by other rules, so that this program cannot repeat the decisions.
+    OtherRules {
+        sequence: u32,
+        rules: u32,
+    },
+    /// Repeating the recorded events led to another state.
+    Diverged,
+    /// Written by another version of the program, or not by it at all.
+    Unsupported(String),
+    Damaged(String),
+    Config(Problem),
+    Database(rusqlite::Error),
+    Io(io::Error),
+}
+
+/// What is wrong with an artifact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Flaw {
+    /// The file that a record refers to does not exist.
+    Missing,
+    /// The content of the file is not what was recorded.
+    Damaged,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Self::Refused(why) => write!(f, "the event was refused: {why:?}"),
+            Self::IdReused(id) => write!(f, "another event has the identifier `{id}`"),
+            Self::RunExists(id) => write!(f, "run `{id}` exists already"),
+            Self::NoSuchRun(id) => write!(f, "there is no run `{id}`"),
+            Self::NoSuchSnapshot(id) => write!(f, "there is no snapshot {}", id.as_str()),
+            Self::OtherProcess => write!(f, "the process does not follow from its snapshot"),
+            Self::OtherOutput => write!(f, "the output does not belong to the event"),
+            Self::Artifact(id, flaw) => write!(f, "artifact {} is {flaw:?}", id.as_str()),
+            Self::OtherRules { sequence, rules } => write!(
+                f,
+                "event {sequence} was decided by rules {rules}, but this program has rules {}",
+                engine::RULES
+            ),
+            Self::Diverged => write!(f, "the recorded events lead to another state"),
+            Self::Unsupported(what) => write!(f, "{what} is not supported by this program"),
+            Self::Damaged(what) => write!(f, "damaged record: {what}"),
+            Self::Config(problem) => write!(f, "{problem}"),
+            Self::Database(e) => write!(f, "database: {e}"),
+            Self::Io(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<Refused> for Error {
+    fn from(why: Refused) -> Self {
+        Self::Refused(why)
+    }
+}
+
+impl From<Problem> for Error {
+    fn from(problem: Problem) -> Self {
+        Self::Config(problem)
+    }
+}
+
+impl From<rusqlite::Error> for Error {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::Database(e)
+    }
+}
+
+impl From<io::Error> for Error {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+impl Store {
+    /// Opens the state in this directory, and creates or updates it if necessary.
+    pub fn open(directory: &Path) -> Result<Self, Error> {
+        Self::open_with(directory, true)
+    }
+
+    /// For simulations with thousands of events. What was recorded survives the program, but not a power failure.
+    pub fn open_without_flush(directory: &Path) -> Result<Self, Error> {
+        Self::open_with(directory, false)
+    }
+
+    fn open_with(directory: &Path, flush: bool) -> Result<Self, Error> {
+        let artifacts = directory.join("artifacts");
+        create_private(&artifacts)?;
+        let mut db = Connection::open(directory.join("processfile.db"))?;
+        db.busy_timeout(Duration::from_secs(10))?;
+        migrate(&mut db, &MIGRATIONS)?;
+        db.pragma_update(None, "journal_mode", "wal")?;
+        // A commit must survive a power failure, because work outside is started right after it.
+        db.pragma_update(None, "synchronous", if flush { "full" } else { "off" })?;
+        db.pragma_update(None, "fullfsync", flush)?;
+        db.pragma_update(None, "foreign_keys", true)?;
+        Ok(Store {
+            db,
+            artifacts,
+            flush,
+        })
+    }
+
+    // Snapshots
+
+    pub fn save_snapshot(&self, snapshot: &Snapshot) -> Result<Digest, Error> {
+        let id = snapshot.id();
+        self.db.execute(
+            "INSERT INTO snapshots (id, content) VALUES (?1, ?2) ON CONFLICT DO NOTHING",
+            params![id.as_str(), json(snapshot)],
+        )?;
+        Ok(id)
+    }
+
+    pub fn snapshot(&self, id: &Digest) -> Result<Snapshot, Error> {
+        read_snapshot(&self.db, id)
+    }
+
+    // Runs
+
+    pub fn create(&mut self, run: &str, task: &str, process: Process) -> Result<Run, Error> {
+        let artifact = Artifact {
+            version: artifact::VERSION,
+            run: run.into(),
+            body: Body::Task(task.into()),
+        };
+        let artifact = self.write(&artifact)?;
+        let state = Run::new(run, task, process.clone());
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let exists = "SELECT 1 FROM runs WHERE id = ?1";
+        if tx
+            .query_row(exists, [run], |_| Ok(()))
+            .optional()?
+            .is_some()
+        {
+            return Err(Error::RunExists(run.into()));
+        }
+        check_process(&tx, &process)?;
+        tx.execute(
+            "INSERT INTO runs (id, state_version, sequence, state) VALUES (?1, ?2, 1, ?3)",
+            params![run, STATE_VERSION, json(&state)],
+        )?;
+        let entry = Entry::Created {
+            task: artifact.0.clone(),
+            process: Box::new(process),
+        };
+        let id = format!("{run}/created");
+        record(&tx, 1, &id, &entry, Some(&artifact), None, &state)?;
+        tx.commit()?;
+        Ok(state)
+    }
+
+    pub fn load(&self, run: &str) -> Result<Run, Error> {
+        Ok(read_run(&self.db, run)?.0)
+    }
+
+    /// Applies an event to the stored run, whatever the caller remembers of it.
+    pub fn apply(&mut self, delivery: &Delivery) -> Result<Applied, Error> {
+        let run = delivery.run.as_str();
+        let artifact = match &delivery.output {
+            Some(output) => Some(self.write(&Artifact {
+                version: artifact::VERSION,
+                run: run.into(),
+                body: Body::Output(Box::new(output.clone())),
+            })?),
+            None => None,
+        };
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let entry = Entry::Event(delivery.event.clone());
+        let digest = artifact.as_ref().map(|(digest, _)| digest.as_str());
+        let earlier = tx
+            .query_row(
+                "SELECT sequence, run = ?2 AND body = ?3 AND artifact IS ?4 FROM events WHERE id = ?1",
+                params![delivery.id, run, json(&entry), digest],
+                |row| Ok((row.get(0)?, row.get::<_, bool>(1)?)),
+            )
+            .optional()?;
+        let (before, last) = read_run(&tx, run)?;
+        match earlier {
+            Some((sequence, true)) => {
+                return Ok(Applied {
+                    run: before,
+                    sequence,
+                    repeated: true,
+                });
+            }
+            Some((_, false)) => return Err(Error::IdReused(delivery.id.clone())),
+            None => {}
+        }
+        let mut after = before.clone();
+        after.apply(run, delivery.event.clone())?;
+        if let Some(output) = &delivery.output {
+            check_output(&before, &delivery.event, output)?;
+        }
+        if let Event::Refreshed { process, .. } = &delivery.event {
+            check_process(&tx, process)?;
+        }
+        let sequence = last + 1;
+        tx.execute(
+            "UPDATE runs SET sequence = ?2, state_version = ?3, state = ?4 WHERE id = ?1",
+            params![run, sequence, STATE_VERSION, json(&after)],
+        )?;
+        record(
+            &tx,
+            sequence,
+            &delivery.id,
+            &entry,
+            artifact.as_ref(),
+            Some(&before),
+            &after,
+        )?;
+        tx.commit()?;
+        Ok(Applied {
+            run: after,
+            sequence,
+            repeated: false,
+        })
+    }
+
+    /// Everything that was recorded about a run, in order.
+    pub fn history(&self, run: &str) -> Result<Vec<Recorded>, Error> {
+        let mut query = self.db.prepare(
+            "SELECT sequence, id, recorded_at, rules, snapshot, body, artifact FROM events
+             WHERE run = ?1 ORDER BY sequence",
+        )?;
+        let mut rows = query.query([run])?;
+        let mut history = Vec::new();
+        while let Some(row) = rows.next()? {
+            let sequence = row.get(0)?;
+            history.push(Recorded {
+                sequence,
+                id: row.get(1)?,
+                recorded_at: row.get(2)?,
+                rules: row.get(3)?,
+                snapshot: Digest::parse(&row.get::<_, String>(4)?),
+                entry: parse("event", &row.get::<_, String>(5)?)?,
+                artifact: row
+                    .get::<_, Option<String>>(6)?
+                    .map(|digest| Digest::parse(&digest)),
+                decisions: self.decisions(run, sequence)?,
+            });
+        }
+        if history.is_empty() {
+            return Err(Error::NoSuchRun(run.into()));
+        }
+        Ok(history)
+    }
+
+    fn decisions(&self, run: &str, sequence: u32) -> Result<Vec<Decision>, Error> {
+        let mut query = self.db.prepare_cached(
+            "SELECT json_object('kind', kind, 'outcome', json(outcome), 'reason', json(reason),
+                 'evidence', json(evidence))
+             FROM decisions WHERE run = ?1 AND sequence = ?2 ORDER BY position",
+        )?;
+        let rows = query.query_map(params![run, sequence], |row| row.get::<_, String>(0))?;
+        rows.map(|row| parse("decision", &row?)).collect()
+    }
+
+    /// Repeats all decisions of a run and compares the result with the stored state. This is only possible with the
+    /// rules that made them. What other rules would have decided is a different question, which this does not answer.
+    pub fn replay(&self, run: &str) -> Result<Run, Error> {
+        let mut replayed: Option<Run> = None;
+        for recorded in self.history(run)? {
+            if recorded.rules != engine::RULES {
+                return Err(Error::OtherRules {
+                    sequence: recorded.sequence,
+                    rules: recorded.rules,
+                });
+            }
+            match (recorded.entry, &mut replayed) {
+                (Entry::Created { task, process }, None) => {
+                    let Body::Task(text) = self.artifact(&task)?.body else {
+                        return Err(Error::Damaged("the task is something else".into()));
+                    };
+                    replayed = Some(Run::new(run, &text, *process));
+                }
+                (Entry::Event(event), Some(replayed)) => {
+                    replayed.apply(run, event).map_err(|_| Error::Diverged)?;
+                }
+                _ => return Err(Error::Damaged("the history has no beginning".into())),
+            }
+        }
+        let replayed = replayed.ok_or_else(|| Error::NoSuchRun(run.into()))?;
+        if replayed != self.load(run)? {
+            return Err(Error::Diverged);
+        }
+        Ok(replayed)
+    }
+
+    // Artifacts
+
+    pub fn artifact(&self, digest: &Digest) -> Result<Artifact, Error> {
+        #[derive(Deserialize)]
+        struct Head {
+            version: u32,
+        }
+        let content = read_checked(&self.file(digest))
+            .map_err(Error::Io)?
+            .map_err(|flaw| Error::Artifact(digest.clone(), flaw))?;
+        let Head { version } = parse("artifact", &content)?;
+        if version != artifact::VERSION {
+            return Err(Error::Unsupported(format!("artifact version {version}")));
+        }
+        parse("artifact", &content)
+    }
+
+    pub fn inspect_artifacts(&self) -> Result<ArtifactReport, Error> {
+        let mut query = self.db.prepare("SELECT digest FROM artifacts")?;
+        let digests = query.query_map([], |row| row.get::<_, String>(0))?;
+        let (mut flawed, mut recorded) = (Vec::new(), BTreeSet::new());
+        for digest in digests {
+            let digest = Digest::parse(&digest?);
+            let file = self.file(&digest);
+            if let Err(flaw) = read_checked(&file)? {
+                flawed.push((digest, flaw));
+            }
+            recorded.insert(file);
+        }
+        let mut unused = Vec::new();
+        for entry in fs::read_dir(&self.artifacts)? {
+            let path = entry?.path();
+            if !recorded.contains(&path) {
+                unused.push(path);
+            }
+        }
+        Ok(ArtifactReport { flawed, unused })
+    }
+
+    fn file(&self, digest: &Digest) -> PathBuf {
+        self.artifacts.join(format!("{}.json", digest.as_str()))
+    }
+
+    /// Writes the file before any record can refer to it. It gets its name only when it is complete and on disk, and
+    /// the name says what it must contain.
+    fn write(&self, artifact: &Artifact) -> Result<(Digest, i64), Error> {
+        let content = json(artifact);
+        let digest = Digest::of_bytes(content.as_bytes());
+        let file = self.file(&digest);
+        // The same content may be there already. A damaged file is replaced.
+        if read_checked(&file)?.is_err() {
+            let mut temporary = tempfile::NamedTempFile::new_in(&self.artifacts)?;
+            temporary.write_all(content.as_bytes())?;
+            if self.flush {
+                temporary.as_file().sync_all()?;
+            }
+            temporary.persist(&file).map_err(|e| e.error)?;
+            if self.flush {
+                File::open(&self.artifacts)?.sync_all()?;
+            }
+        }
+        Ok((digest, content.len() as i64))
+    }
+}
+
+/// Reads an artifact file and compares its content with its name.
+fn read_checked(file: &Path) -> io::Result<Result<String, Flaw>> {
+    let content = match fs::read(file) {
+        Ok(content) => content,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Err(Flaw::Missing)),
+        Err(e) => return Err(e),
+    };
+    let named = file.file_stem().and_then(|name| name.to_str());
+    if named != Some(Digest::of_bytes(&content).as_str()) {
+        return Ok(Err(Flaw::Damaged));
+    }
+    Ok(String::from_utf8(content).map_err(|_| Flaw::Damaged))
+}
+
+fn json<T: Serialize>(value: &T) -> String {
+    serde_json::to_string(value).expect("stored values are plain data")
+}
+
+fn parse<T: DeserializeOwned>(what: &str, text: &str) -> Result<T, Error> {
+    serde_json::from_str(text).map_err(|e| Error::Damaged(format!("{what}: {e}")))
+}
+
+fn read_run(db: &Connection, run: &str) -> Result<(Run, u32), Error> {
+    let row = db
+        .prepare_cached("SELECT state_version, sequence, state FROM runs WHERE id = ?1")?
+        .query_row([run], |row| {
+            Ok((row.get::<_, u32>(0)?, row.get(1)?, row.get::<_, String>(2)?))
+        })
+        .optional()?;
+    let (version, sequence, state) = row.ok_or_else(|| Error::NoSuchRun(run.into()))?;
+    if version != STATE_VERSION {
+        return Err(Error::Unsupported(format!("state version {version}")));
+    }
+    Ok((parse("state", &state)?, sequence))
+}
+
+fn read_snapshot(db: &Connection, id: &Digest) -> Result<Snapshot, Error> {
+    let content = db
+        .prepare_cached("SELECT content FROM snapshots WHERE id = ?1")?
+        .query_row([id.as_str()], |row| row.get::<_, String>(0))
+        .optional()?
+        .ok_or_else(|| Error::NoSuchSnapshot(id.clone()))?;
+    let snapshot: Snapshot = parse("snapshot", &content)?;
+    if snapshot.id() != *id {
+        return Err(Error::Damaged("snapshot: other content".into()));
+    }
+    Ok(snapshot)
+}
+
+/// A run only ever follows a stored snapshot.
+fn check_process(db: &Connection, process: &Process) -> Result<(), Error> {
+    let snapshot = read_snapshot(db, &process.snapshot)?;
+    if snapshot.process(&process.base, process.environment.clone())? != *process {
+        return Err(Error::OtherProcess);
+    }
+    Ok(())
+}
+
+/// The output says what the event says, about the attempt that is under way.
+fn check_output(run: &Run, event: &Event, output: &Output) -> Result<(), Error> {
+    let Event::Finished {
+        end: End::Completed { result, flags },
+        ..
+    } = event
+    else {
+        return Err(Error::OtherOutput);
+    };
+    let process = run.process();
+    let same = run.under_way() == Some(&output.work)
+        && output.snapshot == process.snapshot
+        && output.base == process.base
+        && output.candidate.as_ref() == run.candidate().map(|c| &c.commit)
+        && output.result == *result
+        && output.flags == *flags;
+    same.then_some(()).ok_or(Error::OtherOutput)
+}
+
+fn record(
+    tx: &Transaction,
+    sequence: u32,
+    id: &str,
+    entry: &Entry,
+    artifact: Option<&(Digest, i64)>,
+    before: Option<&Run>,
+    after: &Run,
+) -> Result<(), Error> {
+    if let Some((digest, size)) = artifact {
+        tx.execute(
+            "INSERT INTO artifacts (digest, size) VALUES (?1, ?2) ON CONFLICT DO NOTHING",
+            params![digest.as_str(), size],
+        )?;
+    }
+    tx.execute(
+        "INSERT INTO events (run, sequence, id, rules, snapshot, body, artifact)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            after.id(),
+            sequence,
+            id,
+            engine::RULES,
+            after.process().snapshot.as_str(),
+            json(entry),
+            artifact.map(|(digest, _)| digest.as_str()),
+        ],
+    )?;
+    let mut insert = tx.prepare_cached(
+        "INSERT INTO decisions (run, sequence, position, kind, outcome, reason, evidence)
+         VALUES (?1, ?2, ?3, json_extract(?4, '$'), ?5, ?6, ?7)",
+    )?;
+    let decisions = provenance::decisions(before, after);
+    for (position, decision) in (0u32..).zip(&decisions) {
+        insert.execute(params![
+            after.id(),
+            sequence,
+            position,
+            json(&decision.kind),
+            json(&decision.outcome),
+            json(&decision.reason),
+            json(&decision.evidence),
+        ])?;
+    }
+    Ok(())
+}
+
+/// Brings the schema up to date in one transaction, so that it is never half updated.
+fn migrate(db: &mut Connection, migrations: &[&str]) -> Result<(), Error> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let number = |name| tx.pragma_query_value(None, name, |row| row.get::<_, i32>(0));
+    let (application, version) = (number("application_id")?, number("user_version")?);
+    let tables: u32 = tx.query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))?;
+    if application != APPLICATION && (application, version, tables) != (0, 0, 0) {
+        return Err(Error::Unsupported("this database".into()));
+    }
+    let done = version as usize;
+    if done > migrations.len() {
+        return Err(Error::Unsupported(format!("database version {version}")));
+    }
+    if done == migrations.len() {
+        return Ok(());
+    }
+    for migration in &migrations[done..] {
+        tx.execute_batch(migration)?;
+    }
+    tx.pragma_update(None, "application_id", APPLICATION)?;
+    tx.pragma_update(None, "user_version", migrations.len() as i32)?;
+    Ok(tx.commit()?)
+}
+
+/// Tasks, prompts and results can be confidential.
+fn create_private(directory: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(directory)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FIRST: &str = "CREATE TABLE a (x INTEGER); INSERT INTO a VALUES (1);";
+
+    fn version(db: &Connection) -> i32 {
+        db.pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn migrations_run_once_and_in_order() {
+        let mut db = Connection::open_in_memory().unwrap();
+        migrate(&mut db, &[FIRST]).unwrap();
+        migrate(&mut db, &[FIRST]).unwrap();
+        assert_eq!(version(&db), 1);
+        let second = "ALTER TABLE a ADD COLUMN y INTEGER NOT NULL DEFAULT 7;";
+        migrate(&mut db, &[FIRST, second]).unwrap();
+        assert_eq!(version(&db), 2);
+        let row = db.query_row("SELECT x, y FROM a", [], |row| {
+            Ok((row.get::<_, i32>(0)?, row.get::<_, i32>(1)?))
+        });
+        assert_eq!(row.unwrap(), (1, 7));
+    }
+
+    #[test]
+    fn failed_migration_changes_nothing() {
+        let mut db = Connection::open_in_memory().unwrap();
+        migrate(&mut db, &[FIRST]).unwrap();
+        let broken = "DELETE FROM a; CREATE TABLE b (x INTEGER); CREATE TABLE b (x INTEGER);";
+        assert!(migrate(&mut db, &[FIRST, broken]).is_err());
+        assert_eq!(version(&db), 1);
+        let count = db.query_row("SELECT count(*) FROM a", [], |row| row.get::<_, i32>(0));
+        assert_eq!(count.unwrap(), 1);
+    }
+
+    #[test]
+    fn newer_and_foreign_databases_are_refused() {
+        let mut db = Connection::open_in_memory().unwrap();
+        migrate(&mut db, &[FIRST, "CREATE TABLE b (x INTEGER);"]).unwrap();
+        assert!(matches!(
+            migrate(&mut db, &[FIRST]),
+            Err(Error::Unsupported(_))
+        ));
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE theirs (x INTEGER);")
+            .unwrap();
+        assert!(matches!(
+            migrate(&mut db, &[FIRST]),
+            Err(Error::Unsupported(_))
+        ));
+    }
+}

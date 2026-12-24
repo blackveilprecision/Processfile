@@ -29,6 +29,10 @@ pub enum Input {
     Evidence,
 }
 
+/// The version of the decision rules. Raise it with every change that could make recorded events lead to other decisions,
+/// so that a run is only replayed by the rules that it was decided by.
+pub const RULES: u32 = 1;
+
 pub type Inputs = BTreeMap<Input, Digest>;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,7 +102,7 @@ pub struct Evidence {
     pub result: StageResult,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub enum Validity {
     Missing,
     Valid,
@@ -140,9 +144,9 @@ pub struct TrackedFinding {
     pub finding: Finding,
     pub disposition: Disposition,
     /// The evidence behind the disposition.
-    pub basis: Vec<String>,
+    pub basis: Vec<Reference>,
     /// Why it was reopened, each time. New evidence makes it a new question for the challenger.
-    pub reopened: Vec<Vec<String>>,
+    pub reopened: Vec<Vec<Reference>>,
     /// The last commit on which a reviewer saw it.
     pub seen_in: String,
 }
@@ -217,7 +221,7 @@ pub enum Next {
     Wait,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum End {
     Completed {
         result: StageResult,
@@ -235,7 +239,7 @@ pub enum End {
     Blocked(String),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Event {
     /// The attempt that `Next::Run` asked for is about to start.
     Started(Work),
@@ -256,16 +260,20 @@ pub enum Event {
         attempt: u32,
         found: MergeFound,
     },
-    Resumed,
-    /// A person's decision, made for the evidence with this identifier.
+    /// Answers the pause that `Run::revision` numbered.
+    Resumed {
+        revision: u32,
+    },
+    /// A person's decision, made in view of this evidence and as an answer to the wait with this revision.
     Decided {
+        revision: u32,
         evidence: Digest,
         action: Action,
     },
 }
 
 /// What the target shows about a merge attempt whose outcome was not reported.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MergeFound {
     Merged(String),
     /// The target still equals the base.
@@ -275,7 +283,7 @@ pub enum MergeFound {
     Unknown,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Action {
     Approve,
     Fix(String),
@@ -300,9 +308,28 @@ pub enum Refused {
     WrongStage,
     /// Based on evidence that is no longer current.
     Stale,
+    /// The command does not answer the current wait or pause, but was made before it, or for one that was answered.
+    Answered,
     /// The run does not wait for anything that a retry could change.
     NothingToRetry,
     NotApplicable,
+}
+
+/// What is known about an attempt, for example after a restart.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub enum AttemptState {
+    NotIssued,
+    /// Recorded as started, and possibly launched. Its end was not reported yet.
+    UnderWay {
+        /// A newer request or decision has overtaken it, so that its result will decide nothing.
+        superseded: bool,
+    },
+    /// A merge that ended without showing whether it changed the target.
+    Unclear,
+    /// Ended with a result. Only valid evidence counts.
+    Completed(Validity),
+    /// Ended without a usable result.
+    Ended,
 }
 
 /// How much of a limit was configured, how much was added by a person, and how much was used.
@@ -370,6 +397,8 @@ pub struct Run {
     unclear_merge: Option<Work>,
     /// Stop as soon as it is known that the last merge attempt did not succeed.
     cancelled: bool,
+    /// Rises whenever the run starts to wait or pause, and with every accepted command.
+    revision: u32,
     granted: BTreeMap<Limit, u32>,
     /// The current plan is, or replaces, the alternative that followed a failed reconciliation.
     alternative: bool,
@@ -400,6 +429,7 @@ impl Run {
             under_way: None,
             unclear_merge: None,
             cancelled: false,
+            revision: 0,
             granted: BTreeMap::new(),
             alternative: false,
             reviewed: None,
@@ -408,11 +438,20 @@ impl Run {
             target_read_for: None,
         };
         run.advance();
+        run.revision += u32::from(run.waits());
         run
     }
 
     pub fn id(&self) -> &str {
         &self.id
+    }
+
+    pub fn task(&self) -> &Digest {
+        &self.task
+    }
+
+    pub fn process(&self) -> &Process {
+        &self.process
     }
 
     pub fn status(&self) -> &Status {
@@ -458,6 +497,35 @@ impl Run {
         }
     }
 
+    /// Identifies the wait or pause that a command answers. The same evidence can lead to the same wait more than once, for
+    /// example when granted attempts are used up without a result, so `evidence_id` cannot tell one wait from the next.
+    pub fn revision(&self) -> u32 {
+        self.revision
+    }
+
+    /// The attempt that was started and has not been reported as ended.
+    pub fn under_way(&self) -> Option<&Work> {
+        self.under_way.as_ref()
+    }
+
+    pub fn attempt(&self, number: u32) -> AttemptState {
+        let is = |work: &Option<Work>| work.as_ref().is_some_and(|w| w.attempt == number);
+        if number == 0 || number > self.issued {
+            AttemptState::NotIssued
+        } else if let Some(work) = self.under_way.as_ref().filter(|w| w.attempt == number) {
+            AttemptState::UnderWay {
+                superseded: self.status == Status::Stopped || !self.is_current(work),
+            }
+        } else if is(&self.unclear_merge) {
+            AttemptState::Unclear
+        } else {
+            match self.evidence.iter().rposition(|e| e.attempt == number) {
+                Some(position) => AttemptState::Completed(self.validity_of(position)),
+                None => AttemptState::Ended,
+            }
+        }
+    }
+
     /// Identifies the evidence a person decides on. It changes whenever any of that evidence does.
     pub fn evidence_id(&self) -> Digest {
         Digest::of(&(self.approval_inputs(), &self.requests))
@@ -465,9 +533,15 @@ impl Run {
 
     /// The validity of a stage's latest evidence, with the reason if it is not valid.
     pub fn validity(&self, stage: Stage) -> Validity {
-        let Some(evidence) = self.latest(stage) else {
-            return Validity::Missing;
-        };
+        match self.evidence.iter().rposition(|e| e.stage == stage) {
+            Some(position) => self.validity_of(position),
+            None => Validity::Missing,
+        }
+    }
+
+    fn validity_of(&self, position: usize) -> Validity {
+        let evidence = &self.evidence[position];
+        let stage = evidence.stage;
         let request = self.latest_request(stage);
         if evidence.answers < request {
             return Validity::Superseded(request);
@@ -530,6 +604,7 @@ impl Run {
         if ended && !matches!(event, Event::Finished { .. }) {
             return Err(Refused::NotApplicable);
         }
+        let command = matches!(event, Event::Resumed { .. } | Event::Decided { .. });
         match event {
             Event::Started(work) => {
                 if self.next() != Next::Run(work.clone()) {
@@ -559,7 +634,10 @@ impl Run {
                 self.new_plan_dispute();
             }
             Event::MergeChecked { attempt, found } => self.merge_checked(attempt, found)?,
-            Event::Resumed => {
+            Event::Resumed { revision } => {
+                if revision != self.revision {
+                    return Err(Refused::Answered);
+                }
                 let Status::Paused { stage, .. } = self.status else {
                     return Err(Refused::NotApplicable);
                 };
@@ -569,10 +647,23 @@ impl Run {
                 self.counters.failures_in_a_row = 0;
                 self.status = Status::Running;
             }
-            Event::Decided { evidence, action } => self.decide(&evidence, action)?,
+            Event::Decided {
+                revision,
+                evidence,
+                action,
+            } => self.decide(revision, &evidence, action)?,
         }
         self.advance();
+        // Nothing but a command is accepted while the run waits, so a run that waits now has only just begun to.
+        self.revision += u32::from(command || self.waits());
         Ok(())
+    }
+
+    fn waits(&self) -> bool {
+        matches!(
+            self.status,
+            Status::Paused { .. } | Status::AwaitingHuman(_)
+        )
     }
 
     /// An observation counts only if the run asked for it, and for the evidence it asked about.
@@ -853,7 +944,8 @@ impl Run {
                 }
                 Recheck::Holds { evidence } if supported(&evidence) => None,
                 Recheck::Holds { .. } => {
-                    Some(vec!["not shown that the decision still applies".into()])
+                    let reason = "not shown that the decision still applies";
+                    Some(vec![Reference::Text(reason.into())])
                 }
                 Recheck::Reopened { evidence } => Some(evidence),
             };
@@ -917,7 +1009,8 @@ impl Run {
             match tracked.disposition {
                 Disposition::Fixed => {
                     tracked.disposition = disposition;
-                    tracked.reopened.push(vec!["raised again".into()]);
+                    let reason = Reference::Text("raised again".into());
+                    tracked.reopened.push(vec![reason]);
                 }
                 Disposition::Minor => tracked.disposition = disposition,
                 _ => {}
@@ -989,9 +1082,12 @@ impl Run {
 
     // Human decisions
 
-    fn decide(&mut self, evidence: &Digest, action: Action) -> Result<(), Refused> {
+    fn decide(&mut self, revision: u32, evidence: &Digest, action: Action) -> Result<(), Refused> {
         if *evidence != self.evidence_id() {
             return Err(Refused::Stale);
+        }
+        if revision != self.revision {
+            return Err(Refused::Answered);
         }
         if self.cancelled && !matches!(action, Action::Cancel | Action::Retry) {
             return Err(Refused::NotApplicable);

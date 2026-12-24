@@ -3,9 +3,11 @@
 
 mod common;
 use common::*;
+use processfile::config::Snapshot;
 use processfile::engine::*;
 use processfile::model::*;
 use processfile::policy::Disposition;
+use processfile::store::Store;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A small deterministic generator (SplitMix64), so that a failing seed can be repeated.
@@ -28,9 +30,8 @@ impl Random {
         options[self.below(options.len() as u64) as usize].clone()
     }
 
-    fn process(&mut self, base: &str) -> Process {
-        let mut process = process(base);
-        process.limits = Limits {
+    fn snapshot(&mut self) -> Snapshot {
+        let limits = Limits {
             plan_corrections: self.pick(&[0, 1, 2]),
             reconciliations: self.pick(&[0, 1, 2]),
             validation_repairs: self.pick(&[0, 1, 3]),
@@ -40,12 +41,9 @@ impl Random {
             stage_attempts: self.pick(&[0, 3, 20, 40, 40, 40]),
             retries: self.pick(&[0, 1, 2]),
         };
-        if self.one_in(3) {
-            let unit = process.checks["unit"].clone();
-            process.checks.insert("extra".into(), unit);
-        }
-        process.reviewer = Digest::of(&self.below(2));
-        process
+        let extra = self.one_in(3);
+        let reviewer = format!("Review {}.", self.below(2));
+        Snapshot::resolve(&files(&limits, extra, &reviewer)).unwrap()
     }
 
     fn answer(&mut self) -> Answer {
@@ -395,7 +393,7 @@ impl World {
                     );
                 }
             }
-            Event::TargetRead { .. } | Event::Resumed => {}
+            Event::TargetRead { .. } | Event::Resumed { .. } => {}
         }
     }
 
@@ -449,15 +447,22 @@ struct Walk {
     /// How many more times a person intervenes.
     patience: u64,
     tally: Tally,
+    mirror: Option<Mirror>,
 }
 
 impl Walk {
     fn new(seed: u64) -> (Self, Process) {
         let mut random = Random(seed);
-        let process = random.process("base");
+        let snapshot = random.snapshot();
+        let process = snapshot.process("base", environment()).unwrap();
+        // Some runs are stored too, and loaded again for every event. Each thread gets its share of them.
+        let stored = (seed / THREADS).is_multiple_of(40);
+        let open = Store::open_without_flush;
+        let mirror = stored.then(|| Mirror::new("run", &snapshot, "base", open).0);
         let walk = Walk {
             patience: random.below(8),
             random,
+            mirror,
             run: Run::new("run", "task", process.clone()),
             world: World::new(process.clone()),
             events: Vec::new(),
@@ -474,6 +479,9 @@ impl Walk {
     fn apply(&mut self, event: Event) -> Result<(), Refused> {
         let before = self.run.clone();
         let result = self.run.apply("run", event.clone());
+        if let Some(mirror) = &mut self.mirror {
+            mirror.follow(&before, &event, result, &self.run);
+        }
         if result.is_ok() {
             self.world.follow(&event);
             self.events.push(event);
@@ -485,8 +493,11 @@ impl Walk {
     }
 
     fn decide(&mut self, action: Action) -> Result<(), Refused> {
-        let evidence = self.run.evidence_id();
-        self.apply(Event::Decided { evidence, action })
+        self.apply(Event::Decided {
+            revision: self.run.revision(),
+            evidence: self.run.evidence_id(),
+            action,
+        })
     }
 
     /// Delivers an event that must be refused.
@@ -528,8 +539,12 @@ impl Walk {
             }
             5 => {
                 let evidence = Digest::of("earlier evidence");
-                let action = self.random.action();
-                ("outdated decision", Event::Decided { evidence, action })
+                let event = Event::Decided {
+                    revision: self.run.revision(),
+                    evidence,
+                    action: self.random.action(),
+                };
+                ("outdated decision", event)
             }
             _ => {
                 if self.events.is_empty() {
@@ -537,8 +552,6 @@ impl Walk {
                 }
                 let event = self.random.pick(&self.events);
                 match &event {
-                    // These may be repeated.
-                    Event::Resumed | Event::Decided { .. } => return,
                     Event::MergeChecked { found, .. } if *found == MergeFound::Unknown => return,
                     _ => ("delivered twice", event),
                 }
@@ -582,6 +595,15 @@ impl Walk {
         }
     }
 
+    fn refreshed_process(&mut self) -> Process {
+        let snapshot = self.random.snapshot();
+        if let Some(mirror) = &self.mirror {
+            mirror.store.save_snapshot(&snapshot).unwrap();
+        }
+        let process = snapshot.process(&self.world.target, environment());
+        process.unwrap()
+    }
+
     /// The next regular event, or `None` at the end.
     fn regular(&mut self, step: u32) -> Option<Event> {
         Some(match self.run.next() {
@@ -620,7 +642,7 @@ impl Walk {
             },
             Next::Refresh { evidence } => Event::Refreshed {
                 evidence,
-                process: Box::new(self.random.process(&self.world.target)),
+                process: Box::new(self.refreshed_process()),
                 candidate: Candidate {
                     commit: format!("refreshed {step}"),
                     ..self.world.candidate.clone().unwrap()
@@ -629,7 +651,8 @@ impl Walk {
             Next::Wait => match self.run.status().clone() {
                 Status::Paused { .. } => {
                     self.count("paused");
-                    Event::Resumed
+                    let revision = self.run.revision();
+                    Event::Resumed { revision }
                 }
                 Status::AwaitingHuman(wait) => {
                     self.count(match wait {
@@ -650,6 +673,7 @@ impl Walk {
                         return None;
                     }
                     Event::Decided {
+                        revision: self.run.revision(),
                         evidence: self.run.evidence_id(),
                         action: Action::Approve,
                     }
@@ -693,6 +717,14 @@ impl Walk {
                 if requests.any(|r| r.cause == Cause::Alternative) {
                     self.count("alternative plan");
                 }
+                if let Some(mirror) = &self.mirror {
+                    assert_eq!(mirror.store.replay("run").unwrap(), self.run);
+                    let history = mirror.store.history("run").unwrap();
+                    assert_eq!(history.len(), self.events.len() + 1);
+                    let report = mirror.store.inspect_artifacts().unwrap();
+                    assert!(report.flawed.is_empty());
+                    self.count("stored");
+                }
                 // The same recorded events lead to the same decisions.
                 let mut replay = Run::new("run", "task", process);
                 for event in self.events {
@@ -712,9 +744,10 @@ impl Walk {
     }
 }
 
+const THREADS: u64 = 8;
+
 #[test]
 fn random_runs_never_break_the_rules() {
-    const THREADS: u64 = 8;
     let total = std::thread::scope(|scope| {
         let workers: Vec<_> = (0..THREADS)
             .map(|n| {
@@ -722,7 +755,8 @@ fn random_runs_never_break_the_rules() {
                     let mut total = Tally::new();
                     for seed in (n..4000).step_by(THREADS as usize) {
                         let (walk, process) = Walk::new(seed);
-                        let tally = std::panic::catch_unwind(|| walk.walk(process))
+                        let walk = std::panic::AssertUnwindSafe(|| walk.walk(process));
+                        let tally = std::panic::catch_unwind(walk)
                             .unwrap_or_else(|_| panic!("seed {seed}"));
                         for (what, count) in tally {
                             *total.entry(what).or_default() += count;
@@ -757,6 +791,7 @@ fn random_runs_never_break_the_rules() {
         "request during work",
         "retried",
         "stopped",
+        "stored",
         "unasked check",
         "unasked read",
         "unclear merge did not happen",

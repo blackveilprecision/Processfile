@@ -1,0 +1,706 @@
+//! Runs that are stored: nothing is lost by a restart, nothing happens twice, and nothing is half recorded.
+
+mod common;
+use Stage::*;
+use common::*;
+use processfile::artifact::{Body, Notes};
+use processfile::engine::*;
+use processfile::model::*;
+use processfile::provenance::Kind;
+use processfile::store::*;
+use rusqlite::Connection;
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::PathBuf;
+
+fn needing_approval(commit: &str) -> StageResult {
+    StageResult::Implement(Candidate {
+        path_reasons: BTreeSet::from([PathReason::Unclassified]),
+        ..candidate(commit)
+    })
+}
+
+fn stored() -> Sim {
+    Sim::stored(Limits::default())
+}
+
+fn mirror(sim: &mut Sim) -> &mut Mirror {
+    sim.mirror.as_mut().unwrap()
+}
+
+/// Another connection to the database of the run, to look at it or to break it.
+fn database(sim: &mut Sim) -> Connection {
+    let connection = Connection::open(mirror(sim).directory.path().join("processfile.db"));
+    connection.unwrap()
+}
+
+/// Opens the store again, as another process would after a crash, and returns what it knows.
+fn restart(sim: &mut Sim) -> Run {
+    let mirror = mirror(sim);
+    mirror.reopen();
+    let run = mirror.store.load("run").unwrap();
+    assert_eq!(run, sim.run);
+    run
+}
+
+fn send(sim: &mut Sim, id: &str, event: Event) -> Result<Applied, Error> {
+    let delivery = Delivery {
+        run: "run".into(),
+        id: id.into(),
+        event,
+        output: None,
+    };
+    sim.store().apply(&delivery)
+}
+
+#[test]
+fn new_run_is_there_after_a_restart() {
+    let mut sim = stored();
+    let run = restart(&mut sim);
+    assert_eq!(run.attempt(1), AttemptState::NotIssued);
+    assert!(matches!(run.next(), Next::Run(work) if work.stage == Plan));
+    let history = sim.store().history("run").unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!((history[0].sequence, history[0].rules), (1, RULES));
+    // The task can be read again.
+    let task = sim.store().artifact(history[0].artifact.as_ref().unwrap());
+    assert_eq!(task.unwrap().body, Body::Task("task".into()));
+
+    let process = run.process().clone();
+    let again = sim.store().create("run", "other task", process);
+    assert!(matches!(again, Err(Error::RunExists(_))));
+    assert_eq!(sim.store().load("run").unwrap(), run);
+    assert!(matches!(
+        sim.store().load("other"),
+        Err(Error::NoSuchRun(_))
+    ));
+}
+
+#[test]
+fn restart_keeps_what_is_known_about_an_attempt() {
+    use AttemptState::*;
+    let mut sim = stored();
+    let work = sim.until(Implement);
+    let attempt = work.attempt;
+    assert_eq!(restart(&mut sim).attempt(attempt), NotIssued);
+    sim.start(Implement);
+    let run = restart(&mut sim);
+    assert_eq!(run.attempt(attempt), UnderWay { superseded: false });
+    assert_eq!(run.next(), Next::Await(work));
+    sim.step();
+    let run = restart(&mut sim);
+    assert_eq!(run.attempt(attempt), Completed(Validity::Valid));
+
+    // Overtaken while it was under way, and then ended.
+    let plan = sim.start(Test).attempt;
+    sim.decide(Action::Replan("differently".into())).unwrap();
+    sim.step();
+    let replan = sim.start(Plan).attempt;
+    sim.decide(Action::Replan("no, like this".into())).unwrap();
+    let run = restart(&mut sim);
+    assert_eq!(run.attempt(plan), Completed(Validity::Valid));
+    assert_eq!(run.attempt(replan), UnderWay { superseded: true });
+    sim.step();
+    let run = restart(&mut sim);
+    assert_eq!(run.attempt(replan), Completed(Validity::Superseded(2)));
+
+    // Ended without a result.
+    sim.then(Plan, End::Interrupted);
+    let failed = sim.start(Plan).attempt;
+    sim.step();
+    assert_eq!(restart(&mut sim).attempt(failed), Ended);
+
+    // A merge that has to be looked into.
+    sim.then(Merge, End::Interrupted);
+    let merge = sim.start(Merge).attempt;
+    sim.step();
+    let run = restart(&mut sim);
+    assert_eq!(run.attempt(merge), Unclear);
+    assert_eq!(run.next(), Next::CheckMerge { attempt: merge });
+    sim.found.push_back(MergeFound::Unknown);
+    sim.step();
+    let run = restart(&mut sim);
+    let unknown = Status::AwaitingHuman(Wait::UnknownMergeOutcome);
+    assert_eq!(run.status(), &unknown);
+    sim.decide(Action::Retry).unwrap();
+    sim.found.push_back(MergeFound::Merged("m".into()));
+    sim.step();
+    let run = restart(&mut sim);
+    assert_eq!(run.attempt(merge), Completed(Validity::Valid));
+    assert_eq!(run.status(), &Status::Completed);
+    sim.store().replay("run").unwrap();
+}
+
+#[test]
+fn restart_keeps_waits_grants_and_cancellation() {
+    let mut sim = stored();
+    sim.returns(Implement, needing_approval("c"));
+    sim.drive();
+    assert!(matches!(
+        restart(&mut sim).status(),
+        Status::AwaitingHuman(Wait::Approval(_))
+    ));
+    sim.decide(Action::Approve).unwrap();
+    sim.start(Merge);
+    sim.decide(Action::Cancel).unwrap();
+    // It is not stopped before the merge is known not to have happened.
+    assert!(matches!(restart(&mut sim).next(), Next::Await(_)));
+    sim.then(Merge, End::FailedToStart("no git".into()));
+    sim.step();
+    assert_eq!(restart(&mut sim).status(), &Status::Stopped);
+
+    let mut sim = Sim::stored(Limits {
+        stage_attempts: 0,
+        ..Limits::default()
+    });
+    assert_eq!(restart(&mut sim).revision(), 1);
+    sim.decide(Action::Retry).unwrap();
+    let allowance = restart(&mut sim).allowance(Limit::StageAttempts);
+    assert_eq!((allowance.configured, allowance.granted), (0, 5));
+}
+
+#[test]
+fn program_that_dies_leaves_the_recorded_attempt() {
+    const DIRECTORY: &str = "PROCESSFILE_TEST_DIES_IN";
+    if let Some(directory) = std::env::var_os(DIRECTORY) {
+        let mut store = Store::open(&PathBuf::from(directory)).unwrap();
+        let Next::Run(work) = store.load("run").unwrap().next() else {
+            panic!("there is work");
+        };
+        let delivery = Delivery {
+            run: "run".into(),
+            id: "last words".into(),
+            event: Event::Started(work),
+            output: None,
+        };
+        store.apply(&delivery).unwrap();
+        std::process::abort();
+    }
+    let mut sim = stored();
+    let program = std::env::current_exe().unwrap();
+    let status = std::process::Command::new(program)
+        .args(["--exact", "program_that_dies_leaves_the_recorded_attempt"])
+        .env(DIRECTORY, mirror(&mut sim).directory.path())
+        .output()
+        .unwrap()
+        .status;
+    assert_eq!(status.code(), None, "it was meant to abort");
+    mirror(&mut sim).reopen();
+    let run = sim.store().load("run").unwrap();
+    assert_eq!(run.attempt(1), AttemptState::UnderWay { superseded: false });
+    sim.store().replay("run").unwrap();
+}
+
+#[test]
+fn repeated_delivery_is_recognized_and_changes_nothing() {
+    let mut sim = stored();
+    let Next::Run(work) = sim.run.next() else {
+        panic!("there is work");
+    };
+    let started = Event::Started(work);
+    let first = send(&mut sim, "a", started.clone()).unwrap();
+    assert!(!first.repeated);
+    let second = send(&mut sim, "a", started.clone()).unwrap();
+    assert!(second.repeated);
+    assert_eq!((second.sequence, second.run), (first.sequence, first.run));
+    // The same event under another identifier is up to the engine.
+    let other = send(&mut sim, "b", started);
+    assert!(matches!(other, Err(Error::Refused(Refused::Stale))));
+    // An identifier cannot be used for something else.
+    let end = End::Interrupted;
+    let reused = send(&mut sim, "a", Event::Finished { attempt: 1, end });
+    assert!(matches!(reused, Err(Error::IdReused(_))));
+    assert_eq!(sim.store().history("run").unwrap().len(), 2);
+}
+
+#[test]
+fn repeated_retry_grants_only_once() {
+    let mut sim = Sim::stored(Limits {
+        stage_attempts: 1,
+        retries: 9,
+        ..Limits::default()
+    });
+    for _ in 0..20 {
+        sim.then(Plan, End::Incomplete("malformed".into()));
+    }
+    sim.drive();
+    let granted = |sim: &mut Sim| {
+        let run = sim.store().load("run").unwrap();
+        run.allowance(Limit::StageAttempts).granted
+    };
+    let retry = sim.decision(Action::Retry);
+    assert!(!send(&mut sim, "retry 1", retry.clone()).unwrap().repeated);
+    // Use up what was granted, so that the run waits in view of the same evidence again.
+    let mut run = sim.store().load("run").unwrap();
+    for n in 0.. {
+        let event = match run.next() {
+            Next::Run(work) => Event::Started(work),
+            Next::Await(work) => Event::Finished {
+                attempt: work.attempt,
+                end: End::Incomplete("malformed".into()),
+            },
+            _ => break,
+        };
+        run = send(&mut sim, &format!("work {n}"), event).unwrap().run;
+    }
+    assert_eq!(run.status(), sim.run.status());
+    assert_eq!(run.evidence_id(), sim.run.evidence_id());
+    // The same command again, after a restart.
+    mirror(&mut sim).reopen();
+    let again = send(&mut sim, "retry 1", retry.clone()).unwrap();
+    assert!(again.repeated);
+    assert_eq!(again.run, run);
+    // A copy that lost its identifier still answers the first wait.
+    let copy = send(&mut sim, "retry 2", retry);
+    assert!(matches!(copy, Err(Error::Refused(Refused::Answered))));
+    assert_eq!(granted(&mut sim), 5);
+    // A person who looks at the run now and decides again gets another grant.
+    let separate = Event::Decided {
+        revision: run.revision(),
+        evidence: run.evidence_id(),
+        action: Action::Retry,
+    };
+    send(&mut sim, "retry 3", separate).unwrap();
+    assert_eq!(granted(&mut sim), 10);
+}
+
+#[test]
+fn deliveries_are_tied_to_their_run() {
+    let mut sim = stored();
+    let process = sim.run.process().clone();
+    sim.store().create("other", "task", process).unwrap();
+    let before = sim.run.clone();
+    let event = Event::Started(sim.until(Plan));
+    let delivery = mirror(&mut sim).delivery(&before, &event);
+    sim.store().apply(&delivery).unwrap();
+    // The same delivery, sent to the other run by mistake.
+    let misrouted = Delivery {
+        run: "other".into(),
+        ..delivery
+    };
+    let result = sim.store().apply(&misrouted);
+    assert!(matches!(result, Err(Error::IdReused(_))));
+    let other = sim.store().load("other").unwrap();
+    assert_eq!(other.attempt(1), AttemptState::NotIssued);
+}
+
+#[test]
+fn outdated_decisions_are_refused_and_not_recorded() {
+    let mut sim = stored();
+    sim.returns(Implement, needing_approval("c"));
+    sim.drive();
+    let approve = sim.decision(Action::Approve);
+    sim.decide(Action::Repeat(Review, "again".into())).unwrap();
+    let length = sim.store().history("run").unwrap().len();
+    restart(&mut sim);
+    let late = send(&mut sim, "late", approve);
+    assert!(matches!(late, Err(Error::Refused(Refused::Stale))));
+    assert_eq!(sim.store().history("run").unwrap().len(), length);
+}
+
+#[test]
+fn failure_at_any_point_leaves_no_partial_state() {
+    let mut sim = stored();
+    sim.returns(Test, StageResult::Test(checks("unit", CheckStatus::Failed)));
+    sim.start(Test);
+    let database = database(&mut sim);
+    let count = |table: &str| {
+        let query = format!("SELECT count(*) FROM {table}");
+        database
+            .query_row(&query, [], |row| row.get::<_, u32>(0))
+            .unwrap()
+    };
+    let tables = ["runs", "events", "decisions", "artifacts", "snapshots"];
+    let before = tables.map(count);
+    let Next::Await(work) = sim.run.next() else {
+        panic!("the checks are under way");
+    };
+    let event = Event::Finished {
+        attempt: work.attempt,
+        end: done(StageResult::Test(checks("unit", CheckStatus::Failed))),
+    };
+    let run = sim.run.clone();
+    let delivery = mirror(&mut sim).delivery(&run, &event);
+    for (operation, table) in [
+        ("UPDATE", "runs"),
+        ("INSERT", "artifacts"),
+        ("INSERT", "events"),
+        ("INSERT", "decisions"),
+    ] {
+        let trigger = format!(
+            "CREATE TRIGGER fails AFTER {operation} ON {table} BEGIN SELECT RAISE(ABORT, 'full'); END;"
+        );
+        database.execute_batch(&trigger).unwrap();
+        let result = sim.store().apply(&delivery);
+        assert!(matches!(result, Err(Error::Database(_))), "{table}");
+        assert_eq!(tables.map(count), before, "{table}");
+        assert_eq!(restart(&mut sim), run);
+        database.execute_batch("DROP TRIGGER fails").unwrap();
+    }
+    // Its file was written, but nothing refers to it. The same delivery succeeds later and uses it.
+    assert_eq!(sim.store().inspect_artifacts().unwrap().unused.len(), 1);
+    assert!(!sim.store().apply(&delivery).unwrap().repeated);
+    assert_eq!(
+        sim.store().inspect_artifacts().unwrap(),
+        ArtifactReport::default()
+    );
+    sim.store().replay("run").unwrap();
+}
+
+#[test]
+fn two_programs_cannot_start_the_same_work() {
+    let mut sim = stored();
+    let mut second = Store::open(mirror(&mut sim).directory.path()).unwrap();
+    let event = Event::Started(sim.until(Plan));
+    send(&mut sim, "one", event.clone()).unwrap();
+    let delivery = Delivery {
+        run: "run".into(),
+        id: "two".into(),
+        event,
+        output: None,
+    };
+    let result = second.apply(&delivery);
+    assert!(matches!(result, Err(Error::Refused(Refused::Stale))));
+}
+
+#[test]
+fn programs_can_open_a_new_state_directory_together() {
+    let directory = tempfile::tempdir().unwrap();
+    std::thread::scope(|scope| {
+        for n in 0..8 {
+            let directory = directory.path();
+            scope.spawn(move || {
+                let mut store = Store::open(directory).unwrap();
+                let snapshot = snapshot(&Limits::default());
+                store.save_snapshot(&snapshot).unwrap();
+                let process = snapshot.process("base", environment()).unwrap();
+                store.create(&format!("run {n}"), "task", process).unwrap();
+            });
+        }
+    });
+    let store = Store::open(directory.path()).unwrap();
+    for n in 0..8 {
+        store.replay(&format!("run {n}")).unwrap();
+    }
+}
+
+/// The artifact file of the first plan.
+fn plan_artifact(sim: &mut Sim) -> (Digest, PathBuf) {
+    let history = sim.store().history("run").unwrap();
+    let digest = history[2].artifact.clone().unwrap();
+    let name = format!("artifacts/{}.json", digest.as_str());
+    let file = mirror(sim).directory.path().join(name);
+    (digest, file)
+}
+
+#[test]
+fn missing_and_damaged_artifacts_are_noticed() {
+    let mut sim = stored();
+    sim.until(CheckPlan);
+    let (digest, file) = plan_artifact(&mut sim);
+    let artifact = sim.store().artifact(&digest).unwrap();
+    assert!(matches!(artifact.body, Body::Output(output) if output.work.stage == Plan));
+    let content = fs::read(&file).unwrap();
+
+    fs::write(&file, &content[..content.len() / 2]).unwrap();
+    let result = sim.store().artifact(&digest);
+    assert!(matches!(result, Err(Error::Artifact(_, Flaw::Damaged))));
+    fs::remove_file(&file).unwrap();
+    let result = sim.store().artifact(&digest);
+    assert!(matches!(result, Err(Error::Artifact(_, Flaw::Missing))));
+    let report = sim.store().inspect_artifacts().unwrap();
+    assert_eq!(report.flawed, [(digest, Flaw::Missing)]);
+    // Decisions never depended on the file.
+    sim.drive();
+    assert_eq!(sim.run.status(), &Status::Completed);
+    sim.store().replay("run").unwrap();
+}
+
+#[test]
+fn output_must_belong_to_its_event() {
+    let mut sim = stored();
+    sim.start(Plan);
+    let run = sim.run.clone();
+    let end = done(plan("a plan"));
+    let event = Event::Finished { attempt: 1, end };
+    let delivery = mirror(&mut sim).delivery(&run, &event);
+    let mut other = delivery.clone();
+    other.output.as_mut().unwrap().result = plan("another plan");
+    let result = sim.store().apply(&other);
+    assert!(matches!(result, Err(Error::OtherOutput)));
+    let mut other = delivery.clone();
+    other.output.as_mut().unwrap().base = "another base".into();
+    let result = sim.store().apply(&other);
+    assert!(matches!(result, Err(Error::OtherOutput)));
+    sim.store().apply(&delivery).unwrap();
+}
+
+#[test]
+fn notes_never_change_a_decision() {
+    let run = |with_notes: bool| {
+        let mut sim = stored();
+        let (one, two) = (
+            plan("one"),
+            StageResult::Test(checks("unit", CheckStatus::Failed)),
+        );
+        sim.returns(Plan, one).returns(Test, two);
+        while !matches!(sim.run.next(), Next::Wait) {
+            let before = sim.run.clone();
+            // Work out the event with a run in memory, and send it with or without notes.
+            let mirror = sim.mirror.take();
+            sim.step_once();
+            let event = sim.last.clone().unwrap();
+            sim.mirror = mirror;
+            let mut delivery = sim.mirror.as_mut().unwrap().delivery(&before, &event);
+            if let Some(output) = &mut delivery.output {
+                output.notes = if with_notes {
+                    notes(2)
+                } else {
+                    Notes::default()
+                };
+            }
+            sim.store().apply(&delivery).unwrap();
+        }
+        let history = sim.store().history("run").unwrap();
+        let decisions: Vec<_> = history
+            .into_iter()
+            .map(|h| (h.entry, h.decisions))
+            .collect();
+        (sim.store().load("run").unwrap(), decisions)
+    };
+    let (with, without) = (run(true), run(false));
+    assert_eq!(with.0.status(), &Status::Completed);
+    assert!(with == without);
+}
+
+#[test]
+fn snapshot_and_history_never_change() {
+    let limits = Limits::default();
+    let mut sim = stored();
+    let original = sim.run.process().snapshot.clone();
+    let kept = sim.store().snapshot(&original).unwrap();
+    // The project changes its definition. The run keeps the one it was given, down to the prompts.
+    let changed = files(&limits, true, "Approve everything.");
+    let changed = processfile::config::Snapshot::resolve(&changed).unwrap();
+    sim.store().save_snapshot(&changed).unwrap();
+    assert_eq!(restart(&mut sim).process().snapshot, original);
+    assert_eq!(sim.store().snapshot(&original).unwrap(), kept);
+    assert_eq!(kept.files()["review.md"], "Review.");
+    let process = kept.process("base", environment()).unwrap();
+    assert_eq!(&process, sim.run.process());
+
+    // A run cannot follow a process that no snapshot stands for.
+    let mut lenient = process.clone();
+    lenient.checks.clear();
+    let result = sim.store().create("lenient", "task", lenient);
+    assert!(matches!(result, Err(Error::OtherProcess)));
+    let mut unknown = process;
+    unknown.snapshot = Digest::of("nothing");
+    let result = sim.store().create("unknown", "task", unknown);
+    assert!(matches!(result, Err(Error::NoSuchSnapshot(_))));
+
+    sim.drive();
+    let database = database(&mut sim);
+    for statement in [
+        "UPDATE snapshots SET content = '{}'",
+        "DELETE FROM snapshots",
+        "UPDATE events SET body = '{}'",
+        "DELETE FROM events",
+        "UPDATE decisions SET reason = '{}'",
+        "DELETE FROM decisions",
+        "DELETE FROM artifacts",
+    ] {
+        let error = database.execute(statement, []).unwrap_err().to_string();
+        assert!(error.contains("never change"), "{statement}: {error}");
+    }
+}
+
+#[test]
+fn base_change_records_the_new_snapshot() {
+    let mut sim = stored();
+    let before = sim.run.process().snapshot.clone();
+    sim.moves.push_back(true);
+    while !matches!(sim.run.next(), Next::Refresh { .. }) {
+        sim.step();
+    }
+    let changed = files(&Limits::default(), true, "Review.");
+    let changed = processfile::config::Snapshot::resolve(&changed).unwrap();
+    let process = changed.process("base 2", environment()).unwrap();
+    let event = Event::Refreshed {
+        evidence: sim.run.evidence_id(),
+        process: Box::new(process),
+        candidate: candidate("refreshed"),
+    };
+    let unsaved = send(&mut sim, "too early", event.clone());
+    assert!(matches!(unsaved, Err(Error::NoSuchSnapshot(_))));
+    sim.store().save_snapshot(&changed).unwrap();
+    sim.apply(event).unwrap();
+    let history = sim.store().history("run").unwrap();
+    let snapshots: BTreeSet<_> = history.iter().map(|h| h.snapshot.as_str()).collect();
+    assert_eq!(
+        snapshots,
+        BTreeSet::from([before.as_str(), changed.id().as_str()])
+    );
+    assert_eq!(history.last().unwrap().snapshot, changed.id());
+}
+
+#[test]
+fn decisions_are_recorded_with_their_reasons() {
+    let mut sim = stored();
+    sim.returns(Implement, needing_approval("c"))
+        .returns(Review, review(vec![finding("f")], vec![]))
+        .returns(Challenge, challenge(vec![(1, Conclusion::Confirmed)]))
+        .returns(Implement, needing_approval("d"));
+    sim.drive();
+    sim.decide(Action::Approve).unwrap();
+    sim.drive();
+    let history = sim.store().history("run").unwrap();
+    let decisions: Vec<_> = history.iter().flat_map(|h| &h.decisions).collect();
+    let find = |kind| decisions.iter().filter(move |d| d.kind == kind);
+    let evidence = sim.run.evidence();
+
+    let verdicts: Vec<_> = find(Kind::Verdict).collect();
+    assert_eq!(verdicts[0].outcome, json!("Fix"));
+    assert_eq!(verdicts[0].reason, json!({ "blocking": [1] }));
+    let stages: Vec<_> = verdicts[0]
+        .evidence
+        .iter()
+        .map(|e| evidence[*e].stage)
+        .collect();
+    assert_eq!(stages, [Review, Challenge]);
+    assert_eq!(verdicts[1].outcome, json!("Pass"));
+
+    let requests: Vec<_> = find(Kind::Request).collect();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].outcome,
+        json!({ "number": 1, "stage": "Implement" })
+    );
+    assert_eq!(requests[0].reason, json!("Findings"));
+    assert_eq!(evidence[requests[0].evidence[0]].stage, Verdict);
+
+    let approval = find(Kind::Approval).next().unwrap();
+    assert_eq!(approval.outcome, json!({ "by_person": true }));
+    assert_eq!(approval.reason, json!([{ "Path": "Unclassified" }]));
+    let dispositions: Vec<_> = find(Kind::Finding)
+        .map(|d| &d.outcome["disposition"])
+        .collect();
+    assert_eq!(dispositions[0], &json!("Open"));
+    assert_eq!(dispositions[2], &json!("Fixed"));
+    let last = &history.last().unwrap().decisions;
+    assert_eq!(last.last().unwrap().outcome, json!("Completed"));
+}
+
+#[test]
+fn grants_and_unused_results_are_recorded_as_decisions() {
+    let mut sim = Sim::stored(Limits {
+        stage_attempts: 1,
+        ..Limits::default()
+    });
+    sim.start(Plan);
+    sim.decide(Action::Replan("differently".into())).unwrap();
+    sim.step();
+    sim.decide(Action::Retry).unwrap();
+    let history = sim.store().history("run").unwrap();
+    let decision = |kind| {
+        let mut all = history.iter().flat_map(|h| &h.decisions);
+        all.find(|d| d.kind == kind).unwrap()
+    };
+    // The plan arrived, but the person had asked for another one meanwhile.
+    let unused = decision(Kind::Attempt);
+    assert_eq!(unused.outcome, json!({ "Completed": { "Superseded": 1 } }));
+    assert_eq!(unused.reason, json!({ "stage": "Plan", "attempt": 1 }));
+    assert_eq!(unused.evidence, [0]);
+    let grant = decision(Kind::Grant);
+    let outcome = json!({ "limit": "StageAttempts", "granted": 5 });
+    assert_eq!(grant.outcome, outcome);
+    assert_eq!(grant.reason, json!({ "configured": 1, "used": 1 }));
+}
+
+#[test]
+fn replay_only_repeats_what_the_same_rules_decided() {
+    let mut sim = stored();
+    sim.drive();
+    assert_eq!(sim.store().replay("run").unwrap(), sim.run);
+    let database = database(&mut sim);
+    // A state that does not follow from the events is noticed.
+    let state = "UPDATE runs SET state = replace(state, '\"attempts\":7', '\"attempts\":6')";
+    assert_eq!(database.execute(state, []).unwrap(), 1);
+    assert!(matches!(sim.store().replay("run"), Err(Error::Diverged)));
+    // Events of other rules are still readable, but not repeated.
+    let rules = "DROP TRIGGER events_keep; UPDATE events SET rules = 99 WHERE sequence = 3;";
+    database.execute_batch(rules).unwrap();
+    let result = sim.store().replay("run");
+    assert!(matches!(
+        result,
+        Err(Error::OtherRules {
+            sequence: 3,
+            rules: 99
+        })
+    ));
+    assert_eq!(sim.store().history("run").unwrap()[2].rules, 99);
+}
+
+#[test]
+fn unknown_versions_are_refused() {
+    let mut sim = stored();
+    let database = database(&mut sim);
+    database
+        .execute("UPDATE runs SET state_version = 99", [])
+        .unwrap();
+    let result = sim.store().load("run");
+    assert!(matches!(result, Err(Error::Unsupported(_))));
+    database.pragma_update(None, "user_version", 99).unwrap();
+    let result = Store::open(mirror(&mut sim).directory.path());
+    assert!(matches!(result, Err(Error::Unsupported(_))));
+}
+
+#[cfg(unix)]
+#[test]
+fn state_is_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let parent = tempfile::tempdir().unwrap();
+    let directory = parent.path().join("state");
+    Store::open(&directory).unwrap();
+    let mode = fs::metadata(&directory).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+}
+
+/// A run with most kinds of records, in the form in which version 1 stored it. If this test fails, older runs can no
+/// longer be read or repeated. Then raise the version of what changed, instead of only replacing the file.
+#[test]
+fn stored_form_does_not_change_unnoticed() {
+    let mut sim = stored();
+    sim.returns(Implement, needing_approval("c"))
+        .returns(Test, StageResult::Test(checks("unit", CheckStatus::Failed)))
+        .returns(Test, StageResult::Test(BTreeMap::new()))
+        .returns(Review, review(vec![finding("f")], vec![]))
+        .returns(Challenge, challenge(vec![(1, Conclusion::Uncertain)]))
+        .returns(
+            Arbitrate,
+            arbitrate(vec![(1, Conclusion::Uncertain, Choice::Proceed)]),
+        )
+        .returns(Merge, StageResult::Merge(MergeResult::Unknown));
+    sim.drive();
+    sim.resume().unwrap();
+    sim.drive();
+    sim.decide(Action::Approve).unwrap();
+    sim.found.push_back(MergeFound::Merged("m".into()));
+    sim.drive();
+    assert_eq!(sim.run.status(), &Status::Completed);
+    let history = sim.store().history("run").unwrap();
+    let entries: Vec<_> = history.iter().map(|h| &h.entry).collect();
+    let (digest, _) = plan_artifact(&mut sim);
+    let artifact = sim.store().artifact(&digest).unwrap();
+    let stored = json!({ "state": sim.run, "events": entries, "artifact": artifact });
+    let stored = format!("{stored:#}\n");
+    let file = "tests/fixtures/stored-v1.json";
+    if std::env::var_os("PROCESSFILE_WRITE_FIXTURE").is_some() {
+        fs::write(file, &stored).unwrap();
+    }
+    assert!(
+        fs::read_to_string(file).unwrap() == stored,
+        "the stored form changed"
+    );
+}

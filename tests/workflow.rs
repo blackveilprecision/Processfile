@@ -34,7 +34,7 @@ fn successful_run_merges_automatically() {
     for stage in [ArbitratePlan, Challenge, Arbitrate] {
         assert_eq!(sim.run.validity(stage), Validity::Missing);
     }
-    assert_eq!(sim.apply(Event::Resumed), Err(Refused::NotApplicable));
+    assert_eq!(sim.resume(), Err(Refused::NotApplicable));
 }
 
 #[test]
@@ -102,6 +102,7 @@ fn repeated_review_is_a_full_review_and_keeps_independent_evidence() {
         .unwrap();
     // A second person, who decided on the same evidence at the same time, is refused.
     let second = Event::Decided {
+        revision: sim.run.revision(),
         evidence: approval_for.clone(),
         action: Action::Fix("me too".into()),
     };
@@ -114,6 +115,7 @@ fn repeated_review_is_a_full_review_and_keeps_independent_evidence() {
     assert_eq!(sim.run.validity(PreMerge), Validity::Valid);
     // Approving what was shown before the repetition is refused, although the candidate is the same.
     let old = Event::Decided {
+        revision: sim.run.revision(),
         evidence: approval_for,
         action: Action::Approve,
     };
@@ -216,7 +218,7 @@ fn check_without_result_is_repeated_and_never_counts_as_passed() {
         // The outcome is kept, and resuming asks for the checks again and not for a change.
         let last = sim.run.evidence().last().unwrap();
         assert_eq!(last.result, StageResult::Test(results));
-        sim.apply(Event::Resumed).unwrap();
+        sim.resume().unwrap();
         assert_eq!(
             sim.run.requests()[0].cause,
             Cause::ChecksWithoutResult(Test)
@@ -261,7 +263,7 @@ fn failure_is_repaired_while_another_check_stays_unresolved() {
     };
     assert_eq!(sim.run.status(), &paused);
     assert_eq!(sim.run.requests().len(), 1);
-    sim.apply(Event::Resumed).unwrap();
+    sim.resume().unwrap();
     assert_eq!(sim.drive(), [Test, Review, PreMerge, Merge]);
     assert!(sim.run.unresolved_checks().is_empty());
 }
@@ -421,7 +423,7 @@ fn arbiter_cannot_waive_facts_requirements_or_assumptions() {
     use ObjectionKind::*;
     for kind in [WrongFact, MissingRequirement, InvalidAssumption] {
         let unsupported = PlanRuling::Refuted {
-            evidence: vec![" ".into()],
+            evidence: vec![Reference::Text(" ".into())],
         };
         for ruling in [PlanRuling::Proceed(judgment(false)), unsupported] {
             let mut sim = deadlocked(kind, vec![ruling]);
@@ -582,7 +584,7 @@ fn usage_limit_pauses_at_once_and_uses_up_nothing() {
                 reason
             }
         );
-        sim.apply(Event::Resumed).unwrap();
+        sim.resume().unwrap();
     }
     sim.drive();
     assert_eq!(sim.run.status(), &Status::Completed);
@@ -660,6 +662,72 @@ fn grant_ends_with_the_count_it_extends() {
     sim.decide(Action::Replan("differently".into())).unwrap();
     let allowance = sim.run.allowance(Limit::Reconciliations);
     assert_eq!((allowance.granted, allowance.used), (0, 0));
+}
+
+#[test]
+fn late_copy_of_a_command_does_nothing() {
+    // The granted attempts are used up without any result, so the run waits again in view of the same evidence.
+    let mut limited = process("base");
+    limited.limits.stage_attempts = 2;
+    limited.limits.retries = 9;
+    let mut sim = Sim::with(limited);
+    for _ in 0..20 {
+        sim.then(Implement, End::Incomplete("malformed".into()));
+    }
+    sim.drive();
+    let retry = sim.decision(Action::Retry);
+    let evidence = sim.run.evidence_id();
+    sim.apply(retry.clone()).unwrap();
+    refused(&mut sim, retry.clone(), Refused::Answered);
+    sim.drive();
+    assert_eq!(sim.wait(), &Wait::Limit(Limit::StageAttempts));
+    assert_eq!(sim.run.evidence_id(), evidence);
+    refused(&mut sim, retry, Refused::Answered);
+    assert_eq!(sim.run.allowance(Limit::StageAttempts).granted, 5);
+    // A new retry answers the new wait.
+    sim.decide(Action::Retry).unwrap();
+    assert_eq!(sim.run.allowance(Limit::StageAttempts).granted, 10);
+
+    // Resuming allows more attempts too.
+    let mut sim = Sim::new();
+    for _ in 0..20 {
+        sim.then(Plan, End::Incomplete("malformed".into()));
+    }
+    sim.drive();
+    let revision = sim.run.revision();
+    sim.apply(Event::Resumed { revision }).unwrap();
+    sim.drive();
+    refused(&mut sim, Event::Resumed { revision }, Refused::Answered);
+    sim.resume().unwrap();
+}
+
+#[test]
+fn command_for_an_answered_wait_or_changed_evidence_is_refused() {
+    let mut sim = Sim::new();
+    sim.returns(Merge, StageResult::Merge(MergeResult::Unknown));
+    sim.found.push_back(MergeFound::Unknown);
+    sim.drive();
+    // Two people answer the same wait. The second one learns that it was answered.
+    let second = sim.decision(Action::Fix("another idea".into()));
+    sim.decide(Action::Retry).unwrap();
+    refused(&mut sim, second, Refused::Answered);
+    // A command sent while the run was working does not answer a wait that began later.
+    let mut limited = process("base");
+    limited.limits.stage_attempts = 1;
+    let mut sim = Sim::with(limited);
+    sim.then(Plan, End::Incomplete("malformed".into()));
+    let early = sim.decision(Action::Retry);
+    let evidence = sim.run.evidence_id();
+    sim.drive();
+    assert_eq!(sim.run.evidence_id(), evidence);
+    refused(&mut sim, early, Refused::Answered);
+    // Changed evidence is reported as such.
+    let mut sim = Sim::new();
+    sim.returns(Implement, needing_approval("c"));
+    sim.drive();
+    let approve = sim.decision(Action::Approve);
+    sim.decide(Action::Fix("rename it".into())).unwrap();
+    refused(&mut sim, approve, Refused::Stale);
 }
 
 #[test]
