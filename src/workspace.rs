@@ -557,7 +557,15 @@ mod tests {
         let found = definition(&user, None).unwrap();
         let (clone, runs) = (path("clone.git"), path("run"));
         let workspace = Workspace::of(&user, &clone, &runs, "run", &base);
+        // Git was cut off while it created the worktree.
+        fs::create_dir_all(workspace.work.directory()).unwrap();
+        fs::write(workspace.work.directory().join("half"), "").unwrap();
         workspace.prepare(&user).unwrap();
+        assert!(!workspace.work.directory().join("half").exists());
+        // Now that it is complete, it is left alone.
+        fs::write(workspace.work.directory().join("mine"), "").unwrap();
+        workspace.prepare(&user).unwrap();
+        fs::remove_file(workspace.work.directory().join("mine")).unwrap();
         let refused = || {
             let candidate = workspace.candidate(&found.snapshot, &found.config);
             match candidate.unwrap().unwrap_err() {
