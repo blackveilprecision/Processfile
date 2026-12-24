@@ -8,9 +8,9 @@ Run the 1a workflow with Claude Code and Codex on a real task in an existing rep
 
 - **Adapters** for both CLIs: start, resume, structured output, research, usage and cost where reported, limits, cancellation of the whole process tree.
 - **Prompts** for the six roles, with an optional request for feedback, and **fake CLIs** that replay output.
-- **Commands:** `init`, `doctor` (CLI versions, login, capabilities), `resume --wait` and `test` for manual checks.
+- **Commands:** `init`, `doctor` (CLI versions, login, capabilities), `resume --wait`, `test` (manual checks).
 
-**Human approval is required for every merge.** The engine enforces this whenever a role uses a real runtime.
+**Human approval is required for every merge.** The engine enforces this for real runtimes.
 
 ## Verify first
 
@@ -32,6 +32,6 @@ If this produces no dispute or no provisional decision, use a second task with a
 
 - The operator finishes without help or edits to Processfile's state, and every acceptance criterion is demonstrated.
 - A real arbiter resolves a dispute, and makes a provisional decision, without waiting for a person. Evidence, sources and uncertainty can be inspected.
-- An interrupted real agent turn is resumed without losing completed results.
+- An interrupted real agent turn is resumed without losing completed results, and no two roles ever share a session.
 - Usage, durations and reported costs, including those of feedback, are recorded.
 - All 1a scenarios pass on macOS and Linux.

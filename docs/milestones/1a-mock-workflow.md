@@ -56,8 +56,8 @@ Each is reviewed separately. Outcomes that are not handled yet never pass.
 | **1a.2** Storage | Database, artifacts, issued work, provenance (§12), configuration, snapshots, `validate --worktree` | State survives a reload; invalid configuration is explained |
 | **1a.3** Successful path | Mock runtime, supervisor, clone, worktrees, target snapshots, checks, approval, merge | 1, 2, 27 |
 | **1a.4** Rejection and disputes | Remediation, replanning, test integrity, arbitration, decisions, matching of reworded findings, resolvable evidence | 3 to 22, 29 |
-| **1a.5** Recovery | Interruptions, usage limits, ownership, reconciliation | The recovery table |
-| **1a.6** Base movement | Refresh, process changes, conflicts, refused merges | 23 to 26 |
+| **1a.5** Recovery | Interruptions, usage limits, ownership, reconciliation | The rest of the recovery table |
+| **1a.6** Base movement | Refresh, process changes, conflicts, refused merges | 23 to 26, interrupted refresh |
 | **1a.7** Completion | Defects, diagnostics, README, demonstration | 28, all others again |
 
 ## Acceptance scenarios
@@ -66,7 +66,7 @@ Each is an automated end-to-end test that runs the real executable against tempo
 
 | # | Scenario | Expected |
 |---|---|---|
-| 1 | All stages succeed, every path eligible | Merged automatically; tree equals the validated one |
+| 1 | All stages succeed, every path eligible | Merged automatically; the validated tree |
 | 2 | An unclassified path changes | Human approval required |
 | 3 | Plan rejected, then corrected; or until the limit; reconciliation fails too | No implementation before acceptance; arbiter can overrule a preference, not a fact; one alternative, then a person |
 | 4 | Required check fails, then passes | One repair; a new candidate is validated |
@@ -74,7 +74,7 @@ Each is an automated end-to-end test that runs the real executable against tempo
 | 6 | Required command missing; check times out, alone or beside a failure; advisory check fails | Paused with distinct reasons, after repairing the failure; advice does not block |
 | 7 | One rejected review, then a pass; the second review omits an open finding | Counter resets, focused review; incomplete |
 | 8 | Rejected reviews reach the limit | Replan; candidate and findings preserved |
-| 9 | The replan returns the same plan | Implementation stays valid; open findings get a fix request |
+| 9 | The replan returns the same plan | Implementation stays valid; fix request for open findings |
 | 10 | A person repeats a valid review | Full scope; if findings differ, dependent evidence is stale with the reason; `pre_merge` stays valid |
 | 11 | Test deleted, weakened, renamed or disabled; its replacement fails later | All in the inventory; a missing assessment makes the review incomplete; assessed again |
 | 12 | Malformed review, challenge or arbitration; an omitted finding; a finding raised and called closed | Retried, then `paused`; never a pass; flags count |
@@ -86,7 +86,7 @@ Each is an automated end-to-end test that runs the real executable against tempo
 | 18 | Arbiter cannot tell, and chooses `proceed` | Provisional decision, with research, in `inspect`; work continues; the merge needs a person |
 | 19 | Arbiter confirms a defect but would proceed | Still blocking |
 | 20 | Arbiter calls lost test coverage harmless; `pre_merge` check fails after a provisional `proceed`; provisional `proceed` on a path in `human_paths` | Fix request; fix request; approval still required |
-| 21 | Later review confirms a settled finding with evidence; without; reopens it | Decision stands; challenged again; challenged again |
+| 21 | Later review confirms a settled finding with evidence; without; reopens it | Stands; challenged again; challenged again |
 | 22 | Candidate edits (a) a trusted prompt, (b) a trusted script, (c) dependencies in a shared file, (d) a shared file so that required tests no longer run | (a, b) base versions used; (c) assessed and not rejected; (d) fix request although the check passes; all need human approval |
 | 23 | Base moves; repeated plan check accepts, or rejects | Checks and full review repeat, implementation kept; or replan |
 | 24 | Base changes the reviewer prompt or approval policy | The new definition applies and old evidence is stale, with the reason |
@@ -102,14 +102,14 @@ Kill the engine at each point, then `resume`:
 
 | Point | Expected |
 |---|---|
-| Agent still running; agent finished meanwhile | The same attempt is awaited; its result is collected once |
-| Agent and supervisor killed after a commit | Survivors stopped; new attempt continues from that commit |
-| Before or after an outcome is committed, including arbitration | Processed once from its files; a decision is kept and not made again |
-| After the refresh commit is created, before the branch moves (1a.6) | Repeated safely |
-| After a merge is intended, before or after the branch moves | Target inspected before any repetition; merged exactly once; checkout updated, or left pending on a collision |
+| Agent still running, or finished meanwhile | The same attempt is awaited; its result is collected once |
+| Agent and supervisor killed after a commit | Survivors stopped, or waited for; new attempt continues from that commit |
+| Before or after an outcome is committed, including arbitration | Processed once from its files; a decision is not made again |
+| After the refresh commit is created, before the branch moves (**1a.6**) | Repeated safely |
+| After a merge is intended, before or after the branch moves | Merged exactly once, even if undone since or without a reflog; checkout updated, or left pending on a collision |
 | Branch at an unexpected commit | No action; stale base or human decision |
 
-Also: no two roles share a session; of two `resume` commands at once, one is refused; an old epoch's write is refused; a usage limit pauses with or without a reset time; cancelling stops what runs; cleanup loses nothing.
+Also: every turn of an agent is a new process; of two `resume` commands at once, one is refused; an old epoch's write is refused; a usage limit pauses with or without a reset time; cancelling stops what runs; cleanup loses nothing.
 
 ## Demonstration
 
