@@ -6,38 +6,32 @@ Run the 1a workflow with Claude Code and Codex on a real task in an existing rep
 
 ## Scope
 
-- **Adapters** for both CLIs using the 1a interface: start, resume, structured output, usage and cost where reported, limits, cancellation.
-- **Prompts** for the five roles, and **fake CLIs** that replay captured output for tests.
-- **Process control** that stops an agent's whole process tree.
-- **`processfile doctor`** to check CLI versions, login and capabilities.
+- **Adapters** for both CLIs: start, resume, structured output, research, usage and cost where reported, limits, cancellation of the whole process tree.
+- **Prompts** for the six roles, and **fake CLIs** that replay captured output for tests.
+- **Commands:** `init`, `doctor` (CLI versions, login, capabilities), `resume --wait` and `test` for manual checks.
 
 **Human approval is required for every merge.** The engine enforces this whenever a role uses a real runtime.
 
 ## Verify first
 
-Before writing the adapters, find out by experiment:
+Find out by experiment, and record the CLI versions:
 
-1. Both CLIs accept our schemas. WD found that Codex needs every field required and no extra fields.
-2. Each CLI's read-only mode lets the plan checker run examples.
-3. A sandboxed implementer can commit, although a worktree's Git data lies outside its directory.
-4. A resumed session keeps its context and accepts a new schema.
+1. **Isolation.** With each CLI's permission modes, a read-only role cannot write, an implementer can write only in its worktree and still commit, and neither can change the user's checkout or the engine's state. Never use unrestricted permissions. Where a CLI cannot enforce this, document it and use only trusted repositories in a controlled environment.
+2. Read-only roles can still run examples, and the arbiter can reproduce a problem.
+3. Both CLIs accept our schemas, and a resumed session accepts a new one.
+4. Which research tools each CLI has, whether they can be switched off, and what they send.
 5. How a real usage limit appears. Until one is seen, any unrecognized failure pauses the run.
-
-Record the CLI versions.
 
 ## The real task
 
-Choose a small, useful change with some risk of regression, and write testable acceptance criteria before the run.
+Choose a small, useful change with some risk of regression, and write acceptance criteria before the run. An agent that did not build Processfile operates it, using only the user documentation. A person approves the merge. Then check each criterion by using the merged software.
 
-An agent that did not build Processfile operates it from task to merge, using only the user documentation. A person approves. Record where the operator needed help.
-
-After the merge, exercise the resulting software from the target branch. Check each criterion by using it, and attach the evidence.
+If this produces no dispute or no provisional decision, use a second task with a prepared, ambiguous finding.
 
 ## Exit criteria
 
-- The operator finishes without help from Processfile's author or edits to its state.
-- Every acceptance criterion is demonstrated on the merged revision.
+- The operator finishes without help or edits to Processfile's state, and every acceptance criterion is demonstrated.
+- A real arbiter resolves a dispute, and makes a provisional decision, without waiting for a person. Evidence, sources and uncertainty can be inspected.
 - An interrupted real agent turn is resumed without losing completed results.
-- All five roles used separate sessions.
-- Usage, durations and any reported costs are recorded, and all 1a scenarios still pass.
-- Problems found are ranked for 1c.
+- Usage, durations and reported costs are recorded.
+- All 1a scenarios pass on macOS and Linux.

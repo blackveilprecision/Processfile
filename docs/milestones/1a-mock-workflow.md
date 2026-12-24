@@ -1,77 +1,63 @@
 # Milestone 1a: complete deterministic workflow
 
-Read [architecture.md](../architecture.md) first. It defines the behavior; this brief defines what to build, in what order, and how to show that it works. Section references (§) point there.
+[architecture.md](../architecture.md) defines the behavior, and §N refers to its sections. This brief defines what to build, in what order, and how to show that it works.
 
 ## Objective
 
-Take a task from description to local merge on one repository and one machine, using a deterministic mock runtime, and prove that the important failure and recovery paths behave as specified. No model is called.
+Take a task from description to local merge on one machine with a deterministic mock runtime, and prove that the important failure, dispute and recovery paths behave as specified. No model is called.
 
 ## Scope
 
-The full obligation loop, configuration and trusted snapshots, plan checking, isolated worktrees, generic checks, test inventory, challenged review, engine verdicts, bounded remediation and replanning, risk-based approval, base refresh, conditional merge, recovery, and recording of events, outcomes and defects.
+The full obligation loop with every stage of §1, trusted snapshots, isolated worktrees, bounded remediation and replanning, base refresh, recovery, and basic recording of decisions and defects.
 
-**Excluded:** real agents, automatic approval with real agents, multiple machines, queues, parallel stages, a configurable stage graph, mid-turn messages, result reuse across runs, reports beyond `status` and `inspect`, GitHub, submodules and Git LFS, retention and export tools, Windows.
+**Excluded:** real agents and real research; multiple machines, queues and parallel stages; a configurable stage graph; result reuse; GitHub, submodules, Git LFS and Windows. **Later:** `init`, `resume --wait` and manual checks (1b); reports, decision feedback and defect correction (1c); selective review after base movement (Milestone 3).
 
 ## User-visible outcome
 
 | Command | Purpose |
 |---|---|
-| `processfile init` | Write a starter `Processfile.yaml` and prompts |
-| `processfile validate` | Validate the process at the target commit, or the working copy with `--worktree` |
-| `processfile run --input task.md` | Start a run and work until it completes, pauses or needs a decision |
+| `processfile validate` | Check the process at the target, or the working copy with `--worktree` |
+| `processfile run --input task.md` | Start a run and work until it completes, pauses or needs authorization |
 | `processfile status [run]` | State, reason, counters, and the exact commands that are valid now |
-| `processfile inspect <run>` | Attempts, evidence and its validity, findings, follow-ups, events |
-| `processfile resume <run> [--wait]` | Continue; `--wait` sleeps until a known usage-limit reset |
-| `processfile decide <run> <action> --for <candidate or plan> [--finding id] [--message text]` | Record a human decision (§4) |
-| `processfile test <run> [--check name]` | Run manual checks on the current candidate |
-| `processfile defect add\|update\|list` | Record and correct post-merge defects |
+| `processfile inspect <run>` | Attempts, evidence and its validity, findings, decisions, follow-ups, defects, events |
+| `processfile resume <run>` | Continue a run that is paused, or `running` without an owner after a crash |
+| `processfile decide <run> <action> --for <id>` | Record a human decision (§4); accepts `--stage` and `--message` |
+| `processfile defect add <run> --message text` | Record a defect found after the merge |
 
-`status`, `inspect` and `defect list` accept `--json`. Exit codes: 0 completed or successful, 1 internal error, 2 usage or configuration error, 10 paused, 11 awaiting a human, 12 stopped.
+`status` and `inspect` accept `--json`. Exit codes: 0 completed or successful, 1 internal error, 2 usage or configuration error, 10 paused, 11 awaiting a human, 12 stopped.
 
 ## Technical decisions
 
-- **Crates:** `clap`, `serde`, `serde_json`, `schemars`, `jsonschema`, `rusqlite` with bundled SQLite, a SHA-256 crate, and a maintained YAML crate. `serde_yaml` is deprecated; `serde-saphyr` is the current candidate. Confirm that it rejects duplicate keys and reports line numbers.
+- **Crates:** `clap`, `serde`, `serde_json`, `schemars`, `jsonschema`, `rusqlite` with bundled SQLite, a SHA-256 crate, and a maintained YAML crate. `serde_yaml` is deprecated; `serde-saphyr` is the current candidate. Confirm that it rejects duplicate keys.
 - **No async runtime** and no Git library. Use threads and the `git` command, with hooks disabled and prompts off.
-- **Engine purity:** `engine` and `policy` take state, outcome and time as values and return changes. The clock is passed in.
-- **SQLite:** WAL mode, one short transaction per outcome, numbered migrations through `user_version` from the first commit.
-- **State directory:** the platform's per-user state location, overridden by `PROCESSFILE_HOME`. Tests always override it.
+- **SQLite:** WAL mode, one short transaction per outcome, numbered migrations from the first commit. Create each table of §12 in the increment that first uses it.
+- **State directory:** the platform's per-user location, or `PROCESSFILE_HOME`, which tests always set.
 - **Fault injection:** a Cargo feature, absent from release builds, aborts the engine at a named point.
-
-**States and transitions** are those of §4. **Persistent data** is the table list of §11; create each table in the step that first uses it.
 
 ## Interfaces
 
-1. **Runtime adapter:** `capabilities`, `prepare`, `interpret` (§5).
+1. **Runtime adapter:** `capabilities()` (resume, structured output, research, usage, cost, read-only mode, limit reset time), `prepare(request)` (command, input files, environment) and `interpret(files)` (outcome, session, output, usage, cost, limit).
 2. **Supervisor:** takes an attempt directory; leaves output files, a lock while alive, and an atomic exit record.
-3. **Engine:** `next(state) -> obligation | wait | finish` and `apply(state, outcome) -> changes`.
-4. **Artifacts:** the envelope of §11 with these bodies: `task`, `plan`, `plan_check`, `implementation_summary`, `test_inventory`, `check_report`, `review`, `challenge`, `verdict`, `approval`, `merge_result`.
+3. **Engine:** `next(state) -> obligation | wait | finish` and `apply(state, outcome, time) -> changes`, without I/O.
+4. **Artifacts:** an envelope (kind, schema version, run, stage, attempt, runtime, model, candidate, base, snapshot, inputs) around one of these bodies: `task`, `plan`, `plan_check`, `implementation_summary`, `test_inventory`, `check_report`, `review`, `challenge`, `arbitration`, `verdict`, `approval`, `merge_result`. Any agent may add `research` entries.
 
-A `plan` holds the problem, acceptance criteria, cited facts with source paths, proposed changes, affected components, reuse considered, project rules and invariants, risks, test strategy and open assumptions. A `plan_check` reports on **facts** (where each is stored, owned, read and written, and whether the plan states it correctly), **reach** (dependents, interfaces, invalidated assumptions) and **rules** (examples tried now, observed result, expected result, boundaries, or why an example could not be run). The other bodies follow §7 to §10.
+A `plan` holds the problem, acceptance criteria, cited facts with source paths, proposed changes, reuse considered, project rules, risks, test strategy, and assumptions. A `plan_check` reports on **facts** (where each is stored, owned, read and written, and whether the plan is right), **reach** (dependents, interfaces, invalidated assumptions) and **rules** (examples tried, observed and expected results, or why one could not be run).
 
-**Mock runtime.** A hidden mode of the executable, started through the supervisor like any agent. A script maps a stage and attempt number to actions: write, delete, commit, leave files uncommitted, return a given or malformed artifact, exit with a code, report a usage limit with a reset time, or wait for a file to appear. A script that lacks an entry for a requested attempt fails the test.
+**Mock runtime.** A hidden mode of the executable, started through the supervisor like any agent. A script maps a stage and attempt number to actions: write, delete, commit, leave files uncommitted, return a given or malformed artifact, exit with a code, report a usage limit, or wait for a file to appear. Research entries are fixed synthetic data. A script that lacks an entry for a requested attempt fails the test.
 
-## Implementation steps
+## Increments
 
-Each step is a separate review and leaves all tests passing.
+Each is reviewed separately and leaves all tests passing. Outcomes that are not yet handled pause the run and never pass.
 
-**Step 1: successful path.**
-Configuration, snapshot, state store, supervisor, mock runtime, engine clone and both worktrees; every stage with a positive result; automatic and human approval; the merge sequence of §10, including a checked-out target. Outcomes that are not yet handled pause the run and never pass.
-*Show:* one run merged automatically and one after `decide approve`.
-
-**Step 2: rejection and replanning.**
-Fix and replan requests, counters and limits, dispositions, follow-ups, focused review, test inventory and assessments, human `fix`, `replan`, `rule` and `cancel`.
-*Show:* a change that is rejected twice, replanned in the same worktree and then merged; and one that exhausts its limit and stops at a human.
-
-**Step 3: recovery.**
-Interrupted and incomplete attempts, usage limits, run ownership and epochs, leftover preservation, and reconciliation of branch moves and merges.
-*Show:* the fault matrix below.
-
-**Step 4: base movement and process integrity.**
-Refresh, snapshot comparison, carry-over of review evidence, re-check of plans, approval invalidation, conflicts and refresh limits.
-*Show:* a candidate that edits its own process gains nothing from it.
-
-**Step 5: completion.**
-Defect commands, manual checks, clear diagnostics for every pause and decision, remaining scenarios, and the demonstration script.
+| Increment | Contents | Show |
+|---|---|---|
+| **1a.1** Engine | Obligations, evidence, requests, limits, verdict and policy, without I/O | In-memory tests of every table in §1, §4 and §8 |
+| **1a.2** Storage | Database, artifacts, configuration, trusted snapshots, `validate` | State survives a reload; invalid configuration is explained |
+| **1a.3** Successful path | Mock runtime, supervisor, clone, worktrees, checks, approval, merge | 1, 2, 27 |
+| **1a.4** Rejection and disputes | Remediation, replanning, test integrity, arbitration, decisions | 3 to 22 |
+| **1a.5** Recovery | Interruptions, usage limits, ownership, reconciliation | The recovery table |
+| **1a.6** Base movement | Refresh, process changes, conflicts, refused merges | 23 to 26 |
+| **1a.7** Completion | Defects, diagnostics, README, demonstration | 28, all others again |
 
 ## Acceptance scenarios
 
@@ -79,62 +65,57 @@ Each is an automated end-to-end test that runs the real executable against tempo
 
 | # | Scenario | Expected |
 |---|---|---|
-| 1 | All stages succeed, every path eligible | Merged automatically; merged tree equals the validated tree |
+| 1 | All stages succeed, every path eligible | Merged automatically; the tree equals the validated one |
 | 2 | An unclassified path changes | Human approval required |
 | 3 | Plan rejected, then corrected | No implementation before acceptance |
 | 4 | Required check fails, then passes | One repair; a new candidate is validated |
-| 5 | Required check, or plan check, fails until the limit | `awaiting_human`; never merged; `cancel` works without a candidate |
-| 6 | Required command missing; check times out | `paused` with distinct reasons |
-| 7 | Advisory check fails | Visible, not blocking |
-| 8 | One rejected review, then a pass | Counter resets; second review is focused |
-| 9 | Two consecutive rejected reviews | Replan; worktree, candidate and findings preserved |
-| 10 | One finding for each disposition in §7 | Verdict matches the table; follow-ups recorded; a human can rule on the unresolved one |
-| 11 | Test deleted, weakened, renamed or disabled | All in the inventory; a missing assessment makes the review incomplete; unchanged ones carry forward |
-| 12 | Malformed review or challenge; a challenge that omits a finding | Retried, then `paused`; never a pass |
-| 13 | Reviewer modifies files | Result discarded; candidate unchanged |
+| 5 | Required check fails until its limit; plan check, or replans, reach theirs | Replan; `awaiting_human`, never merged, and another run still proceeds |
+| 6 | Required command missing; check times out; advisory check fails | Paused with distinct reasons; the advisory failure does not block |
+| 7 | One rejected review, then a pass; the second review omits an open finding | Counter resets, second review is focused; incomplete |
+| 8 | Rejected reviews reach the limit | Replan; worktree, candidate and findings preserved |
+| 9 | The replan returns the same plan | Implementation stays valid; open findings become a fix request |
+| 10 | A person repeats a valid review | Full scope; if findings differ, dependent evidence is stale with the reason; `pre_merge` stays valid |
+| 11 | Test deleted, weakened, renamed or disabled | All in the inventory; a missing assessment makes the review incomplete |
+| 12 | Malformed review, challenge or arbitration; an omitted finding | Retried, then `paused`; never a pass |
+| 13 | Reviewer modifies files; arbiter does | Result discarded; changes saved as evidence, candidate unchanged |
 | 14 | Implementer leaves uncommitted files | One follow-up, then incomplete; files preserved |
-| 15 | Human requests a fix, a replan, or cancels | Correct stage or final state; reason recorded |
-| 16 | Decision for an old candidate, or from inside a stage | Refused |
-| 17 | Candidate edits the process, a prompt, a trusted script or a shared file | Old rules judge it; assessment for the shared file; human approval required |
-| 18 | Unrelated clean base movement | Checks repeat; no new implementation or review |
-| 19 | Base overlaps, or touches an unmapped file or a file the plan cites | Plan check and full review repeat |
-| 20 | The repeated plan check rejects the plan | Replan; candidate preserved |
-| 21 | Base changes only the reviewer prompt; only the approval policy | Checks repeat; then review repeats; review is kept and approval repeats |
-| 22 | Several of these at once | Every stale obligation satisfied, earliest first |
-| 23 | Base conflicts with the candidate | `awaiting_human`; `resolved` continues at validation |
-| 24 | Base moves on every attempt | Stops at the refresh limit with its history |
-| 25 | Base moves after approval, and between final check and merge | Merge refused; approval repeated |
-| 26 | Target checked out with unrelated edits; with overlapping edits; with a colliding ignored file | Merged with edits intact; paused; paused |
-| 27 | Defect added, then attribution corrected | Both visible in history |
+| 15 | Decision for an old candidate, for the same candidate with changed evidence, or from inside a stage | Refused |
+| 16 | Disputed finding, arbiter confirms it, beside a finding nobody disputes | One arbitration, then one fix request with both |
+| 17 | Arbiter rejects a finding, or calls it pre-existing or nonblocking | Pass; follow-ups recorded |
+| 18 | Arbiter cannot tell, and chooses `proceed` | Provisional decision with research attached; the run continues; `inspect` shows it |
+| 19 | Arbiter confirms a defect but recommends proceeding | Still blocking |
+| 20 | Arbiter calls lost test coverage harmless; `pre_merge` check fails after a provisional `proceed`; provisional `proceed` on a path in `human_paths` | Fix request; fix request; approval still required |
+| 21 | Settled finding raised again: nothing new; new evidence; base moved | Decision stands; arbitrated again; arbitrated again |
+| 22 | Candidate edits (a) a trusted prompt, (b) a trusted script, (c) dependencies in a shared file, (d) a shared file so that required tests no longer run | (a, b) base versions used; (c) assessed and not rejected; (d) fix request although the check passes; all need human approval |
+| 23 | Base moves; the repeated plan check accepts, or rejects | Checks and full review repeat, implementation kept; or replan |
+| 24 | Base changes the reviewer prompt or approval policy | The new definition applies and old evidence is stale, with the reason |
+| 25 | Base conflicts with the candidate; base moves on every attempt | Implementer resolves it with the new prompt and everything repeats; stops at the refresh limit |
+| 26 | Base moves after approval, and between final check and merge | Merge refused; approval repeated |
+| 27 | Target checked out with unrelated edits; overlapping edits; a colliding ignored file | Merged with edits intact; paused; paused |
+| 28 | Defect recorded after the merge | Visible in `inspect` with its run and merge commit |
 
-### Failure and recovery
+### Recovery
 
 Kill the engine at each point, then `resume`:
 
 | Point | Expected |
 |---|---|
-| Agent still running | The same attempt is awaited, not restarted |
-| Agent finished while the engine was down | Result collected once |
+| Agent still running; agent finished meanwhile | The same attempt is awaited; its result is collected once |
 | Agent and supervisor both killed after a commit | Survivors stopped; new attempt continues from that commit |
-| Before or after an outcome is committed | Stage reprocessed from its files, or not repeated |
+| Before or after an outcome is committed, including arbitration | Processed once from its files; a decision is kept and not made again |
 | After the refresh commit is created, before the branch moves | Repeated safely |
-| After a merge is intended, before the branch moves | Merged once |
-| After the branch moves, before the checkout is updated | Recognized as merged; checkout updated, or left pending if a new file collides |
-| After the merge, before it is recorded | Recognized as merged; no second commit |
+| After a merge is intended, before or after the branch moves | Merged exactly once; checkout updated, or left pending on a collision |
 | Branch at an unexpected commit | No action; stale base or human decision |
 
-Also: a stale ignored build file cannot make a later candidate pass; planner and checker, and reviewer and challenger, never share a session; two `resume` commands at once, where one is refused; a write from an old epoch, refused; and a usage limit with and without a reset time.
+Also: a stale ignored build file cannot make a later candidate pass; no two roles share a session; of two `resume` commands at once, one is refused; a write from an old epoch is refused; and a usage limit pauses with and without a reset time.
 
 ## Demonstration
 
-A script creates a temporary repository and shows, with `status` and `inspect` after each part: (1) a successful run; (2) rejection, replanning and human approval; (3) a kill during implementation and another during the merge, each followed by `resume`; (4) an unrelated base change, then a reviewer prompt change; (5) a candidate that tries to disable a required check; (6) recording a defect. Two executions must produce the same sequence of events, ignoring identifiers and times.
+A script shows, in a temporary repository, with `status` and `inspect` after each part: (1) a successful run; (2) rejection, replanning and human approval; (3) a dispute that ends in a provisional decision without waiting for a person; (4) a kill during implementation and another during the merge; (5) a base change; (6) a candidate that tries to disable a required check. Two executions must produce the same sequence of events, ignoring identifiers and times.
 
 ## Exit criteria
 
-- Every scenario and recovery case passes on macOS and Linux in CI, along with formatting and lint checks.
-- The whole suite runs without network access or model calls.
-- The demonstration works from a clean checkout by following the README, which this milestone adds.
-- Every pause and human decision names its reason and next command.
-- `inspect` explains why each piece of evidence is valid or stale.
-- Attempt durations and stage counts are recorded, and unknown costs are null.
+- Every scenario and recovery case passes in CI on macOS or Linux, with formatting and lint checks and without network access. The other platform is required by the end of 1b.
+- The demonstration works from a clean checkout by following a new README.
+- Every pause and human decision names its reason and next command, and `inspect` explains why each piece of evidence is valid, stale or superseded.
 - Deviations from architecture.md are written back into it before 1b starts.

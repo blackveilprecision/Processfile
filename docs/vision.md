@@ -2,15 +2,23 @@
 
 ## The problem
 
-AI-assisted development works, but the process around it lives in people's heads and in chat histories. The same prompts are rewritten, worktrees and agents are coordinated by hand, expensive test suites run more often than needed, and progress is lost when a session ends or a usage limit is reached. Review quality varies. Agents rebuild code that already exists, weaken tests to make a change pass, and introduce new defects while fixing old ones. Nobody can say whether one way of working is better than another, because neither the work nor its cost is recorded.
+AI-assisted development works, but the process around it lives in people's heads and in chat histories. Prompts are rewritten, worktrees and agents are coordinated by hand, and progress is lost when a session ends, a usage limit is reached or a question waits overnight. Review quality varies. Agents rebuild code that already exists, weaken tests to make a change pass, and introduce new defects while fixing old ones. Nobody can say which way of working is better, because neither the work nor its cost is recorded.
 
 ## The product
 
-Processfile implements Development Process as Code. A repository describes how it is developed in a version-controlled `Processfile.yaml`. A local engine executes that description: it plans, checks the plan, implements, validates, reviews, challenges the review, asks for approval and merges.
+Processfile implements Development Process as Code. A repository describes how it is developed in a version-controlled `Processfile.yaml`, and a local engine executes that description, from plan to merge.
 
-Coding agents, scripts, compilers, test runners and people are all participants. They supply work and judgment. The engine owns state, policy, verdicts, limits and authorization, and makes those decisions with ordinary code.
+Coding agents, scripts, compilers, test runners and people are all participants. They supply work and judgment. The engine owns state, policy, verdicts, limits and authorization, in ordinary code. The process can then be reviewed, measured and improved like the software it produces.
 
-The process becomes an engineering artifact: it can be reviewed, reproduced, measured and improved like the software it produces.
+## Working while the owner is away
+
+The goal is to complete as much useful, verified work as possible without a person present. **The owner should return to completed work, a concise account of important decisions, and a small number of genuine authorization requests, not a queue of ordinary engineering questions.**
+
+- **Authorization** can be mandatory. Policy says when, and no agent can grant it.
+- **Engineering judgment** is automated. Agents settle disagreements through evidence, reproduction, research and independent arbitration. If uncertainty remains, they choose the best-supported option, record it as provisional and continue.
+- **Feedback and preferences** arrive later, attached to the recorded decision. They guide future work and never hold up current work.
+
+This will sometimes cause rework, which we accept in exchange for progress. It never excuses failed validation or skipped approval.
 
 ## Guiding principles
 
@@ -19,40 +27,36 @@ The process becomes an engineering artifact: it can be reviewed, reproduced, mea
 - **The candidate never writes its own rules.** Process definitions come from the trusted base revision.
 - **Protect the user's work.** Nothing uncommitted is discarded, and no work is lost by replanning or interruption.
 - **Recoverable.** Every run can stop at any moment and continue from a known state.
-- **Local first.** No hosted service, GitHub account or permanent server is required.
-- **Automation is earned.** Human approval is the default until evidence supports relaxing it.
+- **Local first.** No hosted service or permanent server is required.
+- **Automatic merging is earned.** Human approval is the default until evidence supports relaxing it.
 - **Measure outcomes and overhead.** The process must justify its own cost, especially for small changes.
-- **Demonstrated need before abstraction.** One milestone at a time, revised from real use.
 
 ## Relationship to Work Distributor
 
-[Work Distributor](https://github.com/blackveilprecision/work-distributor) (WD) queues agent sessions and commands, runs them on several machines and reports back. It deliberately leaves planning, review, retries and merging to its caller. Processfile is that caller: the layer that decides what should run next and whether the result is good enough.
-
-Processfile may eventually replace WD. Until it matches the WD functionality we depend on, WD stays in service. The [assessment](work-distributor-assessment.md) records what we keep and why.
+[Work Distributor](https://github.com/blackveilprecision/work-distributor) (WD) queues agent sessions and commands, runs them on several machines and reports back. It leaves planning, review, retries and merging to its caller. Processfile is that caller: it decides what should run next and whether the result is good enough. It may eventually replace WD, which stays in service until Processfile matches the functionality we depend on. The [assessment](work-distributor-assessment.md) records what we keep and why.
 
 ## Long-term capabilities
 
-- **Whole lifecycle:** from task to plan, change, merge and release, with defects traced back to the run that introduced them.
-- **Configurable workflows:** stages, conditions, bounded loops, approval and release policies that a project can read without learning a programming language.
+- **Whole lifecycle:** from task to release, with defects traced back to the run that introduced them.
+- **Configurable workflows** that need no programming language.
 - **Interchangeable participants:** any coding agent, local model, script or person can fill a role.
-- **Reuse and consistency:** find existing functionality, recommend it, detect duplicates, and record why it was or was not reused. Reuse is not forced where the existing code is unsuitable.
-- **Integrations:** issues, pull requests, CI, merge queues and release systems, always optional.
-- **Distribution:** a native executable for the major platforms, with safe upgrades and rollback.
+- **Research:** agents consult documentation, source code, issue trackers and standards when the repository does not hold the answer. Findings are hypotheses until checked against the project.
+- **Reuse:** find existing functionality and record why it was or was not used.
+- **Better decisions over time:** feedback and outcomes show which kinds of decisions can be relied on. Agreement and correctness are measured separately. Improvements are proposed as reviewable changes; the system never edits its own trusted policy.
+- **Integrations and distribution:** optional issue, CI and release integrations; native executables with safe upgrades.
 
-**Testing.** Any strategy, from unit and golden tests to fuzzing, mutation, contract and differential testing, runs through one configurable subsystem. Profiles set intensity. Change-aware selection and result reuse arrive only after they have been compared with full runs. Failing inputs and seeds are preserved and can become regression tests. Domain-specific acceptance criteria are never optimized away.
+**Testing.** Unit, integration, snapshot/expect, golden, property-based, fuzz, mutation, model-based, contract and differential tests all run through one configurable subsystem. Failing inputs are preserved. Domain-specific acceptance criteria are never optimized away.
 
-**Experimentation.** Workflows, agents, models, prompts and policies can be compared on the same tasks from the same revisions, with repeated trials, raw results and stated uncertainty. "No clear difference" is a valid result.
+**Experimentation.** Workflows, agents, models and prompts can be compared on the same tasks from the same revisions, with repeated trials and stated uncertainty. "No clear difference" is a valid result.
 
 ## Milestones
 
 **1a, 1b and 1c: v0.1.** A complete local workflow, first with a [deterministic mock runtime](milestones/1a-mock-workflow.md), then with [real agents](milestones/1b-real-agents.md), then [refined over about five real changes](milestones/1c-operational-refinement.md).
 
-**2: Distributed execution and WD parity.** Runs use several machines according to capability and load. Queues, ownership, follow-up turns, usage-limit recovery and lost-worker recovery reach the reliability we rely on in WD. Only then is retiring WD considered.
+**2: Distributed execution and WD parity.** Runs use several machines according to capability and load. Independent work continues while other runs are paused or await a person, and open decisions are gathered for one later review. Only at [parity](work-distributor-assessment.md) is retiring WD considered.
 
-**3: Efficient validation.** Measured bottlenecks decide what comes first: test profiles, affected-test selection, exact-match result reuse, build artifact reuse, parallel and background checks, or time budgets. Selection runs in comparison mode before it gates a merge.
+**3: Efficient validation.** Measured bottlenecks decide what comes first: test profiles, affected-test selection, result and build reuse, parallel checks, or selective review after the base moves. Selection is compared with full runs before it gates a merge.
 
-**4: Composition and integrations.** After about 20 real changes, we evaluate shared workflows and prompts, versioned process packages, repository overrides, GitHub, CI, merge queues and release workflows, and build the ones real projects needed.
+**4: Composition and integrations.** After about 20 real changes, we evaluate shared process packages, GitHub, CI, merge queues and release workflows.
 
-**5: Measurement and experimentation.** Controlled comparisons of processes and participants, reported with variability, cost and engineering outcome.
-
-**6: Evidence-driven optimization.** Recorded history is used to recommend changes to workflows, validation, resources and scheduling. Recommendations are tested, observable and reversible, and a project's explicit policy always wins.
+**5 and 6: Experimentation, then evidence-driven optimization.** Controlled comparisons come first, then reversible recommendations. A project's explicit policy always wins.
