@@ -128,6 +128,8 @@ pub struct Sim {
     pub script: BTreeMap<Stage, VecDeque<End>>,
     /// Answers for successive target reads; `false` when empty.
     pub moves: VecDeque<bool>,
+    /// What successive checks of an unclear merge find.
+    pub found: VecDeque<MergeFound>,
     pub trace: Vec<Stage>,
     commits: u32,
 }
@@ -139,9 +141,10 @@ impl Sim {
 
     pub fn with(process: Process) -> Self {
         Sim {
-            run: Run::new("task", process),
+            run: Run::new("run", "task", process),
             script: BTreeMap::new(),
             moves: VecDeque::new(),
+            found: VecDeque::new(),
             trace: Vec::new(),
             commits: 0,
         }
@@ -190,14 +193,19 @@ impl Sim {
             .collect()
     }
 
-    /// Performs one step. Returns false if the run waits.
+    pub fn apply(&mut self, event: Event) -> Result<(), Refused> {
+        self.run.apply("run", event)
+    }
+
+    /// Performs one step, which for work is a whole attempt. Returns false if the run waits.
     pub fn step(&mut self) -> bool {
         let event = match self.run.next() {
             Next::Wait => return false,
-            Next::ReadTarget => Event::TargetRead {
+            Next::ReadTarget { evidence } => Event::TargetRead {
+                evidence,
                 moved: self.moves.pop_front().unwrap_or(false),
             },
-            Next::Refresh => {
+            Next::Refresh { evidence } => {
                 self.commits += 1;
                 let base = format!("base {}", self.commits);
                 let candidate = Candidate {
@@ -205,23 +213,33 @@ impl Sim {
                     ..self.run.candidate().unwrap().clone()
                 };
                 Event::Refreshed {
-                    process: process(&base),
+                    evidence,
+                    process: Box::new(process(&base)),
                     candidate,
                 }
             }
+            Next::CheckMerge { attempt } => Event::MergeChecked {
+                attempt,
+                found: self.found.pop_front().expect("no script for the check"),
+            },
             Next::Run(work) => {
+                self.apply(Event::Started(work)).unwrap();
+                return self.step();
+            }
+            Next::Await(work) => {
                 self.trace.push(work.stage);
                 let scripted = self
                     .script
                     .get_mut(&work.stage)
                     .and_then(VecDeque::pop_front);
                 let end = scripted.unwrap_or_else(|| done(self.default_result(&work)));
-                Event::Finished { work, end }
+                Event::Finished {
+                    attempt: work.attempt,
+                    end,
+                }
             }
         };
-        self.run
-            .apply(event)
-            .expect("the engine asked for this event");
+        self.apply(event).expect("the engine asked for this event");
         true
     }
 
@@ -246,9 +264,16 @@ impl Sim {
         }
     }
 
+    /// Works until this stage is under way.
+    pub fn start(&mut self, stage: Stage) -> Work {
+        let work = self.until(stage);
+        self.apply(Event::Started(work.clone())).unwrap();
+        work
+    }
+
     pub fn decide(&mut self, action: Action) -> Result<(), Refused> {
         let evidence = self.run.evidence_id();
-        self.run.apply(Event::Decided { evidence, action })
+        self.apply(Event::Decided { evidence, action })
     }
 
     pub fn wait(&self) -> &Wait {

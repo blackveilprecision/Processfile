@@ -2,6 +2,9 @@
 //!
 //! `Run::next` says what to do and `Run::apply` records what happened. Both depend only on the run itself, so the same
 //! events always lead to the same state.
+//!
+//! An attempt is recorded as started before anything outside happens, and its outcome is judged by that record. The
+//! caller must therefore store the run after `Event::Started` and before it launches the work.
 
 use crate::model::*;
 use crate::policy::{self, ApprovalReason, Disposition};
@@ -45,7 +48,7 @@ pub enum StageResult {
 }
 
 impl StageResult {
-    fn stage(&self) -> Stage {
+    pub fn stage(&self) -> Stage {
         match self {
             Self::Plan(_) => Stage::Plan,
             Self::CheckPlan(_) => Stage::CheckPlan,
@@ -119,9 +122,16 @@ pub struct Request {
 pub enum Cause {
     PlanRejected,
     Reconcile,
-    /// Checks of this stage failed.
-    ChecksFailed(Stage),
+    /// These required checks failed. Checks without a result are not the implementer's to fix.
+    ChecksFailed {
+        stage: Stage,
+        checks: Vec<String>,
+    },
+    /// Required checks of this stage gave no result, and the run was resumed.
+    ChecksWithoutResult(Stage),
     Findings,
+    /// Reconciliation failed, so the plan needs a different approach.
+    Alternative,
     Person(String),
 }
 
@@ -172,12 +182,15 @@ pub enum PauseReason {
 pub enum Wait {
     Approval(BTreeSet<ApprovalReason>),
     MissingInformation(String),
+    /// Neither reconciliation nor an alternative plan settled these points.
+    PlanDeadlock(Vec<String>),
     Limit(Limit),
+    /// Looking at the target did not show whether the merge happened.
     UnknownMergeOutcome,
 }
 
-/// One attempt to carry out. The caller returns it with the outcome, so that evidence keeps the inputs it was really
-/// based on even if the run has moved on meanwhile.
+/// One attempt to carry out. The run keeps it while it is under way, so that the outcome is judged by the inputs it was
+/// really based on, even if a person asks for something else meanwhile.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Work {
     pub stage: Stage,
@@ -190,11 +203,16 @@ pub struct Work {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Next {
+    /// Report `Event::Started`, store the run, and carry out the attempt.
     Run(Work),
+    /// This attempt is under way. Report its end with `Event::Finished`, but not before its processes are gone.
+    Await(Work),
     /// Read the target branch and report `Event::TargetRead`.
-    ReadTarget,
+    ReadTarget { evidence: Digest },
     /// Merge the latest target into the candidate, resolving conflicts, and report `Event::Refreshed`.
-    Refresh,
+    Refresh { evidence: Digest },
+    /// Find out whether this merge attempt changed the target and report `Event::MergeChecked`.
+    CheckMerge { attempt: u32 },
     /// Nothing until the status changes.
     Wait,
 }
@@ -208,26 +226,35 @@ pub enum End {
     /// Malformed or unfinished output.
     Incomplete(String),
     Interrupted,
+    /// Nothing was changed.
     FailedToStart(String),
     UsageLimited {
         resets_at: Option<String>,
     },
-    /// Retrying cannot help until something outside the run changes.
+    /// Nothing was changed, and retrying cannot help until something outside the run changes.
     Blocked(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
+    /// The attempt that `Next::Run` asked for is about to start.
+    Started(Work),
     Finished {
-        work: Work,
+        attempt: u32,
         end: End,
     },
     TargetRead {
+        evidence: Digest,
         moved: bool,
     },
     Refreshed {
-        process: Process,
+        evidence: Digest,
+        process: Box<Process>,
         candidate: Candidate,
+    },
+    MergeChecked {
+        attempt: u32,
+        found: MergeFound,
     },
     Resumed,
     /// A person's decision, made for the evidence with this identifier.
@@ -237,6 +264,17 @@ pub enum Event {
     },
 }
 
+/// What the target shows about a merge attempt whose outcome was not reported.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MergeFound {
+    Merged(String),
+    /// The target still equals the base.
+    NotMerged,
+    /// The target changed, but not through this merge.
+    TargetMoved,
+    Unknown,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     Approve,
@@ -244,17 +282,41 @@ pub enum Action {
     Replan(String),
     /// Repeat this stage. Plans and candidates are repeated with `Replan` and `Fix`.
     Repeat(Stage, String),
-    /// Renew the limit, or repeat the merge, that the run is waiting for.
+    /// Grant a little more of the exhausted limit, or look again for the outcome of the merge.
     Retry,
+    /// Stops the run. If a merge may have happened, that is established first.
     Cancel,
 }
 
-/// The event does not apply. The run is unchanged.
+/// Why an event was not accepted. The run is unchanged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refused {
-    /// Based on evidence, or an attempt, that is no longer current.
+    WrongRun,
+    /// No attempt with this number was started.
+    NotIssued,
+    /// The end of this attempt is already recorded.
+    Duplicate,
+    /// The result belongs to another stage than the attempt.
+    WrongStage,
+    /// Based on evidence that is no longer current.
     Stale,
+    /// The run does not wait for anything that a retry could change.
+    NothingToRetry,
     NotApplicable,
+}
+
+/// How much of a limit was configured, how much was added by a person, and how much was used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Allowance {
+    pub configured: u32,
+    pub granted: u32,
+    pub used: u32,
+}
+
+impl Allowance {
+    fn exhausted(self) -> bool {
+        self.used >= self.configured.saturating_add(self.granted)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -287,6 +349,7 @@ struct Reviewed {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Run {
+    id: String,
     task: Digest,
     process: Process,
     status: Status,
@@ -299,7 +362,17 @@ pub struct Run {
     decisions: Vec<ProvisionalDecision>,
     flags: BTreeSet<Flag>,
     counters: Counters,
-    renewed: BTreeMap<Limit, u32>,
+    /// The number of the last attempt that was started.
+    issued: u32,
+    /// The attempt that is under way. There is never more than one.
+    under_way: Option<Work>,
+    /// A merge attempt that ended without showing whether it changed the target. Nothing else happens until that is known.
+    unclear_merge: Option<Work>,
+    /// Stop as soon as it is known that the last merge attempt did not succeed.
+    cancelled: bool,
+    granted: BTreeMap<Limit, u32>,
+    /// The current plan is, or replaces, the alternative that followed a failed reconciliation.
+    alternative: bool,
     reviewed: Option<Reviewed>,
     /// The commit whose rejection led to the last replan.
     replanned_for: Option<String>,
@@ -309,8 +382,9 @@ pub struct Run {
 }
 
 impl Run {
-    pub fn new(task: &str, process: Process) -> Self {
-        Run {
+    pub fn new(id: &str, task: &str, process: Process) -> Self {
+        let mut run = Run {
+            id: id.into(),
             task: Digest::of(task),
             process,
             status: Status::Running,
@@ -322,12 +396,23 @@ impl Run {
             decisions: Vec::new(),
             flags: BTreeSet::new(),
             counters: Counters::default(),
-            renewed: BTreeMap::new(),
+            issued: 0,
+            under_way: None,
+            unclear_merge: None,
+            cancelled: false,
+            granted: BTreeMap::new(),
+            alternative: false,
             reviewed: None,
             replanned_for: None,
             target_moved: false,
             target_read_for: None,
-        }
+        };
+        run.advance();
+        run
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
     }
 
     pub fn status(&self) -> &Status {
@@ -356,6 +441,21 @@ impl Run {
 
     pub fn counters(&self) -> &Counters {
         &self.counters
+    }
+
+    pub fn allowance(&self, limit: Limit) -> Allowance {
+        let limits = &self.process.limits;
+        let (configured, used) = match limit {
+            Limit::Reconciliations => (limits.reconciliations, self.counters.reconciliations),
+            Limit::Replans => (limits.replans, self.counters.replans),
+            Limit::Refreshes => (limits.refreshes, self.counters.refreshes_in_a_row),
+            Limit::StageAttempts => (limits.stage_attempts, self.counters.attempts),
+        };
+        Allowance {
+            configured,
+            granted: self.granted.get(&limit).copied().unwrap_or(0),
+            used,
+        }
     }
 
     /// Identifies the evidence a person decides on. It changes whenever any of that evidence does.
@@ -389,18 +489,30 @@ impl Run {
         if self.status != Status::Running {
             return Next::Wait;
         }
+        if let Some(work) = &self.under_way {
+            return Next::Await(work.clone());
+        }
+        if let Some(work) = &self.unclear_merge {
+            return Next::CheckMerge {
+                attempt: work.attempt,
+            };
+        }
         let Some(stage) = self.first_unmet() else {
             return Next::Wait;
         };
         if stage >= Stage::PreMerge && self.target_moved {
-            return Next::Refresh;
+            return Next::Refresh {
+                evidence: self.evidence_id(),
+            };
         }
         if self.target_unread(stage) {
-            return Next::ReadTarget;
+            return Next::ReadTarget {
+                evidence: self.evidence_id(),
+            };
         }
         Next::Run(Work {
             stage,
-            attempt: self.counters.attempts + self.counters.interruptions + 1,
+            attempt: self.issued + 1,
             answers: self.latest_request(stage),
             inputs: self.inputs(stage),
             since: self
@@ -409,34 +521,50 @@ impl Run {
         })
     }
 
-    pub fn apply(&mut self, event: Event) -> Result<(), Refused> {
-        if matches!(self.status, Status::Completed | Status::Stopped) {
+    /// Records an event that was reported for the run with this identifier.
+    pub fn apply(&mut self, run: &str, event: Event) -> Result<(), Refused> {
+        if run != self.id {
+            return Err(Refused::WrongRun);
+        }
+        let ended = matches!(self.status, Status::Completed | Status::Stopped);
+        if ended && !matches!(event, Event::Finished { .. }) {
             return Err(Refused::NotApplicable);
         }
         match event {
-            Event::Finished { work, end } => self.finish(work, end)?,
-            Event::TargetRead { moved } => {
-                if self.next() != Next::ReadTarget {
-                    return Err(Refused::NotApplicable);
+            Event::Started(work) => {
+                if self.next() != Next::Run(work.clone()) {
+                    return Err(Refused::Stale);
                 }
-                self.target_moved = moved;
-                self.target_read_for = Some(self.evidence_id());
+                self.issued = work.attempt;
+                self.under_way = Some(work);
             }
-            Event::Refreshed { process, candidate } => {
-                if self.next() != Next::Refresh {
-                    return Err(Refused::NotApplicable);
-                }
-                self.process = process;
+            Event::Finished { attempt, end } => self.finish(attempt, end)?,
+            Event::TargetRead { evidence, moved } => {
+                self.expect(&evidence, |evidence| Next::ReadTarget { evidence })?;
+                self.target_moved = moved;
+                self.target_read_for = Some(evidence);
+            }
+            Event::Refreshed {
+                evidence,
+                process,
+                candidate,
+            } => {
+                self.expect(&evidence, |evidence| Next::Refresh { evidence })?;
+                self.process = *process;
                 self.candidate = Some(candidate);
                 self.target_moved = false;
+                self.alternative = false;
                 self.counters.refreshes += 1;
                 self.counters.refreshes_in_a_row += 1;
-                self.counters.plan_corrections = 0;
-                self.counters.reconciliations = 0;
+                self.new_plan_dispute();
             }
+            Event::MergeChecked { attempt, found } => self.merge_checked(attempt, found)?,
             Event::Resumed => {
-                if !matches!(self.status, Status::Paused { .. }) {
+                let Status::Paused { stage, .. } = self.status else {
                     return Err(Refused::NotApplicable);
+                };
+                if self.validity(stage) == Validity::Valid {
+                    self.request(stage, Cause::ChecksWithoutResult(stage));
                 }
                 self.counters.failures_in_a_row = 0;
                 self.status = Status::Running;
@@ -447,67 +575,145 @@ impl Run {
         Ok(())
     }
 
+    /// An observation counts only if the run asked for it, and for the evidence it asked about.
+    fn expect(&self, evidence: &Digest, asked: impl Fn(Digest) -> Next) -> Result<(), Refused> {
+        if *evidence != self.evidence_id() {
+            Err(Refused::Stale)
+        } else if self.next() != asked(evidence.clone()) {
+            Err(Refused::NotApplicable)
+        } else {
+            Ok(())
+        }
+    }
+
     // Outcomes of attempts
 
-    fn finish(&mut self, work: Work, end: End) -> Result<(), Refused> {
-        if work.attempt != self.counters.attempts + self.counters.interruptions + 1 {
-            return Err(Refused::Stale);
-        }
+    fn finish(&mut self, attempt: u32, end: End) -> Result<(), Refused> {
+        let Some(work) = self.under_way.clone().filter(|w| w.attempt == attempt) else {
+            return Err(if attempt == 0 || attempt > self.issued {
+                Refused::NotIssued
+            } else {
+                Refused::Duplicate
+            });
+        };
         if let End::Completed { result, .. } = &end
             && result.stage() != work.stage
         {
-            return Err(Refused::NotApplicable);
+            return Err(Refused::WrongStage);
         }
+        self.under_way = None;
         let stage = work.stage;
+        let current = self.is_current(&work);
+        if matches!(end, End::Completed { .. } | End::Incomplete(_)) {
+            self.counters.attempts += 1;
+        } else {
+            self.counters.interruptions += 1;
+        }
         let failure = match end {
             End::Completed { result, flags } => {
                 // Flags count even if the rest of the result does not.
                 self.flags.extend(flags);
+                if let StageResult::Merge(result) = result {
+                    self.merge_ended(work, result);
+                    return Ok(());
+                }
                 match self.record(work, result) {
                     Ok(()) => {
-                        self.counters.attempts += 1;
                         self.counters.failures_in_a_row = 0;
                         return Ok(());
                     }
-                    Err(Unusable::Incomplete(reason)) => {
-                        self.counters.attempts += 1;
-                        reason
-                    }
-                    Err(Unusable::Blocked(reason)) => {
-                        self.counters.interruptions += 1;
-                        self.pause(stage, PauseReason::Blocked(reason));
-                        return Ok(());
-                    }
+                    Err(Incomplete(reason)) => reason,
                 }
             }
-            End::Incomplete(reason) => {
-                self.counters.attempts += 1;
-                reason
-            }
-            End::Interrupted => {
-                self.counters.interruptions += 1;
-                "interrupted".into()
-            }
-            End::FailedToStart(reason) => {
-                self.counters.interruptions += 1;
-                reason
-            }
-            End::UsageLimited { resets_at } => {
-                self.counters.interruptions += 1;
-                self.pause(stage, PauseReason::UsageLimited { resets_at });
+            // Only these two ends promise that nothing was changed. Any other may hide a completed merge.
+            End::FailedToStart(reason) => reason,
+            End::Blocked(reason) => {
+                if current {
+                    self.pause(stage, PauseReason::Blocked(reason));
+                }
+                self.stop_if_cancelled();
                 return Ok(());
             }
-            End::Blocked(reason) => {
-                self.counters.interruptions += 1;
-                self.pause(stage, PauseReason::Blocked(reason));
+            _ if stage == Stage::Merge => {
+                self.merge_ended(work, MergeResult::Unknown);
+                return Ok(());
+            }
+            End::Incomplete(reason) => reason,
+            End::Interrupted => "interrupted".into(),
+            End::UsageLimited { resets_at } => {
+                if current {
+                    self.pause(stage, PauseReason::UsageLimited { resets_at });
+                }
                 return Ok(());
             }
         };
-        self.counters.failures_in_a_row += 1;
+        // What went wrong with work that is no longer wanted does not matter.
+        if current {
+            self.counters.failures_in_a_row += 1;
+            self.pause_after_failures(stage, failure);
+        }
+        self.stop_if_cancelled();
+        Ok(())
+    }
+
+    fn pause_after_failures(&mut self, stage: Stage, failure: String) {
         if self.counters.failures_in_a_row > self.process.limits.retries {
             self.pause(stage, PauseReason::RetriesExhausted(failure));
         }
+    }
+
+    // What happened to the target is a fact, even if a person asked for something else meanwhile.
+
+    fn merge_ended(&mut self, work: Work, result: MergeResult) {
+        match result {
+            MergeResult::Merged(_) => {
+                self.evidence.push(Evidence {
+                    stage: work.stage,
+                    attempt: work.attempt,
+                    answers: work.answers,
+                    inputs: work.inputs,
+                    result: StageResult::Merge(result),
+                });
+                self.status = Status::Completed;
+            }
+            MergeResult::TargetMoved => {
+                self.counters.failures_in_a_row = 0;
+                self.target_moved = true;
+                self.stop_if_cancelled();
+            }
+            MergeResult::Unknown => {
+                self.counters.failures_in_a_row += 1;
+                self.unclear_merge = Some(work);
+            }
+        }
+    }
+
+    fn merge_checked(&mut self, attempt: u32, found: MergeFound) -> Result<(), Refused> {
+        if self.next() != (Next::CheckMerge { attempt }) {
+            return Err(Refused::NotApplicable);
+        }
+        if found == MergeFound::Unknown {
+            self.status = Status::AwaitingHuman(Wait::UnknownMergeOutcome);
+            return Ok(());
+        }
+        let Some(work) = self.unclear_merge.take() else {
+            return Err(Refused::NotApplicable);
+        };
+        match found {
+            MergeFound::Merged(commit) => self.merge_ended(work, MergeResult::Merged(commit)),
+            MergeFound::TargetMoved => self.merge_ended(work, MergeResult::TargetMoved),
+            MergeFound::NotMerged | MergeFound::Unknown => {
+                self.stop_if_cancelled();
+                self.pause_after_failures(Stage::Merge, "the merge did not happen".into());
+            }
+        }
         Ok(())
+    }
+
+    fn stop_if_cancelled(&mut self) {
+        if self.cancelled {
+            self.status = Status::Stopped;
+        }
     }
 
     /// A pause never hides that a person is needed.
@@ -517,7 +723,15 @@ impl Run {
         }
     }
 
-    fn record(&mut self, work: Work, result: StageResult) -> Result<(), Unusable> {
+    fn is_current(&self, work: &Work) -> bool {
+        work.answers == self.latest_request(work.stage) && work.inputs == self.inputs(work.stage)
+    }
+
+    fn record(&mut self, work: Work, result: StageResult) -> Result<(), Incomplete> {
+        let current = self.is_current(&work);
+        if current {
+            self.require_complete(&result)?;
+        }
         let evidence = Evidence {
             stage: work.stage,
             attempt: work.attempt,
@@ -525,31 +739,11 @@ impl Run {
             inputs: work.inputs,
             result,
         };
-        // What happened to the target is a fact, even if a person asked for something else meanwhile.
-        match &evidence.result {
-            StageResult::Merge(MergeResult::Merged(_)) => {
-                self.evidence.push(evidence);
-                self.status = Status::Completed;
-                return Ok(());
-            }
-            StageResult::Merge(MergeResult::TargetMoved) => {
-                self.target_moved = true;
-                return Ok(());
-            }
-            StageResult::Merge(MergeResult::Unknown) => {
-                self.status = Status::AwaitingHuman(Wait::UnknownMergeOutcome);
-                return Ok(());
-            }
-            _ => {}
-        }
-        let current = evidence.answers == self.latest_request(evidence.stage)
-            && evidence.inputs == self.inputs(evidence.stage);
         if !current {
             // Kept as history. It is already stale or superseded, so it decides nothing.
             self.evidence.push(evidence);
             return Ok(());
         }
-        self.require_complete(&evidence.result)?;
         let result = evidence.result.clone();
         self.evidence.push(evidence);
         match result {
@@ -567,7 +761,10 @@ impl Run {
                     }
                 }
             }
-            StageResult::Implement(candidate) => self.candidate = Some(candidate),
+            StageResult::Implement(candidate) => {
+                self.candidate = Some(candidate);
+                self.alternative = false;
+            }
             StageResult::Review(review) => self.reviewed(review),
             StageResult::Test(_) if self.acceptable(Stage::Test) => self.counters.test_repairs = 0,
             StageResult::PreMerge(_) if self.acceptable(Stage::PreMerge) => {
@@ -580,33 +777,14 @@ impl Run {
     }
 
     /// Structured output can be well-formed and still leave questions open (§7, §9).
-    fn require_complete(&self, result: &StageResult) -> Result<(), Unusable> {
-        let incomplete = |what: &str| Err(Unusable::Incomplete(what.to_string()));
+    fn require_complete(&self, result: &StageResult) -> Result<(), Incomplete> {
+        let incomplete = |what: &str| Err(Incomplete(what.to_string()));
         match result {
             StageResult::ArbitratePlan(arbitration)
                 if arbitration.missing_information.is_none()
                     && arbitration.rulings.len() != self.objections().len() =>
             {
                 incomplete("the arbiter did not answer every objection")
-            }
-            StageResult::Test(results) | StageResult::PreMerge(results) => {
-                let required: Vec<_> = self
-                    .checks(result.stage())
-                    .filter(|(_, check)| check.required)
-                    .map(|(name, _)| (name, results.get(name)))
-                    .collect();
-                if required.iter().any(|(_, status)| status.is_none()) {
-                    return incomplete("a required check has no result");
-                }
-                if failed(self.checks(result.stage()), results) {
-                    return Ok(());
-                }
-                for (name, status) in required {
-                    if let Some(CheckStatus::NoResult(reason)) = status {
-                        return Err(Unusable::Blocked(format!("{name}: {reason}")));
-                    }
-                }
-                Ok(())
             }
             StageResult::Review(review) => {
                 if self
@@ -815,9 +993,21 @@ impl Run {
         if *evidence != self.evidence_id() {
             return Err(Refused::Stale);
         }
+        if self.cancelled && !matches!(action, Action::Cancel | Action::Retry) {
+            return Err(Refused::NotApplicable);
+        }
         match action {
             Action::Cancel => {
-                self.status = Status::Stopped;
+                let merging = self
+                    .under_way
+                    .as_ref()
+                    .is_some_and(|work| work.stage == Stage::Merge);
+                self.cancelled = true;
+                self.status = if merging || self.unclear_merge.is_some() {
+                    Status::Running
+                } else {
+                    Status::Stopped
+                };
                 return Ok(());
             }
             Action::Approve => {
@@ -836,7 +1026,10 @@ impl Run {
                 }
                 self.request(Stage::Implement, Cause::Person(message));
             }
-            Action::Replan(message) => self.replan(Cause::Person(message)),
+            Action::Replan(message) => {
+                self.alternative = false;
+                self.replan(Cause::Person(message));
+            }
             Action::Repeat(stage, message) => {
                 let repeatable = !matches!(
                     stage,
@@ -848,11 +1041,10 @@ impl Run {
                 self.request(stage, Cause::Person(message));
             }
             Action::Retry => match &self.status {
-                Status::AwaitingHuman(Wait::Limit(limit)) => {
-                    *self.renewed.entry(*limit).or_default() += 1;
-                }
+                Status::AwaitingHuman(Wait::Limit(limit)) => self.grant(*limit),
+                Status::AwaitingHuman(Wait::PlanDeadlock(_)) => self.grant(Limit::Reconciliations),
                 Status::AwaitingHuman(Wait::UnknownMergeOutcome) => {}
-                _ => return Err(Refused::NotApplicable),
+                _ => return Err(Refused::NothingToRetry),
             },
         }
         self.counters.failures_in_a_row = 0;
@@ -860,12 +1052,28 @@ impl Run {
         Ok(())
     }
 
+    /// Adds a small allowance on top of what was used, so that a retry always has room to continue.
+    fn grant(&mut self, limit: Limit) {
+        let allowance = self.allowance(limit);
+        let allowed = allowance.configured.saturating_add(allowance.granted);
+        let extra = allowance
+            .used
+            .saturating_sub(allowed)
+            .saturating_add(limit.default_grant());
+        self.granted
+            .insert(limit, allowance.granted.saturating_add(extra));
+    }
+
     // Progress
 
     /// Computes what needs no work from outside, turns rejections into requests, and stops at the first obligation that
     /// needs an attempt or a person. Each round adds evidence or a request, or stops, so the loop ends.
     fn advance(&mut self) {
-        while self.status == Status::Running {
+        // Nothing is decided while an outcome is outstanding.
+        while self.status == Status::Running
+            && self.under_way.is_none()
+            && self.unclear_merge.is_none()
+        {
             let Some(stage) = self.first_unmet() else {
                 self.status = Status::Completed;
                 return;
@@ -875,7 +1083,7 @@ impl Run {
                 continue;
             }
             if stage >= Stage::PreMerge && self.target_moved {
-                if self.exhausted(Limit::Refreshes, self.counters.refreshes_in_a_row) {
+                if self.allowance(Limit::Refreshes).exhausted() {
                     self.status = Status::AwaitingHuman(Wait::Limit(Limit::Refreshes));
                 }
                 return;
@@ -901,11 +1109,12 @@ impl Run {
                     } else {
                         // A current candidate was established. The base may move freely while a person decides.
                         self.counters.refreshes_in_a_row = 0;
+                        self.granted.remove(&Limit::Refreshes);
                         self.status = Status::AwaitingHuman(Wait::Approval(reasons));
                     }
                 }
                 _ => {
-                    if self.exhausted(Limit::StageAttempts, self.counters.attempts) {
+                    if self.allowance(Limit::StageAttempts).exhausted() {
                         self.status = Status::AwaitingHuman(Wait::Limit(Limit::StageAttempts));
                     }
                     return;
@@ -934,27 +1143,38 @@ impl Run {
             Some(StageResult::ArbitratePlan(arbitration)) => {
                 if let Some(missing) = arbitration.missing_information {
                     self.status = Status::AwaitingHuman(Wait::MissingInformation(missing));
-                } else if self.exhausted(Limit::Reconciliations, self.counters.reconciliations) {
-                    self.status = Status::AwaitingHuman(Wait::Limit(Limit::Reconciliations));
-                } else {
+                } else if !self.allowance(Limit::Reconciliations).exhausted() {
                     self.counters.reconciliations += 1;
                     self.request(Stage::Plan, Cause::Reconcile);
+                } else if !self.alternative && !self.allowance(Limit::Replans).exhausted() {
+                    self.alternative = true;
+                    self.counters.replans += 1;
+                    self.replan(Cause::Alternative);
+                } else {
+                    let blockers = self.plan_blockers(&arbitration);
+                    self.status = Status::AwaitingHuman(Wait::PlanDeadlock(blockers));
                 }
             }
-            Some(StageResult::Test(_)) => {
-                if self.counters.test_repairs < limits.validation_repairs {
-                    self.counters.test_repairs += 1;
-                    self.request(Stage::Implement, Cause::ChecksFailed(stage));
-                } else {
-                    self.replan_within_limit(Cause::ChecksFailed(stage));
+            Some(StageResult::Test(results) | StageResult::PreMerge(results)) => {
+                let checks = self.checks_with(stage, &results, |status| {
+                    status == Some(&CheckStatus::Failed)
+                });
+                if checks.is_empty() {
+                    // No source change can help, so nobody is asked for one.
+                    let reasons = self.without_result(stage, &results);
+                    self.pause(stage, PauseReason::Blocked(reasons.join("; ")));
+                    return;
                 }
-            }
-            Some(StageResult::PreMerge(_)) => {
-                if self.counters.pre_merge_repairs < limits.validation_repairs {
-                    self.counters.pre_merge_repairs += 1;
-                    self.request(Stage::Implement, Cause::ChecksFailed(stage));
+                let cause = Cause::ChecksFailed { stage, checks };
+                let repairs = match stage {
+                    Stage::Test => &mut self.counters.test_repairs,
+                    _ => &mut self.counters.pre_merge_repairs,
+                };
+                if *repairs < limits.validation_repairs {
+                    *repairs += 1;
+                    self.request(Stage::Implement, cause);
                 } else {
-                    self.replan_within_limit(Cause::ChecksFailed(stage));
+                    self.replan_within_limit(cause);
                 }
             }
             Some(StageResult::Verdict(verdict)) => {
@@ -976,7 +1196,7 @@ impl Run {
             // The replan returned the same plan, so the same candidate failed again. It needs a fix, not another plan.
             self.replanned_for = None;
             self.request(Stage::Implement, cause);
-        } else if self.exhausted(Limit::Replans, self.counters.replans) {
+        } else if self.allowance(Limit::Replans).exhausted() {
             self.status = Status::AwaitingHuman(Wait::Limit(Limit::Replans));
         } else {
             self.counters.replans += 1;
@@ -986,8 +1206,7 @@ impl Run {
     }
 
     fn replan(&mut self, cause: Cause) {
-        self.counters.plan_corrections = 0;
-        self.counters.reconciliations = 0;
+        self.new_plan_dispute();
         self.counters.test_repairs = 0;
         self.counters.pre_merge_repairs = 0;
         self.counters.review_rejections = 0;
@@ -1000,11 +1219,18 @@ impl Run {
         self.request(Stage::Plan, cause);
     }
 
+    /// A grant ends with the count that it extends.
+    fn new_plan_dispute(&mut self) {
+        self.counters.plan_corrections = 0;
+        self.counters.reconciliations = 0;
+        self.granted.remove(&Limit::Reconciliations);
+    }
+
     fn request(&mut self, stage: Stage, cause: Cause) {
-        let source = match cause {
+        let source = match &cause {
             Cause::PlanRejected => Some(Stage::CheckPlan),
-            Cause::Reconcile => Some(Stage::ArbitratePlan),
-            Cause::ChecksFailed(stage) => Some(stage),
+            Cause::Reconcile | Cause::Alternative => Some(Stage::ArbitratePlan),
+            Cause::ChecksFailed { stage, .. } | Cause::ChecksWithoutResult(stage) => Some(*stage),
             Cause::Findings => Some(Stage::Verdict),
             Cause::Person(_) => None,
         };
@@ -1027,17 +1253,6 @@ impl Run {
             inputs: self.inputs(stage),
             result,
         });
-    }
-
-    fn exhausted(&self, limit: Limit, used: u32) -> bool {
-        let limits = &self.process.limits;
-        let allowed = match limit {
-            Limit::Reconciliations => limits.reconciliations,
-            Limit::Replans => limits.replans,
-            Limit::Refreshes => limits.refreshes,
-            Limit::StageAttempts => limits.stage_attempts,
-        };
-        used >= allowed * (1 + self.renewed.get(&limit).copied().unwrap_or(0))
     }
 
     // Questions about the current state
@@ -1073,7 +1288,9 @@ impl Run {
             }
             Some(StageResult::ArbitratePlan(arbitration)) => self.plan_settled(&arbitration),
             Some(StageResult::Test(results) | StageResult::PreMerge(results)) => {
-                !failed(self.checks(stage), &results)
+                let passed = Some(&CheckStatus::Passed);
+                self.checks_with(stage, &results, |status| status != passed)
+                    .is_empty()
             }
             Some(StageResult::Verdict(verdict)) => verdict == Verdict::Pass,
             Some(_) => true,
@@ -1089,6 +1306,58 @@ impl Run {
                 .iter()
                 .zip(&arbitration.rulings)
                 .all(|(objection, ruling)| policy::overrules(objection, ruling))
+    }
+
+    fn plan_blockers(&self, arbitration: &PlanArbitration) -> Vec<String> {
+        let mut blockers: Vec<String> = self
+            .objections()
+            .iter()
+            .zip(&arbitration.rulings)
+            .filter(|(objection, ruling)| !policy::overrules(objection, ruling))
+            .map(|(objection, _)| objection.summary.clone())
+            .collect();
+        if let Some(missing) = self.plan().and_then(|p| p.missing_information.as_ref()) {
+            blockers.push(format!("the plan needs information: {missing}"));
+        }
+        blockers
+    }
+
+    /// The required checks of a stage whose status meets a condition. A check that was not reported has none.
+    fn checks_with(
+        &self,
+        stage: Stage,
+        results: &BTreeMap<String, CheckStatus>,
+        condition: impl Fn(Option<&CheckStatus>) -> bool,
+    ) -> Vec<String> {
+        self.checks(stage)
+            .filter(|(name, check)| check.required && condition(results.get(*name)))
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    fn without_result(&self, stage: Stage, results: &BTreeMap<String, CheckStatus>) -> Vec<String> {
+        self.checks(stage)
+            .filter(|(_, check)| check.required)
+            .filter_map(|(name, _)| match results.get(name) {
+                Some(CheckStatus::NoResult(reason)) => Some(format!("{name}: {reason}")),
+                None => Some(format!("{name}: not reported")),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Required checks that are neither passed nor failed on the current candidate, with the reason. They stay open even
+    /// while failures of other checks are being fixed.
+    pub fn unresolved_checks(&self) -> Vec<String> {
+        [Stage::Test, Stage::PreMerge]
+            .into_iter()
+            .flat_map(|stage| match self.valid_result(stage) {
+                Some(StageResult::Test(results) | StageResult::PreMerge(results)) => {
+                    self.without_result(stage, &results)
+                }
+                _ => Vec::new(),
+            })
+            .collect()
     }
 
     fn verdict(&self) -> Verdict {
@@ -1307,14 +1576,4 @@ impl Run {
     }
 }
 
-enum Unusable {
-    Incomplete(String),
-    Blocked(String),
-}
-
-fn failed<'a>(
-    mut checks: impl Iterator<Item = (&'a String, &'a Check)>,
-    results: &BTreeMap<String, CheckStatus>,
-) -> bool {
-    checks.any(|(name, check)| check.required && results.get(name) == Some(&CheckStatus::Failed))
-}
+struct Incomplete(String);

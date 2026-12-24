@@ -34,7 +34,7 @@ fn successful_run_merges_automatically() {
     for stage in [ArbitratePlan, Challenge, Arbitrate] {
         assert_eq!(sim.run.validity(stage), Validity::Missing);
     }
-    assert_eq!(sim.run.apply(Event::Resumed), Err(Refused::NotApplicable));
+    assert_eq!(sim.apply(Event::Resumed), Err(Refused::NotApplicable));
 }
 
 #[test]
@@ -105,7 +105,7 @@ fn repeated_review_is_a_full_review_and_keeps_independent_evidence() {
         evidence: approval_for.clone(),
         action: Action::Fix("me too".into()),
     };
-    assert_eq!(sim.run.apply(second), Err(Refused::Stale));
+    assert_eq!(sim.apply(second), Err(Refused::Stale));
     let work = sim.until(Review);
     assert_eq!(work.since, None);
     sim.returns(Review, review(vec![finding("missed before")], vec![]));
@@ -117,7 +117,7 @@ fn repeated_review_is_a_full_review_and_keeps_independent_evidence() {
         evidence: approval_for,
         action: Action::Approve,
     };
-    assert_eq!(sim.run.apply(old), Err(Refused::Stale));
+    assert_eq!(sim.apply(old), Err(Refused::Stale));
     assert!(matches!(sim.wait(), Wait::Approval(_)));
 }
 
@@ -140,25 +140,21 @@ fn outcome_of_outdated_work_is_kept_but_decides_nothing() {
     sim.returns(Implement, needing_approval("c"));
     sim.drive();
     sim.decide(Action::Repeat(Review, "again".into())).unwrap();
-    let work = sim.until(Review);
+    let work = sim.start(Review);
     // Asked once more while that review is still running.
     sim.decide(Action::Repeat(Review, "with this in mind".into()))
         .unwrap();
     let end = done(review(vec![finding("late")], vec![]));
-    sim.run
-        .apply(Event::Finished {
-            work: work.clone(),
-            end: end.clone(),
-        })
-        .unwrap();
+    let finished = Event::Finished {
+        attempt: work.attempt,
+        end,
+    };
+    sim.apply(finished.clone()).unwrap();
     assert_eq!(sim.run.validity(Review), Validity::Superseded(2));
     assert!(sim.run.findings().is_empty());
     assert_eq!(sim.run.evidence().last().unwrap().attempt, work.attempt);
     // The same outcome cannot be recorded twice.
-    assert_eq!(
-        sim.run.apply(Event::Finished { work, end }),
-        Err(Refused::Stale)
-    );
+    assert_eq!(sim.apply(finished), Err(Refused::Duplicate));
 }
 
 #[test]
@@ -192,29 +188,82 @@ fn failed_check_is_repaired_and_advice_does_not_block() {
     );
     // The request names its reason and the evidence behind it.
     let request = &sim.run.requests()[0];
-    assert_eq!(request.cause, Cause::ChecksFailed(Test));
+    let cause = Cause::ChecksFailed {
+        stage: Test,
+        checks: vec!["unit".into()],
+    };
+    assert_eq!(request.cause, cause);
     let source = &sim.run.evidence()[request.evidence.unwrap()];
     assert_eq!((source.stage, source.attempt), (Test, 4));
 }
 
 #[test]
-fn check_without_result_pauses_and_missing_result_is_retried() {
-    let mut sim = Sim::new();
+fn check_without_result_is_repeated_and_never_counts_as_passed() {
     let timeout = CheckStatus::NoResult("timed out".into());
-    sim.returns(Test, StageResult::Test(checks("unit", timeout)));
-    sim.drive();
-    let reason = PauseReason::Blocked("unit: timed out".into());
-    assert_eq!(
-        sim.run.status(),
-        &Status::Paused {
+    let cases = [
+        (checks("unit", timeout), "unit: timed out"),
+        (BTreeMap::new(), "unit: not reported"),
+    ];
+    for (results, reason) in cases {
+        let mut sim = Sim::new();
+        sim.returns(Test, StageResult::Test(results.clone()));
+        assert_eq!(sim.drive(), [Plan, CheckPlan, Implement, Test]);
+        let paused = Status::Paused {
             stage: Test,
-            reason
-        }
-    );
-    assert_eq!(sim.run.validity(Test), Validity::Missing);
-    sim.run.apply(Event::Resumed).unwrap();
-    sim.returns(Test, StageResult::Test(BTreeMap::new()));
-    assert_eq!(sim.drive(), [Test, Test, Review, PreMerge, Merge]);
+            reason: PauseReason::Blocked(reason.into()),
+        };
+        assert_eq!(sim.run.status(), &paused);
+        // The outcome is kept, and resuming asks for the checks again and not for a change.
+        let last = sim.run.evidence().last().unwrap();
+        assert_eq!(last.result, StageResult::Test(results));
+        sim.apply(Event::Resumed).unwrap();
+        assert_eq!(
+            sim.run.requests()[0].cause,
+            Cause::ChecksWithoutResult(Test)
+        );
+        assert_eq!(sim.drive(), [Test, Review, PreMerge, Merge]);
+    }
+}
+
+#[test]
+fn failure_is_repaired_while_another_check_stays_unresolved() {
+    let mut process = process("base");
+    let unit = process.checks["unit"].clone();
+    process.checks.insert("device".into(), unit);
+    let results = |unit, device| {
+        StageResult::Test(BTreeMap::from([
+            ("unit".to_string(), unit),
+            ("device".to_string(), device),
+        ]))
+    };
+    let unreachable = CheckStatus::NoResult("no device".into());
+    let mut sim = Sim::with(process);
+    let mixed = results(CheckStatus::Failed, unreachable.clone());
+    sim.returns(Test, mixed.clone());
+    sim.returns(Test, results(CheckStatus::Passed, unreachable));
+    sim.returns(Test, results(CheckStatus::Passed, CheckStatus::Passed));
+    sim.until(Implement);
+    sim.step();
+    sim.step();
+    assert_eq!(sim.run.unresolved_checks(), ["device: no device"]);
+    assert_eq!(sim.run.evidence().last().unwrap().result, mixed);
+    // The implementer is asked only about the check that failed.
+    let only_unit = Cause::ChecksFailed {
+        stage: Test,
+        checks: vec!["unit".into()],
+    };
+    assert_eq!(sim.run.requests()[0].cause, only_unit);
+    // Once that is fixed, only the infrastructure is left. No further change is asked for, and the run cannot go on.
+    sim.drive();
+    let paused = Status::Paused {
+        stage: Test,
+        reason: PauseReason::Blocked("device: no device".into()),
+    };
+    assert_eq!(sim.run.status(), &paused);
+    assert_eq!(sim.run.requests().len(), 1);
+    sim.apply(Event::Resumed).unwrap();
+    assert_eq!(sim.drive(), [Test, Review, PreMerge, Merge]);
+    assert!(sim.run.unresolved_checks().is_empty());
 }
 
 #[test]
@@ -229,7 +278,7 @@ fn exhausted_repairs_lead_to_a_replan_and_exhausted_replans_to_a_person() {
     assert_eq!(trace.iter().filter(|s| **s == Implement).count(), 12);
     assert_eq!(sim.wait(), &Wait::Limit(Limit::Replans));
     assert_eq!(sim.run.validity(Merge), Validity::Missing);
-    // Renewing the limit lets the run continue with another plan.
+    // A retry lets the run continue with another plan.
     sim.decide(Action::Retry).unwrap();
     assert_eq!(sim.drive()[0], Plan);
     assert_eq!(sim.run.status(), &Status::Completed);
@@ -385,19 +434,66 @@ fn arbiter_cannot_waive_facts_requirements_or_assumptions() {
     }
 }
 
-#[test]
-fn reconciliation_is_bounded() {
-    let mut sim = Sim::new();
+/// Every plan is rejected for the same reason, and the arbiter always asks to reconcile.
+fn endless_dispute(limits: Limits) -> Sim {
+    let mut sim = Sim::with(Process {
+        limits,
+        ..process("base")
+    });
     let reconcile = PlanRuling::Reconcile {
         instruction: "use the existing table".into(),
     };
-    for _ in 0..5 {
+    for _ in 0..20 {
         sim.returns(CheckPlan, objection(ObjectionKind::Preference));
         sim.returns(ArbitratePlan, plan_arbitration(vec![reconcile.clone()]));
     }
-    sim.drive();
-    assert_eq!(sim.wait(), &Wait::Limit(Limit::Reconciliations));
+    sim
+}
+
+fn alternatives(run: &Run) -> usize {
+    let requests = run.requests().iter();
+    requests.filter(|r| r.cause == Cause::Alternative).count()
+}
+
+#[test]
+fn failed_reconciliation_leads_to_one_alternative_plan_and_then_to_a_person() {
+    let mut sim = endless_dispute(Limits::default());
+    let trace = sim.drive();
+    // Each approach has its plan, two corrections and two reconciliations.
+    assert_eq!(trace.iter().filter(|s| **s == Plan).count(), 10);
+    assert_eq!(alternatives(&sim.run), 1);
+    assert_eq!(sim.run.counters().replans, 1);
+    assert_eq!(sim.wait(), &Wait::PlanDeadlock(vec!["no".into()]));
     assert_eq!(sim.run.candidate(), None);
+    // The request points to the ruling that ended the first approach.
+    let requests = sim.run.requests();
+    let alternative = requests.iter().find(|r| r.cause == Cause::Alternative);
+    let source = alternative.unwrap().evidence.unwrap();
+    assert_eq!(sim.run.evidence()[source].stage, ArbitratePlan);
+    // A retry is one more reconciliation, not another alternative.
+    sim.decide(Action::Retry).unwrap();
+    assert_eq!(sim.drive(), [Plan, CheckPlan, ArbitratePlan]);
+    assert_eq!(alternatives(&sim.run), 1);
+    assert!(matches!(sim.wait(), Wait::PlanDeadlock(_)));
+}
+
+#[test]
+fn alternative_plan_can_succeed_and_uses_the_replan_allowance() {
+    let mut sim = endless_dispute(Limits::default());
+    while alternatives(&sim.run) == 0 {
+        assert!(sim.step(), "no alternative was asked for");
+    }
+    sim.script.clear();
+    sim.drive();
+    assert_eq!(sim.run.status(), &Status::Completed);
+
+    let mut sim = endless_dispute(Limits {
+        replans: 0,
+        ..Limits::default()
+    });
+    sim.drive();
+    assert_eq!(alternatives(&sim.run), 0);
+    assert!(matches!(sim.wait(), Wait::PlanDeadlock(_)));
 }
 
 #[test]
@@ -486,21 +582,97 @@ fn usage_limit_pauses_at_once_and_uses_up_nothing() {
                 reason
             }
         );
-        sim.run.apply(Event::Resumed).unwrap();
+        sim.apply(Event::Resumed).unwrap();
     }
     sim.drive();
     assert_eq!(sim.run.status(), &Status::Completed);
 }
 
-#[test]
-fn lifetime_limit_waits_for_a_person() {
-    let mut limited = process("base");
-    limited.limits.stage_attempts = 5;
-    let mut sim = Sim::with(limited);
-    assert_eq!(sim.drive().len(), 5);
-    assert_eq!(sim.wait(), &Wait::Limit(Limit::StageAttempts));
+/// Retries until the run no longer waits for this limit, and expects that one retry is enough.
+fn retry(sim: &mut Sim, limit: Limit) {
+    assert_eq!(sim.wait(), &Wait::Limit(limit));
+    let before = sim.run.allowance(limit);
+    assert!(before.used >= before.configured + before.granted);
     sim.decide(Action::Retry).unwrap();
-    assert_eq!(sim.drive(), [PreMerge, Merge]);
+    let after = sim.run.allowance(limit);
+    assert_eq!(after.configured, before.configured);
+    assert_eq!(
+        after.configured + after.granted,
+        before.used + limit.default_grant()
+    );
+    assert_ne!(sim.run.next(), Next::Wait);
+}
+
+#[test]
+fn retry_adds_a_fixed_allowance_every_time() {
+    for configured in [0, 1, 4] {
+        let mut limited = process("base");
+        limited.limits.stage_attempts = configured;
+        let mut sim = Sim::with(limited);
+        for _ in 0..40 {
+            sim.returns(Test, StageResult::Test(checks("unit", CheckStatus::Failed)));
+        }
+        assert_eq!(sim.drive().len(), configured as usize);
+        for _ in 0..2 {
+            retry(&mut sim, Limit::StageAttempts);
+            assert_eq!(sim.drive().len(), 5);
+        }
+    }
+}
+
+#[test]
+fn retry_after_exhausted_replans_or_refreshes_allows_exactly_one_more() {
+    for configured in [0, 2] {
+        let mut limited = process("base");
+        limited.limits.replans = configured;
+        limited.limits.validation_repairs = 0;
+        let mut sim = Sim::with(limited);
+        for _ in 0..10 {
+            sim.returns(Test, StageResult::Test(checks("unit", CheckStatus::Failed)));
+        }
+        sim.drive();
+        for n in 1..=2 {
+            retry(&mut sim, Limit::Replans);
+            assert_eq!(sim.drive(), [Plan, CheckPlan, Implement, Test]);
+            assert_eq!(sim.run.counters().replans, configured + n);
+        }
+    }
+
+    let mut limited = process("base");
+    limited.limits.refreshes = 0;
+    let mut sim = Sim::with(limited);
+    sim.returns(Merge, StageResult::Merge(MergeResult::TargetMoved));
+    sim.drive();
+    retry(&mut sim, Limit::Refreshes);
+    sim.drive();
+    assert_eq!(sim.run.status(), &Status::Completed);
+}
+
+#[test]
+fn grant_ends_with_the_count_it_extends() {
+    let mut sim = endless_dispute(Limits {
+        replans: 0,
+        ..Limits::default()
+    });
+    sim.drive();
+    sim.decide(Action::Retry).unwrap();
+    assert_eq!(sim.run.allowance(Limit::Reconciliations).granted, 1);
+    sim.decide(Action::Replan("differently".into())).unwrap();
+    let allowance = sim.run.allowance(Limit::Reconciliations);
+    assert_eq!((allowance.granted, allowance.used), (0, 0));
+}
+
+#[test]
+fn retry_is_refused_when_there_is_nothing_to_retry() {
+    let mut running = Sim::new();
+    let mut approval = Sim::new();
+    approval.returns(Implement, needing_approval("c"));
+    approval.drive();
+    for sim in [&mut running, &mut approval] {
+        let before = sim.run.clone();
+        assert_eq!(sim.decide(Action::Retry), Err(Refused::NothingToRetry));
+        assert_eq!(sim.run, before);
+    }
 }
 
 #[test]
@@ -540,19 +712,273 @@ fn base_that_never_stands_still_stops_at_the_refresh_limit() {
     assert_eq!(sim.run.counters().refreshes, 2);
 }
 
+fn merged() -> End {
+    done(StageResult::Merge(MergeResult::Merged("m".into())))
+}
+
+/// Applies an event that must be refused and must change nothing.
+fn refused(sim: &mut Sim, event: Event, why: Refused) {
+    let before = sim.run.clone();
+    assert_eq!(sim.apply(event), Err(why));
+    assert_eq!(sim.run, before);
+}
+
 #[test]
 fn completed_merge_is_never_lost() {
+    for action in [
+        Action::Fix("too late".into()),
+        Action::Replan("too late".into()),
+        Action::Repeat(Review, "too late".into()),
+        Action::Cancel,
+    ] {
+        let mut sim = Sim::new();
+        let attempt = sim.start(Merge).attempt;
+        sim.decide(action).unwrap();
+        // Nothing else starts before the outcome is known.
+        assert!(matches!(sim.run.next(), Next::Await(_)));
+        let end = merged();
+        sim.apply(Event::Finished { attempt, end }).unwrap();
+        assert_eq!(sim.run.status(), &Status::Completed);
+        assert_eq!(sim.run.evidence().last().unwrap().stage, Merge);
+    }
+}
+
+#[test]
+fn outcome_of_work_that_was_never_issued_is_refused() {
     let mut sim = Sim::new();
-    let work = sim.until(Merge);
-    sim.decide(Action::Fix("too late".into())).unwrap();
-    let end = done(StageResult::Merge(MergeResult::Merged("m".into())));
-    sim.run.apply(Event::Finished { work, end }).unwrap();
+    for attempt in [0, 1, 7] {
+        let end = merged();
+        refused(
+            &mut sim,
+            Event::Finished { attempt, end },
+            Refused::NotIssued,
+        );
+    }
+    // Being next is not the same as being started.
+    let attempt = sim.until(Merge).attempt;
+    let end = merged();
+    refused(
+        &mut sim,
+        Event::Finished { attempt, end },
+        Refused::NotIssued,
+    );
+}
+
+#[test]
+fn only_the_next_work_can_be_started_and_only_once() {
+    let mut sim = Sim::new();
+    let review = sim.until(Review);
+    for wrong in [
+        Work {
+            stage: Merge,
+            ..review.clone()
+        },
+        Work {
+            attempt: review.attempt + 1,
+            ..review.clone()
+        },
+        Work {
+            inputs: Inputs::new(),
+            ..review.clone()
+        },
+    ] {
+        refused(&mut sim, Event::Started(wrong), Refused::Stale);
+    }
+    sim.apply(Event::Started(review.clone())).unwrap();
+    refused(&mut sim, Event::Started(review), Refused::Stale);
+}
+
+#[test]
+fn outcome_for_another_stage_or_run_is_refused() {
+    let mut sim = Sim::new();
+    let attempt = sim.start(Test).attempt;
+    let end = merged();
+    refused(
+        &mut sim,
+        Event::Finished { attempt, end },
+        Refused::WrongStage,
+    );
+
+    // Two runs at the same point have equal attempt numbers.
+    let mut other = Run::new("other", "task", process("base"));
+    let Next::Run(work) = other.next() else {
+        panic!("a new run has work");
+    };
+    other.apply("other", Event::Started(work.clone())).unwrap();
+    let event = Event::Finished {
+        attempt: work.attempt,
+        end: done(plan("p")),
+    };
+    let before = other.clone();
+    assert_eq!(other.apply("run", event.clone()), Err(Refused::WrongRun));
+    assert_eq!(other, before);
+    other.apply("other", event).unwrap();
+}
+
+#[test]
+fn outcome_is_recorded_only_once() {
+    let mut sim = Sim::new();
+    let attempt = sim.start(Implement).attempt;
+    let event = Event::Finished {
+        attempt,
+        end: done(StageResult::Implement(candidate("c"))),
+    };
+    sim.apply(event.clone()).unwrap();
+    refused(&mut sim, event.clone(), Refused::Duplicate);
+    sim.drive();
+    refused(&mut sim, event, Refused::Duplicate);
+}
+
+#[test]
+fn cancelled_run_keeps_a_late_outcome_as_history() {
+    let mut sim = Sim::new();
+    let attempt = sim.start(Implement).attempt;
+    sim.decide(Action::Cancel).unwrap();
+    let end = done(StageResult::Implement(candidate("c")));
+    sim.apply(Event::Finished { attempt, end }).unwrap();
+    assert_eq!(sim.run.status(), &Status::Stopped);
+    assert_eq!(sim.run.evidence().last().unwrap().stage, Implement);
+    assert_eq!(sim.run.next(), Next::Wait);
+}
+
+/// The ends after which the target may or may not have changed.
+fn unclear_ends() -> [End; 4] {
+    [
+        done(StageResult::Merge(MergeResult::Unknown)),
+        End::Interrupted,
+        End::Incomplete("no output".into()),
+        End::UsageLimited { resets_at: None },
+    ]
+}
+
+#[test]
+fn unclear_merge_is_checked_before_anything_else() {
+    for end in unclear_ends() {
+        let mut sim = Sim::new();
+        sim.then(Merge, end);
+        let attempt = sim.start(Merge).attempt;
+        sim.step();
+        let check = Next::CheckMerge { attempt };
+        assert_eq!(sim.run.next(), check);
+        // A person's request does not get around the check.
+        sim.decide(Action::Fix("something else".into())).unwrap();
+        assert_eq!(sim.run.next(), check);
+        let found = MergeFound::Merged("m".into());
+        let other = Event::MergeChecked {
+            attempt: attempt - 1,
+            found: found.clone(),
+        };
+        refused(&mut sim, other, Refused::NotApplicable);
+        sim.found.push_back(found);
+        sim.step();
+        assert_eq!(sim.run.status(), &Status::Completed);
+    }
+}
+
+#[test]
+fn exhausted_limit_does_not_hide_an_unclear_merge() {
+    let mut limited = process("base");
+    limited.limits.stage_attempts = 7;
+    let mut sim = Sim::with(limited);
+    sim.returns(Merge, StageResult::Merge(MergeResult::Unknown));
+    let attempt = sim.start(Merge).attempt;
+    sim.step();
+    assert_eq!(sim.run.counters().attempts, 7);
+    assert_eq!(sim.run.next(), Next::CheckMerge { attempt });
+}
+
+#[test]
+fn merge_is_repeated_only_after_it_is_known_not_to_have_happened() {
+    let mut sim = Sim::new();
+    sim.then(Merge, End::Interrupted);
+    sim.found.push_back(MergeFound::NotMerged);
+    let trace = sim.drive();
+    assert_eq!(trace[trace.len() - 2..], [Merge, Merge]);
     assert_eq!(sim.run.status(), &Status::Completed);
 
+    // If the target changed in another way, the candidate is refreshed first.
+    let mut sim = Sim::new();
+    sim.then(Merge, End::Interrupted);
+    sim.found.push_back(MergeFound::TargetMoved);
+    let trace = sim.drive();
+    let first = trace.iter().position(|s| *s == Merge).unwrap();
+    assert_eq!(
+        trace[first..],
+        [Merge, CheckPlan, Test, Review, PreMerge, Merge]
+    );
+
+    // A merge that keeps failing this way is bounded like any other failure.
+    let mut sim = Sim::new();
+    for _ in 0..3 {
+        sim.then(Merge, End::Interrupted);
+        sim.found.push_back(MergeFound::NotMerged);
+    }
+    sim.drive();
+    let status = sim.run.status();
+    assert!(matches!(status, Status::Paused { stage: Merge, .. }));
+}
+
+#[test]
+fn retry_of_an_unknown_merge_looks_again_and_does_not_merge() {
     let mut sim = Sim::new();
     sim.returns(Merge, StageResult::Merge(MergeResult::Unknown));
+    sim.found.push_back(MergeFound::Unknown);
     sim.drive();
-    assert_eq!(sim.wait(), &Wait::UnknownMergeOutcome);
+    for _ in 0..3 {
+        assert_eq!(sim.wait(), &Wait::UnknownMergeOutcome);
+        sim.decide(Action::Retry).unwrap();
+        assert!(matches!(sim.run.next(), Next::CheckMerge { .. }));
+        sim.found.push_back(MergeFound::Unknown);
+        assert!(sim.drive().is_empty());
+    }
+    sim.decide(Action::Retry).unwrap();
+    sim.found.push_back(MergeFound::Merged("m".into()));
+    assert!(sim.drive().is_empty());
+    assert_eq!(sim.run.status(), &Status::Completed);
+}
+
+#[test]
+fn cancelled_run_stops_only_after_an_unclear_merge_is_settled() {
+    let cases = [
+        (MergeFound::Merged("m".into()), Status::Completed),
+        (MergeFound::NotMerged, Status::Stopped),
+        (MergeFound::TargetMoved, Status::Stopped),
+    ];
+    for (found, status) in cases {
+        let mut sim = Sim::new();
+        sim.then(Merge, End::Interrupted);
+        sim.start(Merge);
+        sim.decide(Action::Cancel).unwrap();
+        sim.step();
+        assert!(matches!(sim.run.next(), Next::CheckMerge { .. }));
+        // The run cannot be taken up again meanwhile.
+        let fix = sim.decide(Action::Fix("after all".into()));
+        assert_eq!(fix, Err(Refused::NotApplicable));
+        sim.found.push_back(found);
+        sim.step();
+        assert_eq!(sim.run.status(), &status);
+        assert_eq!(sim.run.next(), Next::Wait);
+    }
+}
+
+#[test]
+fn late_observations_are_refused() {
+    let mut sim = Sim::new();
+    sim.until(PreMerge);
+    // The read that was asked for before a person's request is not the read that is needed after it.
+    let evidence = sim.run.evidence_id();
+    sim.decide(Action::Repeat(Review, "again".into())).unwrap();
+    let moved = Event::TargetRead {
+        evidence,
+        moved: true,
+    };
+    refused(&mut sim, moved, Refused::Stale);
+    let unasked = Event::Refreshed {
+        evidence: sim.run.evidence_id(),
+        process: Box::new(process("other")),
+        candidate: candidate("other"),
+    };
+    refused(&mut sim, unasked, Refused::NotApplicable);
 }
 
 #[test]
@@ -560,14 +986,14 @@ fn decisions_apply_only_where_they_make_sense() {
     let mut sim = Sim::new();
     let refused = Err(Refused::NotApplicable);
     assert_eq!(sim.decide(Action::Approve), refused);
-    assert_eq!(sim.decide(Action::Retry), refused);
+    assert_eq!(sim.decide(Action::Retry), Err(Refused::NothingToRetry));
     assert_eq!(
         sim.decide(Action::Fix("nothing to fix yet".into())),
         refused
     );
     assert_eq!(sim.decide(Action::Repeat(Review, String::new())), refused);
     assert_eq!(sim.decide(Action::Repeat(Approve, String::new())), refused);
-    assert_eq!(sim.run, Run::new("task", process("base")));
+    assert_eq!(sim.run, Run::new("run", "task", process("base")));
     sim.decide(Action::Cancel).unwrap();
     assert_eq!(sim.run.status(), &Status::Stopped);
     assert_eq!(sim.run.next(), Next::Wait);

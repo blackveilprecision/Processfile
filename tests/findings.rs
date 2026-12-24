@@ -370,17 +370,13 @@ fn unanswered_dispute_is_asked_again_after_a_repeated_review() {
 }
 
 #[test]
-fn arbitration_overtaken_by_a_new_candidate_decides_nothing() {
+fn arbitration_overtaken_by_a_request_decides_nothing() {
     let mut sim = disputed();
-    let work = sim.until(Arbitrate);
-    sim.decide(Action::Fix("other file".into())).unwrap();
-    sim.returns(Implement, StageResult::Implement(candidate("other")));
+    let attempt = sim.start(Arbitrate).attempt;
+    sim.decide(Action::Repeat(Challenge, "ask again".into()))
+        .unwrap();
     let end = done(arbitrate(vec![(1, Conclusion::Uncertain, Choice::Proceed)]));
-    sim.step();
-    assert_eq!(
-        sim.run.apply(Event::Finished { work, end }),
-        Err(Refused::Stale)
-    );
+    sim.apply(Event::Finished { attempt, end }).unwrap();
     assert!(sim.run.decisions().is_empty());
     assert_eq!(sim.disposition(1), Disposition::Disputed);
 }

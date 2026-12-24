@@ -118,6 +118,16 @@ pub enum Limit {
     StageAttempts,
 }
 
+impl Limit {
+    /// How much a retry adds. A larger grant is a separate, explicit decision.
+    pub fn default_grant(self) -> u32 {
+        match self {
+            Limit::StageAttempts => 5,
+            _ => 1,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Severity {
     Low,

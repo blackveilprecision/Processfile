@@ -1,11 +1,12 @@
-//! Runs with random outcomes always end, only complete when every obligation is met, and can be replayed.
+//! Runs with random outcomes, requests and misdelivered events. What must hold is judged by a separate model of the
+//! facts (`World`), which knows what was issued, checked, approved and really merged, and not by the engine itself.
 
 mod common;
 use common::*;
 use processfile::engine::*;
 use processfile::model::*;
 use processfile::policy::Disposition;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A small deterministic generator (SplitMix64), so that a failing seed can be repeated.
 struct Random(u64);
@@ -19,56 +20,98 @@ impl Random {
         (z ^ (z >> 31)) % n
     }
 
-    fn pick<T: Copy>(&mut self, options: &[T]) -> T {
-        options[self.below(options.len() as u64) as usize]
+    fn one_in(&mut self, n: u64) -> bool {
+        self.below(n) == 0
+    }
+
+    fn pick<T: Clone>(&mut self, options: &[T]) -> T {
+        options[self.below(options.len() as u64) as usize].clone()
+    }
+
+    fn process(&mut self, base: &str) -> Process {
+        let mut process = process(base);
+        process.limits = Limits {
+            plan_corrections: self.pick(&[0, 1, 2]),
+            reconciliations: self.pick(&[0, 1, 2]),
+            validation_repairs: self.pick(&[0, 1, 3]),
+            review_rejections: self.pick(&[0, 1, 2]),
+            replans: self.pick(&[0, 1, 2]),
+            refreshes: self.pick(&[0, 1, 2]),
+            stage_attempts: self.pick(&[0, 3, 20, 40, 40, 40]),
+            retries: self.pick(&[0, 1, 2]),
+        };
+        if self.one_in(3) {
+            let unit = process.checks["unit"].clone();
+            process.checks.insert("extra".into(), unit);
+        }
+        process.reviewer = Digest::of(&self.below(2));
+        process
     }
 
     fn answer(&mut self) -> Answer {
         use Conclusion::*;
         Answer {
             conclusion: self.pick(&[Confirmed, Refuted, PreExisting, Nonblocking, Uncertain]),
-            evidence: if self.below(4) == 0 {
-                vec![]
-            } else {
-                evidence()
-            },
+            evidence: if self.one_in(4) { vec![] } else { evidence() },
         }
     }
 
-    fn end(&mut self, run: &Run, work: &Work) -> End {
-        match self.below(40) {
+    fn check_results(&mut self, process: &Process, trigger: Trigger) -> Results {
+        let mut results = Results::new();
+        for (name, check) in &process.checks {
+            if check.run_on.contains(&trigger) {
+                let status = match self.below(24) {
+                    0 => continue,
+                    1 => CheckStatus::NoResult("no device".into()),
+                    2..6 => CheckStatus::Failed,
+                    _ => CheckStatus::Passed,
+                };
+                results.insert(name.clone(), status);
+            }
+        }
+        results
+    }
+
+    /// The end of any attempt except a merge.
+    fn end(&mut self, run: &Run, process: &Process, stage: Stage) -> End {
+        match self.below(50) {
             0 => return End::Interrupted,
             1 => return End::Incomplete("malformed".into()),
             2 => return End::UsageLimited { resets_at: None },
+            3 => return End::Blocked("no login".into()),
             _ => {}
         }
-        let status = |fails: bool| {
-            if fails {
-                CheckStatus::Failed
-            } else {
-                CheckStatus::Passed
-            }
+        let flags = if self.one_in(60) {
+            BTreeSet::from([Flag::DataLoss])
+        } else {
+            BTreeSet::new()
         };
-        let result = match work.stage {
-            Stage::Plan => plan(&format!("plan {}", self.below(3))),
+        let result = match stage {
+            Stage::Plan => {
+                let n = self.below(6);
+                StageResult::Plan(Plan {
+                    content: format!("plan {n}"),
+                    missing_information: self.one_in(25).then(|| "the format".into()),
+                    assumptions: if n == 0 { vec![judgment(true)] } else { vec![] },
+                })
+            }
             Stage::CheckPlan => {
                 use ObjectionKind::*;
-                let kind = self.pick(&[WrongFact, MissingRequirement, Preference]);
                 let objection = Objection {
-                    kind,
+                    kind: self.pick(&[WrongFact, MissingRequirement, Preference]),
                     summary: "no".into(),
                 };
                 StageResult::CheckPlan(vec![objection; self.below(2) as usize])
             }
             Stage::ArbitratePlan => {
-                let ruling = match self.below(3) {
+                let ruling = match self.below(4) {
                     0 => PlanRuling::Refuted {
                         evidence: evidence(),
                     },
-                    1 => PlanRuling::Reconcile {
+                    1 => PlanRuling::Proceed(judgment(self.one_in(2))),
+                    _ => PlanRuling::Reconcile {
                         instruction: "merge both".into(),
                     },
-                    _ => PlanRuling::Proceed(judgment(self.below(2) == 0)),
                 };
                 StageResult::ArbitratePlan(PlanArbitration {
                     rulings: vec![ruling],
@@ -76,10 +119,19 @@ impl Random {
                 })
             }
             Stage::Implement => {
-                StageResult::Implement(candidate(&format!("commit {}", self.below(12))))
+                let n = self.below(12);
+                let mut candidate = candidate(&format!("commit {n}"));
+                if n < 2 {
+                    candidate.path_reasons.insert(PathReason::Unclassified);
+                }
+                StageResult::Implement(candidate)
             }
-            Stage::Test => StageResult::Test(checks("unit", status(self.below(4) == 0))),
-            Stage::PreMerge => StageResult::PreMerge(checks("lint", status(self.below(5) == 0))),
+            Stage::Test => {
+                StageResult::Test(self.check_results(process, Trigger::PostImplementation))
+            }
+            Stage::PreMerge => {
+                StageResult::PreMerge(self.check_results(process, Trigger::PreMerge))
+            }
             Stage::Review => {
                 let commit = &run.candidate().unwrap().commit;
                 let rechecks = run
@@ -88,7 +140,7 @@ impl Random {
                     .filter(|(_, t)| t.disposition.needs_recheck())
                     .map(|(id, t)| {
                         let evidence = evidence();
-                        let recheck = match self.below(4) {
+                        let recheck = match self.below(6) {
                             0 => Recheck::Holds { evidence },
                             1 => Recheck::Reopened { evidence },
                             _ if t.seen_in == *commit => Recheck::Holds { evidence },
@@ -97,19 +149,28 @@ impl Random {
                         (id.0, recheck)
                     })
                     .collect();
-                let raised = (0..self.below(3)).map(|_| finding(&format!("f{}", self.below(5))));
+                let raised = (0..self.below(3)).map(|_| {
+                    let n = self.below(6);
+                    let kind = if n == 0 {
+                        FindingKind::Validation
+                    } else {
+                        FindingKind::Ordinary
+                    };
+                    Finding {
+                        kind,
+                        ..finding(&format!("f{n}"))
+                    }
+                });
                 review(raised.collect(), rechecks)
             }
-            Stage::Challenge => StageResult::Challenge(
-                run.findings()
-                    .keys()
-                    .map(|id| (*id, self.answer()))
-                    .collect(),
-            ),
-            Stage::Arbitrate => StageResult::Arbitrate(
-                run.findings()
-                    .keys()
-                    .map(|id| {
+            Stage::Challenge => {
+                let ids = run.findings().keys();
+                StageResult::Challenge(ids.map(|id| (*id, self.answer())).collect())
+            }
+            Stage::Arbitrate => {
+                let ids = run.findings().keys();
+                StageResult::Arbitrate(
+                    ids.map(|id| {
                         let ruling = Ruling {
                             answer: self.answer(),
                             choice: self.pick(&[Choice::Fix, Choice::Proceed, Choice::Replan]),
@@ -118,129 +179,626 @@ impl Random {
                         (*id, ruling)
                     })
                     .collect(),
-            ),
-            Stage::Merge => StageResult::Merge(if self.below(3) == 0 {
-                MergeResult::TargetMoved
-            } else {
-                MergeResult::Merged("merge".into())
-            }),
-            Stage::Verdict | Stage::Approve => unreachable!("computed by the engine"),
+                )
+            }
+            Stage::Merge | Stage::Verdict | Stage::Approve => unreachable!("not made here"),
         };
-        done(result)
+        End::Completed { result, flags }
+    }
+
+    fn unclear_end(&mut self) -> End {
+        self.pick(&[
+            done(StageResult::Merge(MergeResult::Unknown)),
+            End::Interrupted,
+            End::Incomplete("no output".into()),
+            End::UsageLimited { resets_at: None },
+        ])
+    }
+
+    fn action(&mut self) -> Action {
+        let why = || "a person says so".to_string();
+        match self.below(12) {
+            0 => Action::Cancel,
+            1 => Action::Approve,
+            2..4 => Action::Retry,
+            4..7 => Action::Fix(why()),
+            7..9 => Action::Replan(why()),
+            _ => {
+                use Stage::*;
+                Action::Repeat(
+                    self.pick(&[CheckPlan, Test, Review, Challenge, PreMerge, Merge]),
+                    why(),
+                )
+            }
+        }
+    }
+}
+
+type Results = BTreeMap<String, CheckStatus>;
+
+/// Which checks ran, on which commit and base.
+type Checked = (Stage, String, String, Digest);
+
+struct Flight {
+    attempt: u32,
+    stage: Stage,
+    /// A person asked for something else, so the result does not count.
+    superseded: bool,
+}
+
+/// The facts outside the engine, and what was reported to it.
+struct World {
+    process: Process,
+    target: String,
+    /// The one merge that really happened.
+    landed: Option<String>,
+    /// That merge, or its absence, is not known to the engine.
+    unclear: bool,
+    issued: u32,
+    flight: Option<Flight>,
+    candidate: Option<Candidate>,
+    lasting: bool,
+    flags: BTreeSet<Flag>,
+    results: BTreeMap<Checked, Results>,
+    reviewed: BTreeSet<(String, String)>,
+    approved: BTreeSet<Digest>,
+}
+
+impl World {
+    fn new(process: Process) -> Self {
+        World {
+            target: process.base.clone(),
+            process,
+            landed: None,
+            unclear: false,
+            issued: 0,
+            flight: None,
+            candidate: None,
+            lasting: false,
+            flags: BTreeSet::new(),
+            results: BTreeMap::new(),
+            reviewed: BTreeSet::new(),
+            approved: BTreeSet::new(),
+        }
+    }
+
+    fn merging(&self) -> bool {
+        let flight = self.flight.as_ref();
+        flight.is_some_and(|flight| flight.stage == Stage::Merge)
+    }
+
+    fn commit(&self) -> String {
+        self.candidate.as_ref().unwrap().commit.clone()
+    }
+
+    fn required(&self, trigger: Trigger) -> Vec<(&String, &Check)> {
+        let checks = self.process.checks.iter();
+        checks
+            .filter(|(_, c)| c.required && c.run_on.contains(&trigger))
+            .collect()
+    }
+
+    fn checked(&self, stage: Stage) -> Checked {
+        let trigger = match stage {
+            Stage::PreMerge => Trigger::PreMerge,
+            _ => Trigger::PostImplementation,
+        };
+        let definition = Digest::of(&self.required(trigger));
+        (stage, self.commit(), self.process.base.clone(), definition)
+    }
+
+    /// What a person has to approve, if anything.
+    fn needs_approval(&self) -> Option<Digest> {
+        let candidate = self.candidate.as_ref().unwrap();
+        let reasons = (&self.flags, &candidate.path_reasons, self.lasting);
+        let needed = self.lasting || !self.flags.is_empty() || !candidate.path_reasons.is_empty();
+        needed.then(|| Digest::of(&(&candidate.commit, &self.process.base, reasons)))
+    }
+
+    fn may_start(&self, work: &Work) {
+        assert!(self.flight.is_none(), "two attempts at once");
+        assert!(!self.unclear, "{:?} before the merge is clear", work.stage);
+        assert_eq!(self.landed, None, "{:?} after the merge", work.stage);
+        assert_eq!(work.attempt, self.issued + 1);
+        if work.stage != Stage::Merge {
+            return;
+        }
+        let commit = self.commit();
+        assert_eq!(work.inputs[&Input::Candidate], Digest::of(&commit));
+        for (stage, trigger) in [
+            (Stage::Test, Trigger::PostImplementation),
+            (Stage::PreMerge, Trigger::PreMerge),
+        ] {
+            let results = &self.results[&self.checked(stage)];
+            for (name, _) in self.required(trigger) {
+                assert_eq!(results.get(name), Some(&CheckStatus::Passed), "{name}");
+            }
+        }
+        let version = (commit, self.process.base.clone());
+        assert!(self.reviewed.contains(&version), "not reviewed");
+        if let Some(needed) = self.needs_approval() {
+            assert!(self.approved.contains(&needed), "not approved");
+        }
+    }
+
+    /// Carries out a merge like Git would: it succeeds only if the target still is the base. The report may be lost.
+    fn merge(&mut self, random: &mut Random, attempt: u32) -> End {
+        let moved = self.target != self.process.base;
+        if moved || random.one_in(3) {
+            return match random.below(4) {
+                0 => End::FailedToStart("no git".into()),
+                1 => End::Blocked("locked".into()),
+                2 if moved => done(StageResult::Merge(MergeResult::TargetMoved)),
+                _ => random.unclear_end(),
+            };
+        }
+        assert_eq!(self.landed, None, "merged twice");
+        let merge = format!("{} by {attempt}", self.commit());
+        self.landed = Some(merge.clone());
+        self.target = merge.clone();
+        if random.one_in(2) {
+            random.unclear_end()
+        } else {
+            done(StageResult::Merge(MergeResult::Merged(merge)))
+        }
+    }
+
+    fn look(&self) -> MergeFound {
+        match &self.landed {
+            Some(merge) => MergeFound::Merged(merge.clone()),
+            None if self.target != self.process.base => MergeFound::TargetMoved,
+            None => MergeFound::NotMerged,
+        }
+    }
+
+    /// Follows an event that the engine accepted.
+    fn follow(&mut self, event: &Event) {
+        match event {
+            Event::Started(work) => {
+                self.issued = work.attempt;
+                self.flight = Some(Flight {
+                    attempt: work.attempt,
+                    stage: work.stage,
+                    superseded: false,
+                });
+            }
+            Event::Finished { attempt, end } => {
+                let flight = self.flight.take().expect("accepted without being issued");
+                assert_eq!(flight.attempt, *attempt);
+                if flight.stage == Stage::Merge {
+                    let known = matches!(end, End::FailedToStart(_) | End::Blocked(_))
+                        || matches!(end, End::Completed { result, .. }
+                            if *result != StageResult::Merge(MergeResult::Unknown));
+                    self.unclear = !known;
+                }
+                if let End::Completed { result, flags } = end {
+                    assert_eq!(result.stage(), flight.stage);
+                    self.flags.extend(flags);
+                    self.follow_result(result, flight.superseded);
+                }
+            }
+            Event::Refreshed {
+                process, candidate, ..
+            } => {
+                self.process = (**process).clone();
+                self.candidate = Some(candidate.clone());
+            }
+            Event::MergeChecked { found, .. } => self.unclear = *found == MergeFound::Unknown,
+            Event::Decided { action, .. } => {
+                if *action == Action::Approve {
+                    self.approved.extend(self.needs_approval());
+                }
+                if let Some(flight) = &mut self.flight {
+                    flight.superseded |= matches!(
+                        (action, flight.stage),
+                        (Action::Fix(_), Stage::Implement) | (Action::Replan(_), Stage::Plan)
+                    );
+                }
+            }
+            Event::TargetRead { .. } | Event::Resumed => {}
+        }
+    }
+
+    fn follow_result(&mut self, result: &StageResult, superseded: bool) {
+        match result {
+            StageResult::Plan(plan) if !superseded => {
+                self.lasting = plan.assumptions.iter().any(|a| a.lasting_consequences);
+            }
+            StageResult::Implement(candidate) if !superseded => {
+                self.candidate = Some(candidate.clone());
+            }
+            StageResult::Test(results) | StageResult::PreMerge(results) => {
+                let checked = self.checked(result.stage());
+                self.results.insert(checked, results.clone());
+            }
+            StageResult::Review(_) => {
+                let version = (self.commit(), self.process.base.clone());
+                self.reviewed.insert(version);
+            }
+            _ => {}
+        }
+    }
+
+    /// The run is completed if and only if a merge happened and the engine could know it.
+    fn compare(&self, run: &Run) {
+        let known = self.landed.is_some() && !self.unclear && !self.merging();
+        assert_eq!(run.status() == &Status::Completed, known);
+        if run.status() == &Status::Stopped {
+            assert!(self.landed.is_none() && !self.unclear && !self.merging());
+        }
+        assert_eq!(run.candidate(), self.candidate.as_ref());
+        // Whatever is outstanding comes first. No limit or request hides it.
+        let asked = run.status() == &Status::AwaitingHuman(Wait::UnknownMergeOutcome);
+        if self.unclear && !asked {
+            assert!(matches!(run.next(), Next::CheckMerge { .. }));
+        }
+        if self.flight.is_some() && run.status() != &Status::Stopped {
+            assert!(matches!(run.next(), Next::Await(_)));
+        }
+    }
+}
+
+/// How often each interesting situation occurred. The walk is only meaningful if it reaches all of them.
+type Tally = BTreeMap<&'static str, u32>;
+
+struct Walk {
+    random: Random,
+    run: Run,
+    world: World,
+    events: Vec<Event>,
+    /// How many more times a person intervenes.
+    patience: u64,
+    tally: Tally,
+}
+
+impl Walk {
+    fn new(seed: u64) -> (Self, Process) {
+        let mut random = Random(seed);
+        let process = random.process("base");
+        let walk = Walk {
+            patience: random.below(8),
+            random,
+            run: Run::new("run", "task", process.clone()),
+            world: World::new(process.clone()),
+            events: Vec::new(),
+            tally: Tally::new(),
+        };
+        (walk, process)
+    }
+
+    fn count(&mut self, what: &'static str) {
+        *self.tally.entry(what).or_default() += 1;
+    }
+
+    /// Applies an event. A refused one must change nothing.
+    fn apply(&mut self, event: Event) -> Result<(), Refused> {
+        let before = self.run.clone();
+        let result = self.run.apply("run", event.clone());
+        if result.is_ok() {
+            self.world.follow(&event);
+            self.events.push(event);
+        } else {
+            assert_eq!(self.run, before, "a refused event changed the run");
+        }
+        self.world.compare(&self.run);
+        result
+    }
+
+    fn decide(&mut self, action: Action) -> Result<(), Refused> {
+        let evidence = self.run.evidence_id();
+        self.apply(Event::Decided { evidence, action })
+    }
+
+    /// Delivers an event that must be refused.
+    fn disturb(&mut self) {
+        let merged = || done(StageResult::Merge(MergeResult::Merged("not real".into())));
+        let found = || MergeFound::Merged("not real".into());
+        let evidence = self.run.evidence_id();
+        let next = self.run.next();
+        let attempt = self.world.issued;
+        let (what, event) = match self.random.below(7) {
+            0 => {
+                let attempt = self.random.below(attempt as u64 + 2) as u32;
+                let end = merged();
+                let event = Event::Finished { attempt, end };
+                let before = self.run.clone();
+                assert_eq!(self.run.apply("other", event), Err(Refused::WrongRun));
+                assert_eq!(self.run, before);
+                return self.count("misrouted");
+            }
+            1 => {
+                let attempt = attempt + 1 + self.random.below(3) as u32;
+                let end = merged();
+                ("never issued", Event::Finished { attempt, end })
+            }
+            2 => match &self.world.flight {
+                Some(flight) if flight.stage != Stage::Merge => {
+                    let end = merged();
+                    ("wrong stage", Event::Finished { attempt, end })
+                }
+                _ => return,
+            },
+            3 if !matches!(next, Next::CheckMerge { .. }) => {
+                let found = found();
+                ("unasked check", Event::MergeChecked { attempt, found })
+            }
+            4 if !matches!(next, Next::ReadTarget { .. }) => {
+                let moved = true;
+                ("unasked read", Event::TargetRead { evidence, moved })
+            }
+            5 => {
+                let evidence = Digest::of("earlier evidence");
+                let action = self.random.action();
+                ("outdated decision", Event::Decided { evidence, action })
+            }
+            _ => {
+                if self.events.is_empty() {
+                    return;
+                }
+                let event = self.random.pick(&self.events);
+                match &event {
+                    // These may be repeated.
+                    Event::Resumed | Event::Decided { .. } => return,
+                    Event::MergeChecked { found, .. } if *found == MergeFound::Unknown => return,
+                    _ => ("delivered twice", event),
+                }
+            }
+        };
+        let result = self.apply(event.clone());
+        assert!(result.is_err(), "{what} was accepted: {event:?}");
+        self.count(what);
+    }
+
+    /// A person asks for something, whether or not work is under way.
+    fn intervene(&mut self) {
+        let action = self.random.action();
+        let busy = self.world.flight.is_some();
+        if self.decide(action.clone()).is_ok() {
+            self.patience -= 1;
+            if busy {
+                self.count("request during work");
+            }
+            if action == Action::Cancel && self.run.status() == &Status::Running {
+                self.count("cancelled during a merge");
+            }
+        }
+    }
+
+    /// Either the retry gets the run past what it was waiting for, or it is refused.
+    fn retry(&mut self) {
+        let Status::AwaitingHuman(wait) = self.run.status().clone() else {
+            panic!("not waiting");
+        };
+        let result = self.decide(Action::Retry);
+        match wait {
+            Wait::Approval(_) | Wait::MissingInformation(_) => {
+                assert_eq!(result, Err(Refused::NothingToRetry));
+            }
+            _ => {
+                assert_eq!(result, Ok(()));
+                assert_ne!(self.run.status(), &Status::AwaitingHuman(wait));
+                self.count("retried");
+            }
+        }
+    }
+
+    /// The next regular event, or `None` at the end.
+    fn regular(&mut self, step: u32) -> Option<Event> {
+        Some(match self.run.next() {
+            Next::Run(work) => {
+                self.world.may_start(&work);
+                if work.stage == Stage::Merge {
+                    check_findings(&self.run);
+                }
+                Event::Started(work)
+            }
+            Next::Await(work) => {
+                let attempt = work.attempt;
+                let end = if work.stage == Stage::Merge {
+                    self.world.merge(&mut self.random, attempt)
+                } else {
+                    self.random.end(&self.run, &self.world.process, work.stage)
+                };
+                Event::Finished { attempt, end }
+            }
+            Next::CheckMerge { attempt } => {
+                assert!(self.world.unclear);
+                let found = if self.random.one_in(3) {
+                    MergeFound::Unknown
+                } else {
+                    self.count(match self.world.landed {
+                        Some(_) => "unclear merge happened",
+                        None => "unclear merge did not happen",
+                    });
+                    self.world.look()
+                };
+                Event::MergeChecked { attempt, found }
+            }
+            Next::ReadTarget { evidence } => Event::TargetRead {
+                evidence,
+                moved: self.world.target != self.world.process.base,
+            },
+            Next::Refresh { evidence } => Event::Refreshed {
+                evidence,
+                process: Box::new(self.random.process(&self.world.target)),
+                candidate: Candidate {
+                    commit: format!("refreshed {step}"),
+                    ..self.world.candidate.clone().unwrap()
+                },
+            },
+            Next::Wait => match self.run.status().clone() {
+                Status::Paused { .. } => {
+                    self.count("paused");
+                    Event::Resumed
+                }
+                Status::AwaitingHuman(wait) => {
+                    self.count(match wait {
+                        Wait::Approval(_) => "approval",
+                        Wait::MissingInformation(_) => "missing information",
+                        Wait::PlanDeadlock(_) => "plan deadlock",
+                        Wait::Limit(_) => "limit",
+                        Wait::UnknownMergeOutcome => "unknown outcome",
+                    });
+                    if self.patience > 0 && !matches!(wait, Wait::MissingInformation(_)) {
+                        self.patience -= 1;
+                        self.retry();
+                    }
+                    if self.run.status() != &Status::AwaitingHuman(wait.clone()) {
+                        return self.regular(step);
+                    }
+                    if !matches!(wait, Wait::Approval(_)) {
+                        return None;
+                    }
+                    Event::Decided {
+                        evidence: self.run.evidence_id(),
+                        action: Action::Approve,
+                    }
+                }
+                Status::Completed => {
+                    self.count("completed");
+                    let merge = self.world.landed.clone().unwrap();
+                    let last = &self.run.evidence().last().unwrap().result;
+                    assert_eq!(last, &StageResult::Merge(MergeResult::Merged(merge)));
+                    return None;
+                }
+                Status::Stopped => {
+                    self.count("stopped");
+                    let attempt = self.world.flight.as_ref()?.attempt;
+                    let end = End::Interrupted;
+                    Event::Finished { attempt, end }
+                }
+                Status::Running => panic!("nothing to do"),
+            },
+        })
+    }
+
+    fn walk(mut self, process: Process) -> Tally {
+        for step in 0..3000 {
+            if self.random.one_in(4) {
+                self.disturb();
+            }
+            if self.random.one_in(30) {
+                self.world.target = format!("base {step}");
+            }
+            let merging = self.world.merging() || self.world.unclear;
+            if self.patience > 0 && self.random.one_in(if merging { 3 } else { 12 }) {
+                self.intervene();
+            }
+            let Some(event) = self.regular(step) else {
+                for _ in 0..5 {
+                    self.disturb();
+                }
+                check_requests(&self.run);
+                let mut requests = self.run.requests().iter();
+                if requests.any(|r| r.cause == Cause::Alternative) {
+                    self.count("alternative plan");
+                }
+                // The same recorded events lead to the same decisions.
+                let mut replay = Run::new("run", "task", process);
+                for event in self.events {
+                    replay.apply("run", event).unwrap();
+                }
+                assert_eq!(replay, self.run);
+                return self.tally;
+            };
+            self.apply(event).expect("the engine asked for this event");
+            // The state survives storage at every step.
+            if step % 7 == 0 {
+                let stored = serde_json::to_string(&self.run).unwrap();
+                assert_eq!(serde_json::from_str::<Run>(&stored).unwrap(), self.run);
+            }
+        }
+        panic!("no end");
     }
 }
 
 #[test]
-fn random_runs_end_and_complete_only_with_valid_evidence() {
+fn random_runs_never_break_the_rules() {
     const THREADS: u64 = 8;
-    let (completed, waited, approved) = std::thread::scope(|scope| {
+    let total = std::thread::scope(|scope| {
         let workers: Vec<_> = (0..THREADS)
-            .map(|n| scope.spawn(move || walk((n..3000).step_by(THREADS as usize))))
-            .collect();
-        workers.into_iter().fold((0, 0, 0), |sum, worker| {
-            let part = worker.join().expect("a walk failed");
-            (sum.0 + part.0, sum.1 + part.1, sum.2 + part.2)
-        })
-    });
-    // The walk is only meaningful if it reaches all of these.
-    assert!(
-        completed > 300 && waited > 300 && approved > 100,
-        "{completed} {waited} {approved}"
-    );
-}
-
-/// Returns how many runs completed, how many ended at a limit, and how many approvals were given.
-fn walk(seeds: impl Iterator<Item = u64>) -> (u32, u32, u32) {
-    let (mut completed, mut waited, mut approved) = (0, 0, 0);
-    for seed in seeds {
-        let mut random = Random(seed);
-        let mut run = Run::new("task", process("base"));
-        let mut finished = false;
-        let mut events = Vec::new();
-        for step in 0..2000 {
-            let event = match run.next() {
-                Next::ReadTarget => Event::TargetRead {
-                    moved: random.below(8) == 0,
-                },
-                Next::Refresh => Event::Refreshed {
-                    process: process(&format!("base {step}")),
-                    candidate: candidate(&format!("refreshed {step}")),
-                },
-                Next::Run(work) => {
-                    let end = random.end(&run, &work);
-                    Event::Finished { work, end }
-                }
-                Next::Wait => match run.status() {
-                    Status::Paused { .. } => Event::Resumed,
-                    Status::AwaitingHuman(Wait::Approval(_)) => {
-                        approved += 1;
-                        Event::Decided {
-                            evidence: run.evidence_id(),
-                            action: Action::Approve,
+            .map(|n| {
+                scope.spawn(move || {
+                    let mut total = Tally::new();
+                    for seed in (n..4000).step_by(THREADS as usize) {
+                        let (walk, process) = Walk::new(seed);
+                        let tally = std::panic::catch_unwind(|| walk.walk(process))
+                            .unwrap_or_else(|_| panic!("seed {seed}"));
+                        for (what, count) in tally {
+                            *total.entry(what).or_default() += count;
                         }
                     }
-                    Status::AwaitingHuman(wait) => {
-                        assert!(matches!(wait, Wait::Limit(_)), "seed {seed}: {wait:?}");
-                        waited += 1;
-                        finished = true;
-                        break;
-                    }
-                    Status::Completed => {
-                        completed += 1;
-                        check_completed(seed, &run);
-                        finished = true;
-                        break;
-                    }
-                    other => panic!("seed {seed}: stuck in {other:?}"),
-                },
-            };
-            events.push(event.clone());
-            run.apply(event)
-                .unwrap_or_else(|e| panic!("seed {seed}: {e:?}"));
-            // The state survives storage at every step.
-            if step % 7 == 0 {
-                let stored = serde_json::to_string(&run).unwrap();
-                assert_eq!(serde_json::from_str::<Run>(&stored).unwrap(), run);
+                    total
+                })
+            })
+            .collect();
+        let mut total = Tally::new();
+        for worker in workers {
+            for (what, count) in worker.join().expect("a walk failed") {
+                *total.entry(what).or_default() += count;
             }
         }
-        assert!(finished, "seed {seed}: no end");
-        // The same recorded outcomes lead to the same decisions.
-        let mut replay = Run::new("task", process("base"));
-        for event in events {
-            replay.apply(event).unwrap();
-        }
-        assert_eq!(replay, run, "seed {seed}");
+        total
+    });
+    println!("{total:#?}");
+    for what in [
+        "alternative plan",
+        "approval",
+        "cancelled during a merge",
+        "completed",
+        "delivered twice",
+        "limit",
+        "misrouted",
+        "missing information",
+        "never issued",
+        "outdated decision",
+        "paused",
+        "plan deadlock",
+        "request during work",
+        "retried",
+        "stopped",
+        "unasked check",
+        "unasked read",
+        "unclear merge did not happen",
+        "unclear merge happened",
+        "unknown outcome",
+        "wrong stage",
+    ] {
+        let count = total.get(what).copied().unwrap_or(0);
+        assert!(count >= 20, "{what}: {count}");
     }
-    (completed, waited, approved)
 }
 
-fn check_completed(seed: u64, run: &Run) {
-    let commit = &run.candidate().unwrap().commit;
-    use Stage::*;
-    for stage in [
-        Plan, CheckPlan, Implement, Test, Review, Verdict, PreMerge, Approve, Merge,
-    ] {
-        assert_eq!(
-            run.validity(stage),
-            Validity::Valid,
-            "seed {seed}: {stage:?}"
-        );
-    }
-    let mut open = BTreeSet::new();
+/// Before a merge no finding is open, and a person approved what policy never lets pass alone.
+fn check_findings(run: &Run) {
+    use Disposition::*;
     for (id, tracked) in run.findings() {
-        use Disposition::*;
-        if matches!(tracked.disposition, Open | Disputed | Blocking { .. }) {
-            open.insert(id);
-        }
+        let open = matches!(tracked.disposition, Open | Disputed | Blocking { .. });
+        assert!(!open, "{id:?} is open");
         if tracked.disposition == Allowed {
-            let approval = run
-                .evidence()
-                .iter()
-                .rev()
-                .find(|e| e.stage == Approve)
-                .unwrap();
-            assert!(matches!(&approval.result, StageResult::Approve(a) if a.by_person));
+            let approval = run.evidence().iter().rev().find_map(|e| match &e.result {
+                StageResult::Approve(approval) => Some(approval),
+                _ => None,
+            });
+            assert!(approval.unwrap().by_person);
         }
     }
-    assert!(open.is_empty(), "seed {seed}: {open:?} open in {commit}");
+}
+
+/// The implementer is only ever asked to fix checks that failed.
+fn check_requests(run: &Run) {
+    for request in run.requests() {
+        if let Cause::ChecksFailed { stage, checks } = &request.cause {
+            let source = &run.evidence()[request.evidence.unwrap()];
+            assert_eq!(source.stage, *stage);
+            let (StageResult::Test(results) | StageResult::PreMerge(results)) = &source.result
+            else {
+                panic!("not a check result");
+            };
+            assert!(!checks.is_empty());
+            for name in checks {
+                assert_eq!(results[name], CheckStatus::Failed);
+            }
+        }
+    }
 }
