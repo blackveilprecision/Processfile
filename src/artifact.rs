@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The version of the format below. Raise it with every change that older files or programs would not understand.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -106,6 +106,9 @@ pub enum Checkout {
     Updated,
     /// The branch was moved, but the files were left alone, for this reason.
     Pending(String),
+    /// The files were left alone, because somebody has moved the branch again since, and it does not contain the merge any
+    /// more. It happened nevertheless.
+    Undone,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

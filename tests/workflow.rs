@@ -1022,6 +1022,40 @@ fn retry_of_an_unknown_merge_looks_again_and_does_not_merge() {
 }
 
 #[test]
+fn person_who_knows_what_became_of_a_merge_can_say_so() {
+    for (merged, cancelled) in [(true, false), (true, true), (false, false), (false, true)] {
+        let mut sim = Sim::new();
+        let said = Action::Merged(merged);
+        // Only if that is the question.
+        assert_eq!(sim.decide(said.clone()), Err(Refused::NotApplicable));
+        sim.returns(Merge, StageResult::Merge(MergeResult::Unknown));
+        sim.found.push_back(MergeFound::Unknown);
+        sim.drive();
+        if cancelled {
+            sim.decide(Action::Cancel).unwrap();
+            sim.found.push_back(MergeFound::Unknown);
+            sim.drive();
+        }
+        assert_eq!(sim.wait(), &Wait::UnknownMergeOutcome);
+        sim.decide(said).unwrap();
+        // It is passed on to whoever looks again, and counts once.
+        assert!(matches!(sim.run.next(), Next::CheckMerge { .. }));
+        assert_eq!(sim.run.told(), Some(merged));
+        sim.found.push_back(match merged {
+            true => MergeFound::Merged("m".into()),
+            false => MergeFound::NotMerged,
+        });
+        sim.step();
+        assert_eq!(sim.run.told(), None);
+        match (merged, cancelled) {
+            (true, _) => assert_eq!(sim.run.status(), &Status::Completed),
+            (false, true) => assert_eq!(sim.run.status(), &Status::Stopped),
+            (false, false) => assert_eq!(sim.drive(), [Merge]),
+        }
+    }
+}
+
+#[test]
 fn cancelled_run_stops_only_after_an_unclear_merge_is_settled() {
     let cases = [
         (MergeFound::Merged("m".into()), Status::Completed),

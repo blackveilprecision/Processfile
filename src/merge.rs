@@ -4,7 +4,9 @@
 //! touches nothing the user has changed or that Git does not know about.
 //!
 //! A merge can be cut off at any point, and is then carried out again. Before the branch moves, the intended merge is on
-//! record, so the target shows afterwards whether that happened.
+//! record. Whether that happened is shown by two references of the run, the witnesses, which Git creates in the same
+//! transaction as it moves the branch: `moving` before, and `moved` after. Neither the branch alone nor its log could show
+//! it: somebody may have moved the branch back, there may be no log, and Git writes the log before it moves the branch.
 
 use crate::artifact::{Checkout, Merge};
 use crate::fault;
@@ -37,6 +39,16 @@ impl Request<'_> {
         self.directory.join("merge.json")
     }
 
+    /// The same, once it is established that the branch was moved. From then on nobody has to look any more.
+    fn settled(&self) -> PathBuf {
+        self.directory.join("merged.json")
+    }
+
+    /// A reference in the user's repository that only this run uses.
+    fn own(&self, name: &str) -> String {
+        format!("refs/processfile/{}/{name}", self.run)
+    }
+
     /// What this merge writes into every lock that it takes.
     fn mark(&self) -> PathBuf {
         self.directory.join("lock-mark.json")
@@ -54,55 +66,106 @@ pub enum Outcome {
     Unknown,
 }
 
-/// Merges, or finishes what an earlier process had begun. `recovered` gets what had to be done for that.
+/// Merges, or finishes what an earlier process had begun. `recovered` gets what had to be done for that. A failure means
+/// that nothing was merged.
 pub fn merge(request: &Request, recovered: &mut Vec<String>) -> Result<Outcome, Failure> {
-    let user = request.user;
+    let begun = request.record().try_exists().unwrap_or(true);
+    let (mark, found) = match find(request, recovered) {
+        Ok(found) => found,
+        // That something cannot be examined says nothing about what an earlier process did.
+        Err(e) if begun => {
+            recovered.push(format!(
+                "could not find out whether the merge happened: {e}"
+            ));
+            return Ok(Outcome::Unknown);
+        }
+        Err(e) => return Err(e),
+    };
     let reference = branch(request.target);
-    let mark = mark(request)?;
-    release(user, &mark, recovered)?;
-    // The commit has to be in the user's repository before anything can be tested there.
-    let private = format!("refs/processfile/{}", request.run);
-    let outcome = match earlier(request)? {
-        Some(intended) => match look(user, &reference, &intended) {
-            Found::Merged => Ok(finish(request, &reference, intended, &mark, recovered)),
-            Found::NotMerged => begin(request, &reference, &private, Some(intended.new), &mark),
-            Found::Moved => Ok(Outcome::TargetMoved),
-            Found::Unknown => Ok(Outcome::Unknown),
-        },
-        None if user.commit(&reference)?.as_deref() != Some(request.base) => {
+    let outcome = match found {
+        Some((intended, Found::Merged)) => {
+            Ok(finish(request, &reference, intended, &mark, recovered))
+        }
+        Some((intended, Found::NotMerged)) => begin(request, &reference, Some(intended.new), &mark),
+        Some((_, Found::Moved)) => Ok(Outcome::TargetMoved),
+        Some((_, Found::Unknown)) => Ok(Outcome::Unknown),
+        None if request.user.commit(&reference)?.as_deref() != Some(request.base) => {
             Ok(Outcome::TargetMoved)
         }
-        None => begin(request, &reference, &private, None, &mark),
+        None => begin(request, &reference, None, &mark),
     };
-    // After a merge the branch keeps the commit, and otherwise nothing needs it.
-    if user.commit(&private).is_ok_and(|commit| commit.is_some()) {
-        let _ = user.run(&["update-ref", "-d", &private]);
-    }
+    conclude(request, outcome.as_ref().ok());
     fault::point("merge-ended");
     outcome
 }
 
-/// Finds out what became of a merge that ended without showing it, and completes it if it happened. Never merges.
-pub fn inspect(request: &Request, recovered: &mut Vec<String>) -> Result<Outcome, Failure> {
-    let user = request.user;
-    let reference = branch(request.target);
-    let mark = mark(request)?;
-    release(user, &mark, recovered)?;
-    let Some(intended) = earlier(request)? else {
+/// Finds out what became of a merge that ended without showing it, and completes it if it happened. Never merges. If
+/// nothing shows it, `told` counts, which is what a person says.
+pub fn inspect(
+    request: &Request,
+    told: Option<bool>,
+    recovered: &mut Vec<String>,
+) -> Result<Outcome, Failure> {
+    let (mark, Some((intended, found))) = find(request, recovered)? else {
         return Ok(Outcome::Blocked("the merge had not begun".into()));
     };
-    Ok(match look(user, &reference, &intended) {
+    let reference = branch(request.target);
+    let found = match (found, told) {
+        (Found::Unknown, Some(true)) => Found::Merged,
+        (Found::Unknown, Some(false)) => match request.user.commit(&reference)? {
+            Some(now) if now == intended.old => Found::NotMerged,
+            _ => Found::Moved,
+        },
+        (found, _) => found,
+    };
+    let outcome = match found {
         Found::Merged => finish(request, &reference, intended, &mark, recovered),
         Found::NotMerged => Outcome::Blocked("the target is still at the base".into()),
         Found::Moved => Outcome::TargetMoved,
-        Found::Unknown => Outcome::Unknown,
-    })
+        Found::Unknown => return Ok(Outcome::Unknown),
+    };
+    conclude(request, Some(&outcome));
+    Ok(outcome)
+}
+
+/// Cleans up what an earlier process left behind, and says what became of the merge that it intended, if it got that far.
+/// Also returns the mark of this merge's locks.
+fn find(
+    request: &Request,
+    recovered: &mut Vec<String>,
+) -> Result<(String, Option<(Merge, Found)>), Failure> {
+    let mark = mark(request)?;
+    release(request.user, &mark, recovered)?;
+    if let Some(merge) = read(&request.settled())? {
+        return Ok((mark, Some((merge, Found::Merged))));
+    }
+    let Some(intended) = read(&request.record())? else {
+        return Ok((mark, None));
+    };
+    let found = look(request, &intended);
+    fault::point("merge-found");
+    Ok((mark, Some((intended, found))))
+}
+
+/// Removes the references of the run from the user's repository, as soon as the outcome does not depend on them any more.
+fn conclude(request: &Request, outcome: Option<&Outcome>) {
+    match outcome {
+        Some(Outcome::Unknown) => return,
+        Some(Outcome::Merged(merge)) if write_whole(&request.settled(), merge).is_err() => return,
+        _ => {}
+    }
+    fault::point("merge-settled");
+    let user = request.user;
+    let names = ["for-each-ref", "--format=%(refname)", &request.own("")];
+    for name in user.run(&names).unwrap_or_default().lines() {
+        let _ = user.run(&["update-ref", "-d", name]);
+        fault::point("witness-removed");
+    }
 }
 
 fn begin(
     request: &Request,
     reference: &str,
-    private: &str,
     new: Option<String>,
     mark: &str,
 ) -> Result<Outcome, Failure> {
@@ -110,53 +173,57 @@ fn begin(
         Some(new) => new,
         None => create(request)?,
     };
+    // The commit has to be in the user's repository before anything can be tested there.
     let (user, clone) = (request.user, request.clone);
-    user.fetch(clone.directory(), &new, private)?;
+    user.fetch(clone.directory(), &new, &request.own("new"))?;
     fault::point("merge-fetched");
     checked(request, reference, &new, mark)
 }
 
-fn earlier(request: &Request) -> Result<Option<Merge>, Failure> {
-    match fs::read(request.record()) {
+fn read(record: &Path) -> Result<Option<Merge>, Failure> {
+    match fs::read(record) {
         Ok(record) => Ok(Some(serde_json::from_slice(&record)?)),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
     }
 }
 
-/// What the target shows about an intended merge.
+/// What became of an intended merge.
 #[derive(Debug, PartialEq, Eq)]
 enum Found {
     /// The branch was moved to it, whatever happened to the branch since.
     Merged,
     NotMerged,
-    /// Somebody else moved the branch.
+    /// Nothing was merged, and somebody else moved the branch.
     Moved,
+    /// Git was cut off between the witnesses, or something cannot be examined.
     Unknown,
 }
 
-fn look(user: &Git, reference: &str, intended: &Merge) -> Found {
-    let Merge { old, new, .. } = intended;
-    let Ok(Some(now)) = user.commit(reference) else {
-        return Found::Unknown;
+fn look(request: &Request, Merge { old, new, .. }: &Merge) -> Found {
+    let user = request.user;
+    let witness =
+        |name| -> Result<bool, Failure> { Ok(user.commit(&request.own(name))?.is_some()) };
+    let look = || -> Result<Found, Failure> {
+        if witness("moved")? {
+            return Ok(Found::Merged);
+        }
+        let now = user.commit(&branch(request.target))?;
+        let begun = witness("moving")?;
+        if let Some(now) = &now
+            && user.ask(&["merge-base", "--is-ancestor", new, now])?
+        {
+            return Ok(Found::Merged);
+        }
+        Ok(if begun {
+            Found::Unknown
+        } else if now.as_ref() == Some(old) {
+            Found::NotMerged
+        } else {
+            Found::Moved
+        })
     };
-    // The commit may not be there at all, which is an error for Git.
-    let contained = user.ask(&["merge-base", "--is-ancestor", new, &now]);
-    if now == *new || contained.is_ok_and(|contained| contained) {
-        return Found::Merged;
-    }
-    // Everything that the branch ever was, the latest first, if Git keeps such a log.
-    let log = user.run(&["reflog", "show", "--format=%H", reference, "--"]);
-    let log = log.unwrap_or_default();
-    if log.lines().any(|commit| commit == new) {
-        Found::Merged
-    } else if now == *old {
-        Found::NotMerged
-    } else if log.lines().next() == Some(&now) {
-        Found::Moved
-    } else {
-        Found::Unknown
-    }
+    look().unwrap_or(Found::Unknown)
 }
 
 /// Completes a merge after the branch was moved: checkouts of it may still have the old files.
@@ -168,7 +235,13 @@ fn finish(
     recovered: &mut Vec<String>,
 ) -> Outcome {
     recovered.push("the target had been moved already, so the merge was not repeated".into());
-    let checkout = catch_up(request, reference, &merge, mark);
+    let user = request.user;
+    let still = |now: &str| user.ask(&["merge-base", "--is-ancestor", &merge.new, now]);
+    let checkout = match user.commit(reference) {
+        Ok(Some(now)) if matches!(still(&now), Ok(false)) => Ok(Checkout::Undone),
+        Ok(None) => Ok(Checkout::Undone),
+        _ => catch_up(request, reference, &merge, mark),
+    };
     let checkout = checkout.unwrap_or_else(|e| Checkout::Pending(e.to_string()));
     Outcome::Merged(Merge { checkout, ..merge })
 }
@@ -255,14 +328,16 @@ fn checked(request: &Request, reference: &str, new: &str, mark: &str) -> Result<
     write_whole(&request.record(), &merge)?;
     fault::point("merge-intended");
     (request.wanted)()?;
-    if !move_branch(user, reference, base, new, request.run)? {
-        return Ok(match user.commit(reference) {
-            Ok(Some(now)) if now == base => {
-                Outcome::Blocked("Git could not move the branch".into())
+    if let Err(e) = move_branch(request, reference, base, new) {
+        // It may have failed after the move.
+        match look(request, &merge) {
+            Found::Merged => {}
+            Found::NotMerged => {
+                return Ok(Outcome::Blocked(format!("the branch was not moved: {e}")));
             }
-            Ok(_) => Outcome::TargetMoved,
-            Err(_) => Outcome::Unknown,
-        });
+            Found::Moved => return Ok(Outcome::TargetMoved),
+            Found::Unknown => return Ok(Outcome::Unknown),
+        }
     }
     // From here on the merge has happened, and nothing may claim otherwise.
     fault::point("merge-moved");
@@ -270,21 +345,18 @@ fn checked(request: &Request, reference: &str, new: &str, mark: &str) -> Result<
     Ok(Outcome::Merged(merge))
 }
 
-/// Moves the branch from one commit to another, and says whether it did. Git compares and moves in one step.
-fn move_branch(
-    user: &Git,
-    reference: &str,
-    old: &str,
-    new: &str,
-    run: &str,
-) -> Result<bool, Failure> {
-    let reason = format!("processfile: merge run {run}");
-    let moved = user.run(&["update-ref", "-m", &reason, reference, new, old]);
-    match moved {
-        Ok(_) => Ok(true),
-        // It may have failed after the move.
-        Err(_) => Ok(user.commit(reference).ok().flatten().as_deref() == Some(new)),
-    }
+/// Moves the branch from one commit to another. Git checks everything before it changes anything, so this fails if the
+/// branch is somewhere else, or if this run has moved it before.
+///
+/// If Git itself is killed, its transaction is not all or nothing where references are files: it moves one after the other,
+/// in this order. So without `moving` the branch was not moved, and with `moved` it was.
+fn move_branch(request: &Request, reference: &str, old: &str, new: &str) -> Result<(), Failure> {
+    let (moving, moved) = (request.own("moving"), request.own("moved"));
+    let reason = format!("processfile: merge run {}", request.run);
+    let steps =
+        format!("create {moving} {new}\nupdate {reference} {new} {old}\ncreate {moved} {new}\n");
+    let update = ["update-ref", "-m", &reason, "--stdin"];
+    request.user.feed(&update, &steps)
 }
 
 /// A worktree that has the branch checked out.
@@ -354,8 +426,40 @@ impl IndexLock {
 
 impl Drop for IndexLock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.lock);
+        let _ = give_up(&self.lock, &self.mark);
     }
+}
+
+/// Removes a lock if it has this mark, and says whether it did.
+///
+/// Nothing can take away a file on the condition that it still is the one that was looked at. So it is moved aside first,
+/// which nobody else can do with the same file, and looked at again.
+fn give_up(lock: &Path, mark: &str) -> Result<bool, Failure> {
+    if !fs::read(lock).is_ok_and(|content| content == mark.as_bytes()) {
+        return Ok(false);
+    }
+    let aside = own_file(lock, "old", mark);
+    fs::rename(lock, &aside)?;
+    fault::point("lock-aside");
+    examine(lock, &aside, mark)
+}
+
+/// Removes what was moved aside if it is ours. Otherwise somebody had replaced our lock in the very last moment, and gets
+/// their own back, unless there already is another one.
+fn examine(lock: &Path, aside: &Path, mark: &str) -> Result<bool, Failure> {
+    let ours = fs::read(aside)? == mark.as_bytes();
+    if !ours
+        && let Err(e) = fs::hard_link(aside, lock)
+        && e.kind() != ErrorKind::AlreadyExists
+    {
+        // Some file systems have no links.
+        if !lock.try_exists()? {
+            fs::rename(aside, lock)?;
+            return Ok(false);
+        }
+    }
+    fs::remove_file(aside)?;
+    Ok(ours)
 }
 
 /// The file by which Git's own commands know that somebody is changing the index. They never look into it.
@@ -390,8 +494,9 @@ fn release(user: &Git, mark: &str, recovered: &mut Vec<String>) -> Result<(), Fa
         for purpose in ["lock", "index"] {
             let _ = fs::remove_file(own_file(&lock, purpose, mark));
         }
-        if fs::read(&lock).is_ok_and(|content| content == mark.as_bytes()) {
-            fs::remove_file(&lock)?;
+        let aside = own_file(&lock, "old", mark);
+        let halfway = aside.exists() && examine(&lock, &aside, mark)?;
+        if give_up(&lock, mark)? || halfway {
             fault::point("lock-released");
             recovered.push(format!(
                 "removed {}, which this merge had created before it was cut off",
@@ -724,6 +829,7 @@ impl Scratch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     fn repository() -> (tempfile::TempDir, Git, [String; 3]) {
         let directory = tempfile::tempdir().unwrap();
@@ -742,39 +848,182 @@ mod tests {
         (directory, git, commits)
     }
 
+    fn request<'a>(
+        git: &'a Git,
+        base: &'a str,
+        candidate: &'a str,
+        directory: &'a Path,
+    ) -> Request<'a> {
+        Request {
+            user: git,
+            clone: git,
+            run: "run",
+            target: "main",
+            base,
+            candidate,
+            directory,
+            wanted: &|| Ok(()),
+        }
+    }
+
     #[test]
     fn branch_only_moves_from_the_expected_commit() {
-        let (_directory, git, [one, two, three]) = repository();
+        let (directory, git, [one, two, three]) = repository();
         let main = branch("main");
+        let request = request(&git, &one, &two, directory.path());
         // Somebody moved it to `three` after everything had been tested with `one`.
-        assert!(!move_branch(&git, &main, &one, &two, "run").unwrap());
+        assert!(move_branch(&request, &main, &one, &two).is_err());
         assert_eq!(git.commit(&main).unwrap(), Some(three.clone()));
-        assert!(move_branch(&git, &main, &three, &two, "run").unwrap());
-        assert_eq!(git.commit(&main).unwrap(), Some(two));
+        assert_eq!(git.commit(&request.own("moving")).unwrap(), None);
+        move_branch(&request, &main, &three, &two).unwrap();
+        assert_eq!(git.commit(&main).unwrap(), Some(two.clone()));
+        // Even if somebody undoes it, a run never does it again.
+        git.run(&["update-ref", &main, &three]).unwrap();
+        assert!(move_branch(&request, &main, &three, &two).is_err());
+        assert_eq!(git.commit(&main).unwrap(), Some(three));
+    }
+
+    /// Everything that Git can leave behind if it is cut off. Where references are files, it moves one after the other, and
+    /// writes the log of each before that.
+    #[test]
+    fn witnesses_show_what_became_of_the_branch() {
+        for format in ["files", "reftable"] {
+            let directory = tempfile::tempdir().unwrap();
+            let git = Git::at(directory.path());
+            let init = ["init", "--quiet", "--initial-branch=main"];
+            let format = format!("--ref-format={format}");
+            if git.run(&[&init[..], &[&format]].concat()).is_err() {
+                // An older Git, which only has files.
+                git.run(&init).unwrap();
+            }
+            let name = ["-c", "user.name=Owner", "-c", "user.email=owner@localhost"];
+            let commit = |message: &str, parents: &[&str]| {
+                let tree = git.run(&["mktree"]).unwrap();
+                let parents = parents.iter().flat_map(|parent| ["-p", parent]);
+                let mut arguments = name.to_vec();
+                arguments.extend(["commit-tree", "-m", message, &tree]);
+                arguments.extend(parents);
+                git.run(&arguments).unwrap()
+            };
+            let old = commit("Old", &[]);
+            let (new, other) = (commit("New", &[&old]), commit("Other", &[&old]));
+            let newer = commit("Newer", &[&new]);
+            let main = branch("main");
+            let request = request(&git, &old, &new, directory.path());
+            let intended = Merge {
+                old: old.clone(),
+                new: new.clone(),
+                checkout: Checkout::None,
+            };
+            use Found::*;
+            for (moving, moved, now, expected) in [
+                (false, false, Some(&old), NotMerged),
+                (false, false, Some(&other), Moved),
+                (false, false, None, Moved),
+                (true, false, Some(&old), Unknown),
+                (true, false, Some(&other), Unknown),
+                (true, false, None, Unknown),
+                (true, false, Some(&new), Merged),
+                (true, false, Some(&newer), Merged),
+                (true, true, Some(&new), Merged),
+                (true, true, Some(&newer), Merged),
+                (true, true, Some(&old), Merged),
+                (true, true, Some(&other), Merged),
+                (true, true, None, Merged),
+            ] {
+                // The log always says that the branch was moved, which proves nothing.
+                git.run(&["update-ref", &main, &new]).unwrap();
+                match now {
+                    Some(now) => git.run(&["update-ref", &main, now]).unwrap(),
+                    None => git.run(&["update-ref", "-d", &main]).unwrap(),
+                };
+                for (name, there) in [("moving", moving), ("moved", moved)] {
+                    if there {
+                        git.run(&["update-ref", &request.own(name), &new]).unwrap();
+                    }
+                }
+                let found = look(&request, &intended);
+                assert_eq!(found, expected, "{format} {moving} {moved} {now:?}");
+                conclude(&request, None);
+                let left = git.run(&["for-each-ref", "refs/processfile"]).unwrap();
+                assert_eq!(left, "");
+            }
+            // If it cannot be examined, nothing is known.
+            let gone = directory.path().join("gone");
+            let nowhere = Git::at(&gone);
+            let request = Request {
+                user: &nowhere,
+                ..request
+            };
+            assert_eq!(look(&request, &intended), Unknown);
+        }
+    }
+
+    #[test]
+    fn lock_that_somebody_else_has_taken_meanwhile_is_not_removed() {
+        let directory = tempfile::tempdir().unwrap();
+        let place = |name: &str| directory.path().join(name);
+        let text = |name: &str| fs::read_to_string(place(name)).unwrap();
+        let taken = || {
+            let taken = IndexLock::take(directory.path(), "mark").unwrap();
+            assert_eq!(text(LOCK), "mark");
+            taken.unwrap()
+        };
+        drop(taken());
+        assert!(!place(LOCK).exists());
+        // Somebody has removed ours by hand, and another command of Git has begun.
+        let ours = taken();
+        fs::remove_file(place(LOCK)).unwrap();
+        fs::write(place(LOCK), "theirs").unwrap();
+        drop(ours);
+        assert_eq!(text(LOCK), "theirs");
+        // It is not even touched, which would fail here.
+        let allow = |mode| {
+            fs::set_permissions(directory.path(), fs::Permissions::from_mode(mode)).unwrap();
+        };
+        allow(0o555);
+        let given_up = give_up(&place(LOCK), "mark");
+        allow(0o755);
+        assert!(!given_up.unwrap());
+        // The same, but between the look at the lock and its removal: theirs was moved aside.
+        let aside = own_file(&place(LOCK), "old", "mark");
+        fs::rename(place(LOCK), &aside).unwrap();
+        assert!(!examine(&place(LOCK), &aside, "mark").unwrap());
+        assert_eq!(text(LOCK), "theirs");
+        // A third one was faster still. Theirs cannot come back.
+        fs::write(&aside, "theirs").unwrap();
+        fs::write(place(LOCK), "third").unwrap();
+        assert!(!examine(&place(LOCK), &aside, "mark").unwrap());
+        assert_eq!(text(LOCK), "third");
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
     }
 
     #[test]
     fn target_that_moves_during_the_merge_is_left_alone() {
         let (_directory, git, [one, two, three]) = repository();
         let records = tempfile::tempdir().unwrap();
-        let request = Request {
-            user: &git,
-            clone: &git,
-            run: "run",
-            target: "main",
-            base: &one,
-            candidate: &two,
-            directory: records.path(),
-            wanted: &|| Ok(()),
-        };
+        let request = request(&git, &one, &two, records.path());
         // Seen before anything is done, and again in the step that moves the branch.
         assert_eq!(
             merge(&request, &mut Vec::new()).unwrap(),
             Outcome::TargetMoved
         );
         git.run(&["checkout", "--quiet", "--detach"]).unwrap();
-        let outcome = checked(&request, &branch("main"), &two, "mark").unwrap();
+        let new = create(&request).unwrap();
+        let outcome = checked(&request, &branch("main"), &new, "mark").unwrap();
         assert_eq!(outcome, Outcome::TargetMoved);
+        assert_eq!(git.commit(&branch("main")).unwrap(), Some(three));
+    }
+
+    #[test]
+    fn merge_whose_record_cannot_be_read_is_unknown() {
+        let (_directory, git, [_, two, three]) = repository();
+        let records = tempfile::tempdir().unwrap();
+        let request = request(&git, &three, &two, records.path());
+        fs::write(request.record(), "damaged").unwrap();
+        let mut recovered = Vec::new();
+        assert_eq!(merge(&request, &mut recovered).unwrap(), Outcome::Unknown);
+        assert!(recovered[0].contains("could not find out"));
         assert_eq!(git.commit(&branch("main")).unwrap(), Some(three));
     }
 
@@ -792,7 +1041,8 @@ mod tests {
         let changes = git.changes(one, two).unwrap();
         let held = hold_checkouts(&git, &main, one, two, &changes, "mark").unwrap();
         let held = held.unwrap();
-        assert!(move_branch(&git, &main, one, two, "run").unwrap());
+        let records = tempfile::tempdir().unwrap();
+        move_branch(&request(&git, one, two, records.path()), &main, one, two).unwrap();
         happens(&git, &commits);
         let checkout = update_checkouts(&git, held, &main, one, two, &changes, false);
         // Whatever happened, no lock is left behind.
@@ -967,16 +1217,7 @@ mod tests {
         changes.extend([("gone", None), ("going", None)]);
         let new = commit(&changes);
         let records = tempfile::tempdir().unwrap();
-        let request = Request {
-            user: &git,
-            clone: &git,
-            run: "run",
-            target: "main",
-            base: &old,
-            candidate: &new,
-            directory: records.path(),
-            wanted: &|| Ok(()),
-        };
+        let request = request(&git, &old, &new, records.path());
         let intended = Merge {
             old: old.clone(),
             new: new.clone(),

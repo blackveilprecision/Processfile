@@ -24,6 +24,8 @@ fn possible(run: &Run) -> Vec<&'static str> {
     let actions = [
         ("approve", Action::Approve),
         ("retry", Action::Retry),
+        ("merged", Action::Merged(true)),
+        ("not-merged", Action::Merged(false)),
         ("fix", Action::Fix(text())),
         ("replan", Action::Replan(text())),
     ];
@@ -108,7 +110,11 @@ fn state(run: &Run, home: &Path, busy: bool) -> (&'static str, String) {
                     format!("the plan is still disputed: {}", points.join("; "))
                 }
                 Wait::Limit(limit) => format!("a limit is used up: {limit:?}"),
-                Wait::UnknownMergeOutcome => "it is unknown whether the merge happened".into(),
+                Wait::UnknownMergeOutcome => {
+                    "it is unknown whether the merge happened. Look at the target, and say what you know: `merged`, \
+                     even if it was undone, or `not-merged`. `retry` only looks again"
+                        .into()
+                }
             };
             ("awaiting_human", reason)
         }
@@ -232,6 +238,9 @@ pub fn status(store: &Store, home: &Path, run: &Run) -> Result<(), Failure> {
         match merge.checkout {
             Checkout::None => println!("  Checkout:  the target is not checked out"),
             Checkout::Updated => println!("  Checkout:  updated"),
+            Checkout::Undone => println!(
+                "  Checkout:  left alone. Somebody has moved the target since, and it does not contain the merge any more"
+            ),
             Checkout::Pending(reason) => {
                 println!("  Checkout:  NOT UPDATED: {reason}");
                 println!(

@@ -31,7 +31,7 @@ pub enum Input {
 
 /// The version of the decision rules. Raise it with every change that could make recorded events lead to other decisions,
 /// so that a run is only replayed by the rules that it was decided by.
-pub const RULES: u32 = 4;
+pub const RULES: u32 = 5;
 
 pub type Inputs = BTreeMap<Input, Digest>;
 
@@ -429,6 +429,8 @@ pub enum Action {
     Repeat(Stage, String),
     /// Grant a little more of the exhausted limit, or look again for the outcome of the merge.
     Retry,
+    /// What became of the merge, as the person knows it. It counts if looking again does not show it either.
+    Merged(bool),
     /// Stops the run. If a merge may have happened, that is established first.
     Cancel,
 }
@@ -536,6 +538,8 @@ pub struct Run {
     under_way: Option<Work>,
     /// A merge attempt that ended without showing whether it changed the target. Nothing else happens until that is known.
     unclear_merge: Option<Work>,
+    /// Whether that merge happened, according to a person.
+    told: Option<bool>,
     /// Stop as soon as it is known that the last merge attempt did not succeed.
     cancelled: bool,
     /// Rises whenever the run starts to wait or pause, and with every accepted command.
@@ -570,6 +574,7 @@ impl Run {
             issued: 0,
             under_way: None,
             unclear_merge: None,
+            told: None,
             cancelled: false,
             revision: 0,
             granted: BTreeMap::new(),
@@ -667,6 +672,11 @@ impl Run {
     /// The merge attempt that `Next::CheckMerge` asks about.
     pub fn unclear_merge(&self) -> Option<&Work> {
         self.unclear_merge.as_ref()
+    }
+
+    /// What a person says about that attempt.
+    pub fn told(&self) -> Option<bool> {
+        self.told
     }
 
     /// Whether a person has cancelled the run. It may still have to find out what became of a merge.
@@ -948,6 +958,7 @@ impl Run {
         if self.next() != (Next::CheckMerge { attempt }) {
             return Err(Refused::NotApplicable);
         }
+        self.told = None;
         if found == MergeFound::Unknown {
             self.status = Status::AwaitingHuman(Wait::UnknownMergeOutcome);
             return Ok(());
@@ -1424,7 +1435,7 @@ impl Run {
 
     fn decide(&mut self, at: &DecisionPoint, action: Action) -> Result<(), Refused> {
         self.check_point(at)?;
-        if self.cancelled && !matches!(action, Action::Cancel | Action::Retry) {
+        if self.cancelled && !matches!(action, Action::Cancel | Action::Retry | Action::Merged(_)) {
             return Err(Refused::NotApplicable);
         }
         match action {
@@ -1470,6 +1481,12 @@ impl Run {
                     return Err(Refused::NotApplicable);
                 }
                 self.request(stage, Cause::Person(message));
+            }
+            Action::Merged(merged) => {
+                if self.status != Status::AwaitingHuman(Wait::UnknownMergeOutcome) {
+                    return Err(Refused::NotApplicable);
+                }
+                self.told = Some(merged);
             }
             Action::Retry => match &self.status {
                 Status::AwaitingHuman(Wait::Limit(limit)) => self.grant(*limit),

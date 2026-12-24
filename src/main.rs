@@ -105,6 +105,8 @@ enum Choice {
     Replan,
     Repeat,
     Retry,
+    Merged,
+    NotMerged,
     Cancel,
 }
 
@@ -451,6 +453,8 @@ fn choice(
         (_, _, Some(_)) => return invalid("only `fix`, `replan` and `repeat` have a --message"),
         (Choice::Approve, ..) => Action::Approve,
         (Choice::Retry, ..) => Action::Retry,
+        (Choice::Merged, ..) => Action::Merged(true),
+        (Choice::NotMerged, ..) => Action::Merged(false),
         (Choice::Cancel, ..) => Action::Cancel,
     })
 }

@@ -1217,27 +1217,237 @@ fn target_that_moved_on_its_own_is_left_alone() {
     assert_eq!(project.main(), old);
 }
 
+/// Ways to have no log of what happened to the target.
+#[derive(Clone, Copy, Debug)]
+enum Log {
+    Kept,
+    /// Git never wrote one.
+    Off,
+    Deleted,
+    Expired,
+}
+
+/// Like `cut_off`, with this log.
+fn cut_off_without(log: Log, point: &str) -> (Project, String, String) {
+    let project = counted(AUTOMATIC);
+    if matches!(log, Log::Off) {
+        project.git(&["config", "core.logAllRefUpdates", "false"]);
+        fs::remove_dir_all(project.path(".git/logs")).unwrap();
+    }
+    let old = project.main();
+    project.crash(&RUN, point);
+    match log {
+        Log::Kept | Log::Off => {}
+        Log::Deleted => fs::remove_dir_all(project.path(".git/logs")).unwrap(),
+        Log::Expired => {
+            project.git(&[
+                "reflog",
+                "expire",
+                "--expire=now",
+                "--expire-unreachable=now",
+                "--all",
+            ]);
+        }
+    }
+    let run = project.latest().unwrap();
+    (project, old, run)
+}
+
+const LOGS: [Log; 4] = [Log::Kept, Log::Off, Log::Deleted, Log::Expired];
+
+#[test]
+fn merge_that_somebody_has_undone_is_not_repeated() {
+    // The recovery itself may be cut off as well, at any point, and more than once.
+    let again: [&[&str]; 5] = [
+        &[],
+        &["merge-found"],
+        &["merge-found", "merge-settled", "merge-ended"],
+        &["merge-settled", "attempt-ended", "merge-ended"],
+        &["witness-removed", "witness-removed", "witness-removed"],
+    ];
+    each(LOGS.into_iter().enumerate(), |(n, log)| {
+        // The branch and the witnesses are all that is left, or the settled merge is.
+        for (point, again) in [
+            ("merge-moved", again[n]),
+            ("merge-moved", again[4 - n]),
+            ("merge-settled", again[(n + 1) % 5]),
+            ("merge-ended", again[(n + 2) % 5]),
+        ] {
+            let (project, old, run) = cut_off_without(log, point);
+            assert_ne!(project.main(), old);
+            project.git(&["update-ref", "refs/heads/main", &old]);
+            for point in again {
+                let mut command = project.command(&["resume", &run]);
+                command.env("PROCESSFILE_FAULT", point).output().unwrap();
+            }
+            let result = project.cli(&["resume", &run]);
+            assert_eq!(result.code, 0, "{log:?} {point}: {}", result.text);
+            assert_eq!(project.main(), old, "{log:?} {point}: merged again");
+            let status = project.status(&run);
+            assert_eq!(status["state"], "completed");
+            // What happened since is told apart from the merge.
+            let text = project.cli(&["status", &run]).text;
+            assert!(text.contains("Merged"), "{text}");
+            assert!(
+                text.contains("does not contain the merge any more"),
+                "{text}"
+            );
+            assert_eq!(
+                project.read("messages/greeting.txt") == "Hello\n",
+                point == "merge-moved"
+            );
+            let references = project.git(&["for-each-ref", "--format=%(refname)"]);
+            assert_eq!(references, "refs/heads/main");
+        }
+    });
+}
+
+#[test]
+fn merge_without_a_log_happens_exactly_once() {
+    each(LOGS, |log| {
+        let (project, old, run) = cut_off_without(log, "merge-intended");
+        assert_eq!(project.main(), old);
+        assert_eq!(project.cli(&["resume", &run]).code, 0);
+        assert_merged_once(&project, &old);
+        // Somebody else was faster.
+        let (project, old, run) = cut_off_without(log, "merge-intended");
+        let newer = commit_on(&project, &old);
+        project.git(&["update-ref", "refs/heads/main", &newer]);
+        let result = project.cli(&["resume", &run]);
+        assert_eq!(result.code, 10, "{}", result.text);
+        assert!(result.text.contains("the target has moved"));
+        assert_eq!(project.main(), newer);
+        // Undone after the run was cancelled, but before anybody looked.
+        let (project, old, run) = cut_off_without(log, "merge-moved");
+        project.git(&["update-ref", "refs/heads/main", &old]);
+        project.decide(&run, "cancel", 0);
+        assert_eq!(project.status(&run)["state"], "completed");
+        assert_eq!(project.main(), old);
+    });
+}
+
+/// A merge in which Git itself was killed, right before or after it moved the target. Then the target was moved to
+/// `elsewhere`, or back.
+fn cut_off_in_git(before: bool, elsewhere: bool) -> (Project, String, String) {
+    let (project, old, run) = cut_off_without(Log::Kept, "merge-moved");
+    project.git(&["update-ref", "-d", &format!("refs/processfile/{run}/moved")]);
+    let target = match elsewhere {
+        true => commit_on(&project, &old),
+        false => old.clone(),
+    };
+    if before {
+        // What Git leaves then. Its log is written already, and claims the opposite.
+        fs::write(project.path(".git/refs/heads/main"), format!("{target}\n")).unwrap();
+    } else {
+        project.git(&["update-ref", "refs/heads/main", &target]);
+    }
+    assert_eq!(project.main(), target);
+    assert_eq!(project.cli(&["resume", &run]).code, 11);
+    (project, old, run)
+}
+
 #[test]
 fn merge_that_cannot_be_established_is_left_to_a_person() {
-    let (project, old, run) = cut_off("merge-moved");
-    let merged = project.main();
-    // The target is somewhere else, and Git has no record of how it got there.
-    let elsewhere = commit_on(&project, &old);
-    project.git(&["config", "core.logAllRefUpdates", "false"]);
-    fs::remove_file(project.path(".git/logs/refs/heads/main")).unwrap();
-    project.git(&["update-ref", "refs/heads/main", &elsewhere]);
-    assert_eq!(project.cli(&["resume", &run]).code, 11);
-    let status = project.status(&run);
-    assert!(status["reason"].to_string().contains("unknown whether"));
-    project.decide(&run, "retry", 11);
-    // Even cancelling needs to know first.
-    project.decide(&run, "cancel", 11);
-    assert_eq!(project.main(), elsewhere);
+    let cases = [(true, false), (false, false), (true, true), (false, true)];
+    each(cases, |(before, elsewhere)| {
+        let start = || cut_off_in_git(before, elsewhere);
+        let (project, _, run) = start();
+        let target = project.main();
+        let status = project.status(&run);
+        let reason = status["reason"].to_string();
+        assert!(reason.contains("unknown whether"), "{reason}");
+        assert!(reason.contains("not-merged"), "{reason}");
+        // Looking again changes nothing, and even cancelling needs to know first.
+        project.decide(&run, "retry", 11);
+        project.decide(&run, "cancel", 11);
+        assert_eq!(project.main(), target);
+        // Whoever knows that it did not happen can stop the run with that.
+        project.decide(&run, "not-merged", 12);
+        assert_eq!(project.main(), target);
+
+        // It happened, and somebody has undone it. The word may be recorded without anybody acting on it.
+        let (project, _, run) = start();
+        let target = project.main();
+        let now = project.status(&run)["decide_for"].clone();
+        let merged = ["decide", &run, "merged", "--for", now.as_str().unwrap()];
+        project.crash(&merged, "merge-settled");
+        let result = project.cli(&["resume", &run]);
+        assert_eq!(result.code, 0, "{}", result.text);
+        assert_eq!(project.main(), target);
+        assert!(result.text.contains("does not contain the merge any more"));
+
+        // It did not happen, so it is done now, unless somebody was faster.
+        let (project, old, run) = start();
+        let target = project.main();
+        let now = project.status(&run)["decide_for"].clone();
+        let not_merged = ["decide", &run, "not-merged", "--for", now.as_str().unwrap()];
+        project.crash(&not_merged, "witness-removed");
+        let result = project.cli(&["resume", &run]);
+        if elsewhere {
+            assert!(result.text.contains("the target has moved"));
+            assert_eq!(project.main(), target);
+        } else {
+            assert_eq!(result.code, 0, "{}", result.text);
+            assert_merged_once(&project, &old);
+        }
+    });
+
+    // What can be seen counts more than what a person says.
+    let (project, _, run) = cut_off_in_git(false, true);
+    let merged = project.git(&["rev-parse", &format!("refs/processfile/{run}/moving")]);
     project.git(&["update-ref", "refs/heads/main", &merged]);
-    let text = project.decide(&run, "retry", 0);
+    let text = project.decide(&run, "not-merged", 0);
     assert!(text.contains("Merged"), "{text}");
-    assert_merged_once(&project, &old);
     assert_eq!(merge(&project, &run)["merge"]["checkout"], "Updated");
+}
+
+/// Git moves references that are files one after the other, in the order in which it is told to, so it can be killed in
+/// between. Its order decides what the witnesses are worth.
+#[test]
+fn git_that_is_killed_within_the_merge_never_leaves_a_wrong_answer() {
+    each([0, 1, 2, 3], |moved| {
+        let project = counted(AUTOMATIC);
+        let old = project.main();
+        let killed = format!("head -n {moved} | \"$real\" update-ref --stdin; kill -9 $PPID $$");
+        let mut engine = with_own_git(&project, "update-ref -m", &killed);
+        assert!(!engine.wait().unwrap().success());
+        let run = project.latest().unwrap();
+        assert_eq!(project.main() != old, moved >= 2);
+        let result = project.cli(&["resume", &run]);
+        if moved == 1 {
+            assert_eq!(result.code, 11, "{}", result.text);
+            assert_eq!(project.main(), old);
+            project.decide(&run, "not-merged", 0);
+        } else {
+            assert_eq!(result.code, 0, "{}", result.text);
+        }
+        assert_merged_once(&project, &old);
+    });
+}
+
+/// The transaction that merges outlives a program that is killed. Until it has ended, nobody can work on the run.
+#[test]
+fn merge_that_git_is_still_at_work_on_is_waited_for() {
+    let project = counted(AUTOMATIC);
+    let old = project.main();
+    let engine = with_slow_git(&project, "update-ref -m");
+    kill(engine);
+    let run = project.latest().unwrap();
+    assert_eq!(project.main(), old);
+    for command in [
+        &["resume", &run][..],
+        &["resume", &run, "--ignore-group", "1"],
+    ] {
+        let result = project.cli(command);
+        assert_eq!(result.code, 2, "{}", result.text);
+    }
+    let_go(&project);
+    until("the end of git", || {
+        project.status(&run)["process_works_on_it"] == false
+    });
+    assert_ne!(project.main(), old);
+    assert_eq!(project.cli(&["resume", &run]).code, 0);
+    assert_merged_once(&project, &old);
 }
 
 #[test]

@@ -759,10 +759,10 @@ impl Executor<'_> {
     /// Finds out whether a merge happened that ended without showing it.
     fn check_merge(&mut self, report: &mut dyn FnMut(&str)) -> Result<(), Failure> {
         let work = self.run.unclear_merge().ok_or("no merge is unclear")?;
-        let (work, mut recovered) = (work.clone(), Vec::new());
+        let (work, told, mut recovered) = (work.clone(), self.run.told(), Vec::new());
         let directory = attempt_directory(self.home, self.run.id(), work.attempt);
         let outcome = self.with_merge(&directory, |request| {
-            merge::inspect(request, &mut recovered)
+            merge::inspect(request, told, &mut recovered)
         })?;
         let (found, output) = match outcome {
             merge::Outcome::Merged(merge) => {

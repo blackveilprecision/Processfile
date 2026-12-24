@@ -239,7 +239,8 @@ impl Random {
 
     fn action(&mut self) -> Action {
         let why = || "a person says so".to_string();
-        match self.below(12) {
+        match self.below(13) {
+            12 => Action::Merged(self.below(2) == 0),
             0 => Action::Cancel,
             1 => Action::Approve,
             2..4 => Action::Retry,
