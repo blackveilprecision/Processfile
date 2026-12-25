@@ -49,6 +49,28 @@ fn unclassified_path_needs_approval() {
     assert_eq!(sim.run.status(), &Status::Completed);
 }
 
+/// Nothing else speaks against an automatic merge. The attempt of a real agent may have failed, and a new base may have
+/// replaced it by one that plays a script: it took part.
+#[test]
+fn whatever_real_agents_had_a_part_in_needs_approval() {
+    let mut real = process("base");
+    real.real_runtime = true;
+    for (process, refreshed) in [(real.clone(), false), (real, true)] {
+        let mut sim = Sim::with(process);
+        sim.then(Plan, End::Incomplete("exit code 1".into()));
+        if refreshed {
+            sim.moves.push_back(true);
+        }
+        sim.drive();
+        assert_eq!(sim.run.process().real_runtime, !refreshed);
+        let reasons = BTreeSet::from([ApprovalReason::RealRuntime]);
+        assert_eq!(sim.wait(), &Wait::Approval(reasons));
+        assert!(!sim.trace.contains(&Merge));
+        sim.decide(Action::Approve).unwrap();
+        assert_eq!(sim.drive(), [Merge]);
+    }
+}
+
 #[test]
 fn flag_needs_approval_even_on_automatic_paths_and_cannot_be_withdrawn() {
     let mut sim = Sim::new();

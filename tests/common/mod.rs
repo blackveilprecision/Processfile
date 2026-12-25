@@ -33,6 +33,7 @@ pub fn process(base: &str) -> Process {
         environment: Digest::of("environment"),
         blocking_severity: Severity::High,
         approval_policy: Digest::of("policy"),
+        real_runtime: false,
         limits: Limits::default(),
     }
 }
@@ -64,7 +65,7 @@ pub fn files(limits: &Limits, extra_check: bool, reviewer: &str) -> Files {
     let definition = format!(
         "version: 1
 target: main
-runtimes: {{ a: {{ type: codex }}, b: {{ type: claude-code }} }}
+runtimes: {{ a: {{ type: mock, script: a.yaml }}, b: {{ type: mock, script: b.yaml }} }}
 roles:
   planner: {{ runtime: a, prompt: plan.md }}
   plan_checker: {{ runtime: b, prompt: plan.md }}
@@ -99,6 +100,8 @@ limits:
     );
     Files(BTreeMap::new())
         .with("Processfile.yaml", &definition)
+        .with("a.yaml", "{}")
+        .with("b.yaml", "{}")
         .with("plan.md", "Plan.")
         .with("review.md", reviewer)
         .with("lint.sh", "exit 0")

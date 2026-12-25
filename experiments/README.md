@@ -4,7 +4,7 @@ What the [design of the isolation](../docs/isolation-research.md) rests on. This
 
 | | |
 |---|---|
-| `boundary.py` | The prototype of the boundary for macOS and Linux, used by all others |
+| `boundary.py` | The prototype of the boundary for macOS and Linux, used by all others. The product has its own, in `src/boundary.rs` |
 | `fake_model.py` | A local model for the real Claude Code and Codex: they work without a login and without cost |
 | `clis.py` | What both CLIs can do, load and pass on within the boundary, resumed, interrupted and simultaneous |
 | `files.sh` | What may be written and read |

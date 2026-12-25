@@ -49,6 +49,7 @@ fn changed(before: &Process, after: &Process) -> Vec<String> {
                 ("environment", json!(process.environment)),
                 ("blocking_severity", json!(process.blocking_severity)),
                 ("approval_policy", json!(process.approval_policy)),
+                ("real_runtime", json!(process.real_runtime)),
                 ("limits", json!(process.limits)),
             ]
             .map(|(name, value)| (name.to_string(), value)),

@@ -95,6 +95,8 @@ pub enum ApprovalReason {
     LastingConsequences,
     /// The process explicitly allows candidates that no required check has validated.
     NoRequiredChecks,
+    /// A real agent took part, or could have. Throughout milestone 1b, no configuration changes that.
+    RealRuntime,
 }
 
 pub fn finding_reason(

@@ -5,7 +5,8 @@
 //! for something that was not launched yet. So nothing here may depend on what only this process remembers.
 
 use crate::artifact::{Agent, Body, Ending, Execution, Files, Output, Timings};
-use crate::config::{Config, Role, RunOn, Snapshot};
+use crate::boundary::{self, Boundary};
+use crate::config::{Config, Role, RunOn, RuntimeKind, Snapshot};
 use crate::engine::{
     AttemptState, Cause, End, Event, MergeFound, MergeResult, Next, Refresh, Run, StageResult,
     Status, Work,
@@ -35,7 +36,8 @@ pub const ATTEMPT: &str = "PROCESSFILE_ATTEMPT";
 /// Tells a reviewer in which file it says what became of both sides, if the candidate resolves a conflict with the base.
 pub const RESOLUTION: &str = "PROCESSFILE_RESOLUTION";
 
-/// Tells a reviewer in which file it says how the changed files compare with what the implementer says about them.
+/// Tells a reviewer in which file it says how the changed files compare with what their implementers say about them: a list
+/// of all candidates since the last review, the latest at the end.
 pub const FILES: &str = "PROCESSFILE_FILES";
 
 /// Keeps other processes from working on the same run (§12). It is given up when this program ends, however that happens,
@@ -46,6 +48,15 @@ pub struct Hold(Arc<File>);
 
 const RESOLVED: &str = "resolution.json";
 const COMPARED: &str = "files.json";
+/// The only directory besides the workspace in which an agent finds a place for its answer.
+const RETURNED: &str = "returned";
+
+/// What a reviewer learns about the files of one candidate.
+#[derive(Debug, Serialize)]
+struct Compared {
+    attempt: u32,
+    files: Files,
+}
 
 /// Returns `None` if another process works on the run.
 pub fn hold(home: &Path, run: &str) -> Result<Option<Hold>, Failure> {
@@ -239,6 +250,39 @@ pub fn usable(user: &Git, definition: &Definition) -> Result<Process, String> {
     let environment = Digest::of(&(std::env::consts::OS, std::env::consts::ARCH));
     let process = definition.snapshot.process(base, environment);
     process.map_err(|problem| problem.to_string())
+}
+
+/// Whether agents and checks can run on this machine, for the user's repository.
+pub fn confinable(user: &Git, home: &Path) -> Result<(), String> {
+    let place = tempfile::tempdir().map_err(|e| e.to_string())?;
+    boundary(user, home, place.path(), place.path(), None)?.try_out()
+}
+
+/// The boundary for a command in this workspace. An agent can read the directory of its attempt, but only write its answer.
+fn boundary(
+    user: &Git,
+    home: &Path,
+    workspace: &Path,
+    directory: &Path,
+    agent: Option<RuntimeKind>,
+) -> Result<Boundary, String> {
+    let worktrees = merge::worktrees(user).map_err(|e| e.to_string())?;
+    let worktrees = worktrees.iter().map(|git| git.directory());
+    let checkouts = worktrees.chain([user.directory()]);
+    let (mut writable, mut readable) = (vec![workspace.to_path_buf()], Vec::new());
+    if agent.is_some() {
+        writable.push(directory.join(RETURNED));
+        readable.push(directory.to_path_buf());
+    }
+    let stage = boundary::Stage {
+        state: home,
+        checkouts: checkouts.map(Path::to_path_buf).collect(),
+        workspace,
+        writable,
+        readable,
+        agent,
+    };
+    Boundary::new(&stage, &boundary::variables())
 }
 
 /// How often a refresh is prepared if the target moves each time meanwhile.
@@ -557,19 +601,29 @@ impl Executor<'_> {
         }
     }
 
-    /// Runs a command, or waits for it if it was launched before. `None` means that it is not wanted any more.
+    /// Runs a command within its boundary, or waits for it if it was launched before. `None` means that it is not wanted any
+    /// more.
     fn execute(
         &self,
-        place: &Path,
-        request: &supervisor::Request,
+        directory: &Path,
+        mut request: supervisor::Request,
+        agent: Option<RuntimeKind>,
     ) -> Result<Option<Outcome>, Failure> {
-        if !place.exists() && self.standing()? == Standing::Cancelled {
-            return Ok(None);
+        let place = &directory.join(&request.name);
+        if !place.exists() {
+            if self.standing()? == Standing::Cancelled {
+                return Ok(None);
+            }
+            let workspace = &request.directory;
+            match boundary(&self.user, self.home, workspace, directory, agent) {
+                Ok(boundary) => request.confine(boundary),
+                Err(reason) => return Ok(Some(Outcome::NotStarted(reason))),
+            }
         }
         let mut recovered = self.recovered.borrow_mut();
         supervisor::run(
             place,
-            request,
+            &request,
             &|| self.standing(),
             self.ignored,
             &mut recovered,
@@ -703,10 +757,8 @@ impl Executor<'_> {
                 let resolution = self.workspace.resolution(earlier, commit)?;
                 write_whole(&directory.join(RESOLVED), &resolution)?;
             }
-            if work.stage == Stage::Review
-                && let Some(files) = self.files()?
-            {
-                write_whole(&directory.join(COMPARED), &files)?;
+            if work.stage == Stage::Review {
+                write_whole(&directory.join(COMPARED), &self.compared()?)?;
             }
             return self.workspace.show(commit);
         }
@@ -717,17 +769,27 @@ impl Executor<'_> {
             .repair_work(last.unwrap_or(commit), &name, recovered)
     }
 
-    /// What is known about the files of the latest candidate that an implementer has made.
-    fn files(&self) -> Result<Option<Files>, Failure> {
+    /// What is known about the files of the candidates that were made since the last review, or about the latest one if there
+    /// was a review since. A file that nobody has expected stays in the next candidates, whose implementers say nothing
+    /// about it.
+    fn compared(&self) -> Result<Vec<Compared>, Failure> {
         let history = self.store.history(self.run.id())?;
+        let mut compared = Vec::new();
         for artifact in history.iter().rev().filter_map(|r| r.artifact.as_ref()) {
-            if let Body::Output(output) = self.store.artifact(artifact)?.body
-                && output.files.is_some()
-            {
-                return Ok(output.files);
+            let Body::Output(output) = self.store.artifact(artifact)?.body else {
+                continue;
+            };
+            let reviewed = output.work.stage == Stage::Review && output.result.is_some();
+            if reviewed && !compared.is_empty() {
+                break;
             }
+            compared.extend(output.files.map(|files| Compared {
+                attempt: output.work.attempt,
+                files,
+            }));
         }
-        Ok(None)
+        compared.reverse();
+        Ok(compared)
     }
 
     /// Runs the agent, and adds whatever it returned to the output. The inner error says how the attempt ends if the turn was
@@ -741,8 +803,10 @@ impl Executor<'_> {
         let (name, role) = self.role(work.stage);
         let kind = &self.config.runtimes[&role.runtime];
         let place = directory.join(name);
-        let (script, returned) = (directory.join("script.yaml"), directory.join("output.json"));
+        let script = directory.join("script.yaml");
+        let returned = directory.join(RETURNED).join("output.json");
         if !place.exists() {
+            fs::create_dir_all(directory.join(RETURNED))?;
             let content = runtime::mock_script(&self.snapshot, kind.script.as_deref());
             fs::write(&script, content)?;
         }
@@ -764,8 +828,10 @@ impl Executor<'_> {
             directory: workspace.clone(),
             environment: self.environment(work).into_iter().chain(told).collect(),
             seconds: role.timeout.seconds,
+            boundary: Vec::new(),
+            withheld: BTreeSet::new(),
         };
-        let execution = match self.execute(&place, &request)? {
+        let execution = match self.execute(directory, request, Some(kind.kind))? {
             Some(Outcome::Ran(execution)) => execution,
             Some(Outcome::NotStarted(reason)) => return Ok(Err(End::FailedToStart(reason))),
             Some(Outcome::NeverBegan) | None => return Ok(Err(End::Interrupted)),
@@ -827,15 +893,18 @@ impl Executor<'_> {
             && self.store.artifact(digest).is_ok()
     }
 
-    /// Why the result of the last execution does not count, although its processes ended well. Only an arbiter may change
-    /// files, to reproduce a problem. Every change is kept.
+    /// Why the result of the last execution does not count, although its processes ended well. Whoever examines the
+    /// candidate may change files, to reproduce a problem. Every change is kept, and reaches nobody else.
     fn disturbed(&self, work: &Work, commit: &str, tree: &str, output: &Output) -> Option<String> {
         let last = &output.executions.last()?.name;
         let name = format!("{}-{last}", work.attempt);
-        let arbiter = matches!(work.stage, Stage::ArbitratePlan | Stage::Arbitrate);
+        let examines = matches!(
+            work.stage,
+            Stage::Review | Stage::Challenge | Stage::ArbitratePlan | Stage::Arbitrate
+        );
         match self.workspace.disturbed(commit, tree, &name) {
             Ok(None) => None,
-            Ok(Some(found)) => (!(arbiter && found.only_files)).then_some(found.reason),
+            Ok(Some(found)) => (!(examines && found.only_files)).then_some(found.reason),
             Err(e) => Some(format!("left a workspace that cannot be examined: {e}")),
         }
     }
@@ -934,8 +1003,10 @@ impl Executor<'_> {
                 directory: self.workspace.check.clone(),
                 environment: self.environment(work),
                 seconds: check.timeout.seconds,
+                boundary: Vec::new(),
+                withheld: BTreeSet::new(),
             };
-            let judged = match self.execute(&place, &request)? {
+            let judged = match self.execute(directory, request, None)? {
                 Some(Outcome::NeverBegan) | None => return Ok((End::Interrupted, Some(output))),
                 Some(Outcome::NotStarted(reason)) => Judged {
                     status: CheckStatus::NoResult(reason),

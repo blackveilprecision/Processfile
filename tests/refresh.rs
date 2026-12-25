@@ -3,12 +3,13 @@
 #[path = "common/cli.rs"]
 mod cli;
 use cli::{
-    Project, RUN, assert_launched_once, completed, counted, each, let_go, own_git, recover, until,
-    with_slow_git,
+    ASK, Project, RUN, assert_launched_once, completed, counted, each, let_go, own_git, recover,
+    until, with_slow_git,
 };
 use processfile::store::Store;
 use serde_json::{Value, json};
 use std::os::unix::process::ExitStatusExt;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 const PLAN: &str = "return: { result: { Plan: { content: Do it., assumptions: [] } } }";
@@ -18,7 +19,7 @@ const REJECT: &str =
 const PASS: &str =
     "return: { result: { Review: { findings: [], assessments: {}, rechecks: {} } } }";
 /// Something happens to the target while the reviewer works.
-const MOVE: &str = "run: sh \"$PROCESSFILE_HOME/../move.sh\"";
+static MOVE: LazyLock<String> = LazyLock::new(|| format!("run: {ASK:?}"));
 const GREET: &str = "run: echo 'Hello, everyone' > messages/greeting.txt\n    - commit: Greet everyone\n    \
      - return: { summary: Done. }";
 /// This path needs a person.
@@ -57,9 +58,7 @@ fn script(stages: &[(&str, &[&str])]) -> String {
 /// `MOVE` does this in the project of the user.
 fn moving(stages: &[(&str, &[&str])], how: &str) -> Project {
     let project = Project::new(&script(stages));
-    let place = project.path("");
-    let how = format!("set -e; cd '{}'\n{how}\n", place.display());
-    std::fs::write(project.path("../move.sh"), how).unwrap();
+    project.when_asked(how);
     project
 }
 
@@ -111,7 +110,7 @@ const AGAIN: [&str; 5] = ["CheckPlan", "Test", "Review", "PreMerge", "Merge"];
 fn moved_target_repeats_checks_and_review_and_keeps_the_implementation() {
     // It moves three times, and that is one refresh.
     let how = format!("for n in 1 2 3; do echo $n > other.txt; {COMMIT} \"Other $n\"; done");
-    let project = moving(&[("review", &[&then(MOVE, PASS)])], &how);
+    let project = moving(&[("review", &[&then(&MOVE, PASS)])], &how);
     let old = project.main();
     let run = project.run(0);
     let target = project.git(&["rev-parse", "main^1"]);
@@ -168,7 +167,7 @@ fn plan_that_the_new_base_contradicts_is_made_again() {
          - return: { summary: Done. }",
             ],
         ),
-        ("review", &[&then(MOVE, PASS)]),
+        ("review", &[&then(&MOVE, PASS)]),
     ];
     let project = moving(&stages_, &how);
     let run = project.run(0);
@@ -294,10 +293,9 @@ fn conflicting(resolve: &[&str], review: &[&str]) -> Project {
     let assessed = "return: { result: { Review: { findings: [], assessments: { tests/more.sh: Sound }, rechecks: {} } } }";
     let old = script(&[
         ("implement", &[&first]),
-        ("review", &[&then(MOVE, assessed)]),
+        ("review", &[&then(&MOVE, assessed)]),
     ]);
-    let how = format!("set -e; cd '{}'\n{moved}\n", project.path("").display());
-    std::fs::write(project.path("../move.sh"), how).unwrap();
+    project.when_asked(&moved);
     project.write(".processfile/mock.yaml", &old);
     let paths = "automatic_paths: [\"messages/**\"";
     let more = format!("{paths}, \"tests/**\"");
@@ -432,7 +430,7 @@ fn reviewer_is_told_what_a_resolution_loses_within_a_file() {
         let broken = "run: echo 'exit 3' > greet.sh\n    - commit: Broken\n    - return: { summary: Broken. }";
         let first = then(
             "run: grep -q ours greet.sh",
-            &then("run: test -z \"$PROCESSFILE_RESOLUTION\"", MOVE),
+            &then("run: test -z \"$PROCESSFILE_RESOLUTION\"", &MOVE),
         );
         let stages: [(&str, &[&str]); 2] = [
             ("implement", &[&ours, broken, &resolve]),
@@ -482,7 +480,7 @@ fn reviewer_is_told_what_a_resolution_loses_within_a_file() {
 #[test]
 fn target_that_moves_all_the_time_stops_the_run_at_the_limit() {
     let how = format!("date >> other.txt; echo >> other.txt; {COMMIT} Other");
-    let turn = then(MOVE, PASS);
+    let turn = then(&MOVE, PASS);
     let project = moving(&[("review", &[&*turn; 4])], &how);
     let run = project.run(11);
     let status = project.status(&run);
@@ -611,7 +609,7 @@ fn reviewed(findings: &str, assessments: &str, rechecks: &str) -> String {
 fn stricter_target_has_earlier_minor_findings_answered() {
     let finding = "{ finding: { kind: Ordinary, severity: Medium, summary: Rude., behavior: null, \
                    evidence: [] }, relation: null }";
-    let first = then(MOVE, &reviewed(finding, "", ""));
+    let first = then(&MOVE, &reviewed(finding, "", ""));
     let fixed = reviewed("", "", &format!("1: {{ Fixed: {{ evidence: {FILE} }} }}"));
     let how = format!(
         "echo 'review: {{ blocking_severity: medium }}' >> Processfile.yaml; {COMMIT} Stricter"
@@ -641,7 +639,7 @@ fn check_that_replaces_a_test_that_disappeared_has_to_go_on_passing() {
             "",
         )
     };
-    let first = then(MOVE, &reviewed("", "tests/more.sh: Sound", ""));
+    let first = then(&MOVE, &reviewed("", "tests/more.sh: Sound", ""));
     // The target gets the same test, so the candidate does not change it any more.
     let how = format!("mkdir -p tests; echo true > tests/more.sh; {COMMIT} Same");
     let review = [&*first, &named("advice", 7), PASS, &named("behavior", 10)];
@@ -698,14 +696,14 @@ enum Gone {
 fn without_target(gone: Gone, refreshes: u32) -> (Project, String, String) {
     let work = ("implement", &[PROGRAM][..]);
     let project = match gone {
-        Gone::BeforeFinalChecks => moving(&[work, ("review", &[&then(MOVE, PASS)])], DELETE),
+        Gone::BeforeFinalChecks => moving(&[work, ("review", &[&then(&MOVE, PASS)])], DELETE),
         _ => moving(&[work], DELETE),
     };
     if gone == Gone::BeforeApproval {
         // The last check deletes it, but only once.
-        let check = "'[ -e \"$PROCESSFILE_HOME/../deleted\" ] || { touch \"$PROCESSFILE_HOME/../deleted\"; \
-                     sh \"$PROCESSFILE_HOME/../move.sh\"; }'";
-        project.replace("Processfile.yaml", "sh -n greet.sh", check);
+        let check = "[ -e \"$PROCESSFILE_HOME/../deleted\" ] || { touch \"$PROCESSFILE_HOME/../deleted\"; ASK; }";
+        let check = format!("'{}'", check.replace("ASK", ASK));
+        project.replace("Processfile.yaml", "sh -n greet.sh", &check);
     }
     let limits = format!("version: 1\nlimits: {{ refreshes: {refreshes} }}");
     project.replace("Processfile.yaml", "version: 1", &limits);
@@ -821,7 +819,7 @@ fn run_without_a_target_can_be_cancelled() {
 #[test]
 fn deleted_target_may_have_made_room_for_a_shorter_name() {
     let rename = "git branch --quiet -m release/1 other && git branch release";
-    let project = moving(&[("review", &[&then(MOVE, PASS)])], rename);
+    let project = moving(&[("review", &[&then(&MOVE, PASS)])], rename);
     project.replace("Processfile.yaml", "target: main", "target: release/1");
     project.commit("Release");
     project.git(&["branch", "--quiet", "-m", "release/1"]);
@@ -837,7 +835,7 @@ fn deleted_target_may_have_made_room_for_a_shorter_name() {
 #[test]
 fn target_that_cannot_be_read_is_not_taken_for_a_deleted_one() {
     let damage = "echo damaged > .git/refs/heads/main";
-    let project = moving(&[("review", &[&then(MOVE, PASS)])], damage);
+    let project = moving(&[("review", &[&then(&MOVE, PASS)])], damage);
     let old = project.main();
     let result = project.cli(&RUN);
     assert_eq!(result.code, 1, "{}", result.text);
@@ -908,15 +906,13 @@ fn moved_during(way: Way) -> Project {
         Way::Approved => PROGRAM,
         _ => GREET,
     };
-    let review = then(MOVE, PASS);
+    let review = then(&MOVE, PASS);
     let stages: [(&str, &[&str]); 2] = match way {
         Way::Approved => [("implement", &[work; 3]), ("review", &[PASS; 3])],
         _ => [("implement", &[work; 3]), ("review", &[&*review; 3])],
     };
     let project = counted(&script(&stages));
-    let place = project.path("");
-    let how = format!("set -e; cd '{}'\n{once}\n", place.display());
-    std::fs::write(project.path("../move.sh"), how).unwrap();
+    project.when_asked(&once);
     project
 }
 
@@ -1282,7 +1278,7 @@ fn resolution_that_was_cut_off_is_continued() {
         let moved = format!(
             "[ -e other.txt ] || {{ echo 'Hello, you' > messages/greeting.txt; echo 1 > other.txt; {COMMIT} Other; }}"
         );
-        let review = then(MOVE, PASS);
+        let review = then(&MOVE, PASS);
         let stages: [(&str, &[&str]); 2] = [
             ("implement", &[GREET, &first, second]),
             ("review", &[&review]),

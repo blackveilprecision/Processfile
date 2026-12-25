@@ -31,7 +31,7 @@ One Rust executable, no daemon. `engine` and `policy` make every decision, witho
 
 `Processfile.yaml` sets the format `version`, the `target` branch, named `runtimes` (`type: codex` or `claude-code`), the `runtime` and `prompt` of all `roles` (`planner`, `plan_checker`, `implementer`, `reviewer`, `challenger`, `arbiter`), and the `checks`, each with its `command`, `run_on` (§9) and whether it is `required`. Optional are `research`, `tests`, `review`, `approval`, `limits` (§4) and every `timeout` ([example](../examples/rust-project/Processfile.yaml)).
 
-**Machine settings** belong to the user, never to the repository: more places to write (§6).
+**Machine settings**, in `settings.yaml` next to the engine's state, belong to the user, never to the repository: more places to write (§6), as `writable`.
 
 Unknown or repeated settings are errors. Without `allow_no_required_checks`, at least one check must be required. Limits go to 100 (`stage_attempts` 1000), timeouts to 24h (default 30m). `blocking_severity` is `high` by default, and `feedback`, the feedback items kept per attempt, 3.
 
@@ -60,19 +60,19 @@ The CLIs are used as installed, with their login, which reaches no other process
 
 Each agent and check gets a **supervisor** process that outlives the engine. It holds a lock, records how to recognize the command's process group before that begins, enforces timeout and cancellation, ends what is left, and writes the exit record once nothing is known to be. On Linux, the kernel ends every process of the boundary (§6), also when the supervisor is killed. On macOS, the supervisor ends all descendants it has seen, in any group. Only what certainly belongs to the command is signalled.
 
-After an engine restart, an exit record means "collect the result", a held lock "wait", and neither "interrupted". Survivors are then ended. While any may be left, the run pauses, its workspace untouched, unless a person disowns them. Only then does a new attempt continue from what is in `work`. A command whose end nobody saw has no result. Logs keep their beginning and end; the cut never affects a result.
+After an engine restart, an exit record means "collect the result", a held lock "wait", and neither "interrupted". Survivors are then ended. While any may be left, or the start of the computer cannot be identified, the run pauses, its workspace untouched, unless a person disowns them. Only then does a new attempt continue from what is in `work`. A command whose end nobody saw has no result. Logs keep their beginning and end; the cut never affects a result.
 
 ## 6. Workspaces
 
 The engine has its own bare clone. Every workspace is a separate repository, for free use of Git, without a remote, a file shared with the clone, or anything of another run. The implementer writes in **`work`**. All other stages use **`check`**. Before every stage, and after every check that did not pass, it is made anew and compared with the commit, ignored files included, so no leftover can make a check pass. If that fails, nothing is examined.
 
-**Candidates** are the engine's commits of the files in `work`, whatever was committed there. Ignored files are build output, unless staged or listed by the implementer. The reviewer sees where the implementer's list of changed files differs, and what was ignored. Commits carry the engine's name, unless an agent names an author. If no candidate can be made, the attempt is incomplete, and the next continues from there.
+**Candidates** are the engine's commits of the files in `work`, whatever was committed there. Ignored files are build output, unless staged or listed by the implementer. The reviewer sees where the implementer's list of changed files differs, and what was ignored, for every candidate since the last completed review. Commits carry the engine's name, unless an agent names an author. If no candidate can be made, the attempt is incomplete, and the next continues from there.
 
 **Git.** In its own repositories and in workspaces, the engine uses no configuration of the user, an agent or a check, nor attributes or ignore rules outside the examined files. In the user's repository, the user's configuration applies. The engine never runs a hook in either.
 
 Reviewers, challengers and arbiters may write in `check`, to reproduce problems. Any other change of `HEAD` or a non-ignored file there makes the stage incomplete, and leaves a check without a result. All such changes are kept as evidence, and reach neither candidate nor other stages.
 
-**Boundary.** Agents and checks run within rules of the operating system (`sandbox-exec`, `bwrap`). Without them, nothing starts. They can write only in their workspace, temporary directories, caches and packages of common tools, and, for agents, their CLI's files and login. Known settings among these, and programs on the `PATH`, are protected. Other runs, the engine's state, known places of keys, and variables that look like secrets are hidden, except a CLI's own login. Known variables and settings that move build output are overridden. All else is readable, the network open.
+**Boundary.** Agents and checks run within rules of the operating system (`sandbox-exec`, `bwrap`). Without them, nothing starts. They can write only in their workspace, temporary directories, caches and packages of common tools, and, for agents, their CLI's files and login. An answer goes to a place of its attempt. Known settings among these, and programs on the `PATH`, are protected. Other runs, the engine's state, known places of keys, and variables that look like secrets are hidden, except a CLI's own login. Known variables and settings that move build output are overridden. All else is readable, the network open.
 
 After a run, what only `work` has (uncommitted files, staged content, stashes, commits) is kept in the engine's clone, and both workspaces removed. If that fails, everything stays. Logs and records always do.
 
@@ -119,7 +119,7 @@ Approval is automatic only if **every** changed path matches `automatic_paths` a
 
 - a change to a file in the trusted snapshot, a shared file, or anything in `human_paths`;
 - a validation finding settled without a fix, or a blocking one provisionally allowed;
-- a real runtime took part, even in a failed attempt (throughout 1b);
+- any role had a real runtime at any time in the run (throughout 1b);
 - no required check, or a provisional plan decision whose consequences outlast reverting the code;
 - an *authorization flag* from any agent, even in a failed attempt, for security, data loss or compatibility.
 

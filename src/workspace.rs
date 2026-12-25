@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
-use std::io::{ErrorKind, Write};
+use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use tempfile::TempDir;
 
@@ -48,9 +48,6 @@ pub enum Combined {
 #[derive(Debug)]
 pub struct Workspace {
     pub clone: Git,
-    /// Only what the targets of the user's repository consist of, all of it in packs. The clone borrows it, and every
-    /// workspace gets a copy, so nothing that a run has produced may ever get into it.
-    history: Git,
     /// Where the implementer works.
     pub work: PathBuf,
     /// Where everything is examined, at one commit.
@@ -114,7 +111,6 @@ impl Workspace {
     pub fn of(user: &Git, clone: &Path, directory: &Path, run: &str, base: &str) -> Self {
         Workspace {
             clone: user.engine(clone),
-            history: user.engine(clone.join("history.git")),
             work: directory.join("work"),
             check: directory.join("check"),
             run: run.into(),
@@ -125,7 +121,7 @@ impl Workspace {
     /// Creates what is not complete yet, and leaves alone what is.
     pub fn prepare(&self, user: &Git) -> Result<(), Failure> {
         if !self.clone.directory().exists() {
-            create_bare(user, self.clone.directory(), "")?;
+            create_bare(user, self.clone.directory())?;
         }
         fault::point("clone-created");
         self.fetch_base(user)
@@ -136,25 +132,7 @@ impl Workspace {
         if self.clone.commit(&kept)?.is_some() {
             return Ok(());
         }
-        let (clone, history) = (self.clone.directory(), self.history.directory());
-        if !history.exists() {
-            // Everything stays in the packs in which it came.
-            create_bare(user, history, "[fetch]\n\tunpackLimit = 1\n")?;
-        }
-        let known = format!("refs/processfile/{}", self.base);
-        if self.history.commit(&known)?.is_none() {
-            // shortcut: every base that is new adds a pack. They could be put together if a project ever has too many.
-            self.history.fetch(user.directory(), &self.base, &known)?;
-        }
-        fault::point("history-fetched");
-        let information = clone.join("objects/info");
-        if !information.join("alternates").exists() {
-            let mut file = tempfile::NamedTempFile::new_in(&information)?;
-            file.write_all(b"../history.git/objects\n")?;
-            file.persist(information.join("alternates"))?;
-        }
-        self.clone.run(&["update-ref", &kept, &self.base])?;
-        Ok(())
+        self.clone.fetch(user.directory(), &self.base, &kept)
     }
 
     /// A reference in the clone that only this run uses.
@@ -169,26 +147,13 @@ impl Workspace {
         fs::create_dir_all(place)?;
         let git = self.clone.engine(place.join(".git")).on(place);
         create(&git, &place.join(".git"), self.object_format(), false)?;
-        // A file system that can share blocks does so. An index appears last, when the pack is complete.
-        let [from, to] = [self.history.directory(), &place.join(".git")];
-        let [from, to] = [from, to].map(|git| git.join("objects/pack"));
-        fs::create_dir_all(&to)?;
-        for entry in fs::read_dir(&from)? {
-            let index = entry?.path();
-            if index.extension().is_some_and(|kind| kind == "idx") {
-                for kind in ["pack", "rev", "idx"] {
-                    let file = index.with_extension(kind);
-                    if kind != "rev" || file.exists() {
-                        fs::copy(&file, to.join(file.file_name().ok_or("no name")?))?;
-                    }
-                }
-            }
-        }
-        // Git asks only for what is missing.
-        git.run(&["update-ref", "refs/processfile/base", &self.base])?;
-        if commit != self.base {
-            git.fetch(self.clone.directory(), commit, "refs/processfile/commit")?;
-        }
+        // Git transfers what these commits contain and nothing else, whatever other runs have left in the clone.
+        // shortcut: a history of several 100,000 commits takes minutes; try `git clone --no-hardlinks` if a project has one.
+        let commits = [
+            (self.base.as_str(), "refs/processfile/base"),
+            (commit, "refs/processfile/commit"),
+        ];
+        git.fetch_all(self.clone.directory(), &commits)?;
         let checkout = [&["checkout", "--quiet"], checkout, &[commit]].concat();
         git.run(&checkout).map(|_| ())
     }
@@ -458,7 +423,10 @@ impl Workspace {
         // A branch without a commit has none yet.
         let parent = head.as_deref().unwrap_or(&made.origin);
         let tree = self.clone.tree(parent)?;
-        let found = self.files(&self.work, &made.origin, &[])?.tree()?;
+        let found = self.files(&self.work, &made.origin, &[])?;
+        // A file that Git ignores but that was staged may have been edited since.
+        found.include(metadata.paths()?)?;
+        let found = found.tree()?;
         let mut kept = vec![tree.clone(), self.clone.tree(&made.origin)?];
         if let Some(candidate) = self.clone.commit(&branch(&self.run))? {
             kept.push(self.clone.tree(&candidate)?);
@@ -564,12 +532,8 @@ impl Workspace {
         }
         let found = self.files(&self.work, &made.origin, &[])?;
         let listed = claim.files.map(|files| self.listed(files));
-        // Git ignores these, but somebody has said that they matter.
-        let known = found.paths()?;
-        let mut included = metadata.paths()?;
-        included.extend(listed.iter().flatten().cloned());
-        included.retain(|path| !known.contains(path) && is_file(&self.work, path));
-        found.include(&included)?;
+        let listed_too = listed.iter().flatten().cloned();
+        let included = found.include(metadata.paths()?.into_iter().chain(listed_too))?;
         let tree = found.tree()?;
         if let Err(reason) = check_supported(&self.clone, &tree) {
             return Ok(Err(reason.to_string()));
@@ -721,15 +685,22 @@ struct Found {
 const IGNORED: usize = 100;
 
 impl Found {
-    /// Adds files that Git ignores.
-    fn include(&self, paths: &BTreeSet<String>) -> Result<(), Failure> {
-        if paths.is_empty() {
-            return Ok(());
+    /// Adds those of these files that are there but ignored by Git. Somebody has staged or listed them, so they matter.
+    /// Returns which ones that were.
+    fn include(
+        &self,
+        paths: impl IntoIterator<Item = String>,
+    ) -> Result<BTreeSet<String>, Failure> {
+        let known = self.paths()?;
+        let mut paths: BTreeSet<_> = paths.into_iter().collect();
+        paths.retain(|path| !known.contains(path) && is_file(self.git.directory(), path));
+        if !paths.is_empty() {
+            let list: String = paths.iter().map(|path| format!("{path}\0")).collect();
+            let from = ["--pathspec-from-file=-", "--pathspec-file-nul"];
+            self.git
+                .feed(&[&["add", "--force"], &from[..]].concat(), &list)?;
         }
-        let list: String = paths.iter().map(|path| format!("{path}\0")).collect();
-        let from = ["--pathspec-from-file=-", "--pathspec-file-nul"];
-        self.git
-            .feed(&[&["add", "--force"], &from[..]].concat(), &list)
+        Ok(paths)
     }
 
     fn paths(&self) -> Result<BTreeSet<String>, Failure> {
@@ -826,11 +797,7 @@ impl Metadata {
                 copy(&entry.path(), &directory.path().join(name))?;
             }
         }
-        let repositories = [
-            &own,
-            workspace.clone.directory(),
-            workspace.history.directory(),
-        ];
+        let repositories = [&own, workspace.clone.directory()];
         let mut alternates = String::new();
         for repository in repositories {
             let objects = fs::canonicalize(repository.join("objects"))?;
@@ -1053,17 +1020,13 @@ fn identifier(text: &str, file: &Path) -> Result<String, Failure> {
 }
 
 /// Creates a repository of the engine beside the others, unless another run is faster.
-fn create_bare(user: &Git, place: &Path, settings: &str) -> Result<(), Failure> {
+fn create_bare(user: &Git, place: &Path) -> Result<(), Failure> {
     let parent = place.parent().ok_or("no directory")?;
     fs::create_dir_all(parent)?;
     // It gets its name when it is complete.
     let new = tempfile::tempdir_in(parent)?;
     let format = user.run(&["rev-parse", "--show-object-format"])?;
     create(&user.engine(new.path()), new.path(), &format, true)?;
-    let mut config = fs::File::options()
-        .append(true)
-        .open(new.path().join("config"))?;
-    config.write_all(settings.as_bytes())?;
     match fs::rename(new.path(), place) {
         Err(_) if place.exists() => Ok(()),
         renamed => Ok(renamed?),

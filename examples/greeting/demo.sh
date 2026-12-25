@@ -132,7 +132,7 @@ repository interrupted interrupted automatic
 show processfile run --input "$task"
 "$program" run --input "$task" &
 engine=$!
-until [ -e "$PROCESSFILE_HOME/implementing" ]; do
+until [ -e "$PROCESSFILE_HOME.implementing" ]; do
     kill -0 "$engine" 2>/dev/null || expect "the implementer has begun" no yes
     sleep 0.1
 done
@@ -142,7 +142,7 @@ wait "$engine" || true
 run=$("$program" status | sed -n 's/^Run \([0-9a-f]*\): running/\1/p')
 until_abandoned
 # The implementer has survived, and finishes its work.
-touch "$PROCESSFILE_HOME/continue"
+touch "$PROCESSFILE_HOME.continue"
 # This one has the program killed as soon as Git has moved the branch, before the program can know.
 mkdir "$place/bin"
 cat >"$place/bin/git" <<END

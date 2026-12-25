@@ -646,7 +646,7 @@ fn update(
 }
 
 /// The worktrees of a repository that still exist.
-fn worktrees(user: &Git) -> Result<Vec<Git>, Failure> {
+pub fn worktrees(user: &Git) -> Result<Vec<Git>, Failure> {
     let list = user.run(&["worktree", "list", "--porcelain", "-z"])?;
     let mut worktrees = Vec::new();
     for worktree in list.split("\0\0") {

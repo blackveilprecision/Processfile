@@ -470,6 +470,10 @@ impl Git {
 
     /// Copies one commit, or another object, from another repository, and keeps it under this reference.
     pub fn fetch(&self, from: &Path, commit: &str, reference: &str) -> Result<(), Failure> {
+        self.fetch_all(from, &[(commit, reference)])
+    }
+
+    pub fn fetch_all(&self, from: &Path, commits: &[(&str, &str)]) -> Result<(), Failure> {
         let mut arguments: Vec<&OsStr> = [
             "fetch",
             "--quiet",
@@ -484,8 +488,11 @@ impl Git {
         ]
         .map(OsStr::new)
         .into();
-        let refspec = format!("+{commit}:{reference}");
-        arguments.extend([from.as_os_str(), OsStr::new(&refspec)]);
+        arguments.push(from.as_os_str());
+        let commits = commits.iter();
+        let refspecs = commits.map(|(commit, reference)| format!("+{commit}:{reference}"));
+        let refspecs: Vec<_> = refspecs.collect();
+        arguments.extend(refspecs.iter().map(OsStr::new));
         self.run(&arguments).map(|_| ())
     }
 }

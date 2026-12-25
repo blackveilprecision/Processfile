@@ -197,7 +197,11 @@ fn survivors_of_a_lost_supervisor_are_stopped_and_their_commit_is_continued() {
         let process = if engine_dies {
             kill(engine);
             signal(&supervisor.to_string());
-            assert!(exists(group), "the agent is still there");
+            // On Linux, the kernel ends it as well.
+            match cfg!(target_os = "macos") {
+                true => assert!(exists(group), "the agent is still there"),
+                false => until("the end of the agent", || !exists(group)),
+            }
             let state = project.status(&run)["under_way"]["outside"].clone();
             assert_eq!(state, "NeedsReconciliation");
             project.start(&["resume", &run])
@@ -211,7 +215,9 @@ fn survivors_of_a_lost_supervisor_are_stopped_and_their_commit_is_continued() {
         let_go(&project);
         let end = &ends(&project, &run, 3)[0];
         assert_eq!(end["entry"]["Event"]["Finished"]["end"], "Interrupted");
-        assert!(recovered(end).contains("stopped processes"), "{end}");
+        if cfg!(target_os = "macos") {
+            assert!(recovered(end).contains("stopped processes"), "{end}");
+        }
         let execution = &end["content"]["Output"]["executions"][0];
         assert_eq!(execution["ending"], "Unseen");
         assert_launched_once(&project);
@@ -222,7 +228,8 @@ fn survivors_of_a_lost_supervisor_are_stopped_and_their_commit_is_continued() {
 
 /// An implementer that starts a process in its own group just before it ends, long after its supervisor was killed. The
 /// process writes into the workspace once `go` exists, or ends with the project. Returns the project, the first commit and
-/// the run.
+/// the run. On Linux nothing outlives a supervisor, because the kernel ends it.
+#[cfg(target_os = "macos")]
 fn left_behind() -> (Project, String, String) {
     let late = "touch \"$PROCESSFILE_HOME/../waits\"; sleep 4\n\
          (while [ -d \"$PROCESSFILE_HOME\" ] && [ ! -e \"$PROCESSFILE_HOME/../go\" ]; do sleep 0.05; done; \
@@ -243,6 +250,7 @@ fn left_behind() -> (Project, String, String) {
 }
 
 #[test]
+#[cfg(target_os = "macos")]
 fn workspace_with_a_process_that_nobody_can_identify_is_not_used() {
     let (project, old, run) = left_behind();
     let (_, group) = launched(&project, &run, "3/implementer");
@@ -283,7 +291,27 @@ fn workspace_with_a_process_that_nobody_can_identify_is_not_used() {
     assert_ne!(base, old);
 }
 
+/// Not even a process that has left the command's group and session outlives a supervisor that is killed.
 #[test]
+#[cfg(target_os = "linux")]
+fn nothing_survives_a_killed_supervisor() {
+    let late = "(setsid sh -c 'touch \"$PROCESSFILE_HOME/../waits\"; sleep 3; echo late > late.txt; sleep 60' &); sleep 60";
+    let first = format!("implement:\n  - - run: {late:?}\n");
+    let project = counted(&AUTOMATIC.replace("implement:\n", &first));
+    let old = project.main();
+    let (engine, run) = until_waiting(&project);
+    let (supervisor, _) = launched(&project, &run, "3/implementer");
+    kill(engine);
+    signal(&supervisor.to_string());
+    thread::sleep(Duration::from_secs(4));
+    let work = project.home().join("runs").join(&run).join("work");
+    assert!(work.exists() && !work.join("late.txt").exists());
+    assert_eq!(project.cli(&["resume", &run]).code, 0);
+    assert_merged_once(&project, &old);
+}
+
+#[test]
+#[cfg(target_os = "macos")]
 fn next_attempt_begins_after_the_last_process_of_the_one_before() {
     // It ends while the program still looks.
     let (project, old, run) = left_behind();
@@ -362,7 +390,7 @@ fn process_that_cannot_be_stopped_keeps_the_workspace_occupied() {
         // One process of the check is still listed after it was killed, as if it hung in the kernel.
         let stuck = project.path("../stuck");
         let check = format!(
-            "sh test.sh && {{ [ -e '{0}' ] || {{ ps -o pgid= -p $$ > '{0}'; {command}; }}; }}",
+            "sh test.sh && {{ [ -e '{0}' ] || {{ echo 1 > '{0}'; {command}; }}; }}",
             stuck.display()
         );
         project.write("stuck.sh", &check);
@@ -375,9 +403,11 @@ fn process_that_cannot_be_stopped_keeps_the_workspace_occupied() {
         let find = Command::new("sh").args(["-c", "command -v ps"]).output();
         let ps = String::from_utf8(find.unwrap().stdout).unwrap();
         let slow = format!(
-            "#!/bin/sh\n{} \"$@\"\ncase \"$*\" in *stat*) [ ! -s '{1}' ] || echo \"$(cat '{1}') D\";; esac\n",
+            "#!/bin/sh\n{} \"$@\"\ncase \"$*\" in *stat*) [ ! -s '{1}' ] || \
+             sed 's/.*\"group\":\\([0-9]*\\).*/\\1 D/' '{2}'/runs/*/attempts/4/behavior/child;; esac\n",
             ps.trim(),
-            stuck.display()
+            stuck.display(),
+            project.home().display()
         );
         fs::write(place.join("ps"), slow).unwrap();
         fs::set_permissions(place.join("ps"), fs::Permissions::from_mode(0o755)).unwrap();
@@ -636,9 +666,10 @@ fn long_log_is_shortened_and_the_check_still_counts() {
     let project = Project::new(AUTOMATIC);
     let long = "echo first; head -c 12000000 /dev/zero | tr '\\0' x; echo last; echo fine >&2";
     project.write("long.sh", long);
-    // This one leaves its process group, and keeps writing to the log.
+    // This one leaves its parent and its process group before anybody sees it, and keeps the log open. On macOS it cannot
+    // be found. On Linux it ends with the boundary.
     let escapes = "left=\"$PROCESSFILE_HOME/../left\"\n\
-         perl -e 'setpgrp; open F, q(>), shift; close F; sleep 20' \"$left\" &\n\
+         perl -e 'exit if fork; setpgrp; open F, q(>), shift; close F; sleep 20' \"$left\" &\n\
          until [ -e \"$left\" ]; do sleep 0.05; done";
     project.write("escapes.sh", escapes);
     project.replace("Processfile.yaml", "sh test.sh", "sh long.sh");
@@ -658,9 +689,10 @@ fn long_log_is_shortened_and_the_check_still_counts() {
     assert_eq!(execution["stderr"]["omitted"], 0);
     assert_eq!(execution["stdout"]["open"], false);
     let escaped = &ends(&project, &run, 6)[0]["content"]["Output"]["executions"][0];
-    assert_eq!(escaped["stdout"]["open"], true);
+    let found = cfg!(target_os = "linux");
+    assert_eq!(escaped["stdout"]["open"], !found);
     let text = project.cli(&["inspect", &run]).text;
-    assert!(text.contains("SHORTENED") && text.contains("CLOSED EARLY"));
+    assert!(text.contains("SHORTENED") && text.contains("CLOSED EARLY") != found);
 }
 
 #[test]
@@ -793,9 +825,11 @@ fn staged_content_is_kept_when_the_workspace_is_removed() {
         // An addition that is not on disk any more, and one that Git would ignore.
         (
             "mkdir build; echo new > new.txt; echo built > build/out; echo junk > build/junk\n\
-             git add --force new.txt build/out; rm new.txt",
-            &["final-staged"],
+             git add --force new.txt build/out; rm new.txt; echo edited > build/out",
+            &["final-files", "final-staged"],
             &[
+                ("final-files", "build/out", Some("edited")),
+                ("final-files", "build/junk", None),
                 ("final-staged", "new.txt", Some("new")),
                 ("final-staged", "build/out", Some("built")),
                 ("final-staged", "build/junk", None),

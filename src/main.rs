@@ -93,6 +93,11 @@ enum Command {
     Supervise { directory: PathBuf },
     #[command(name = supervisor::LAUNCH, hide = true)]
     Launch { directory: PathBuf },
+    #[command(name = supervisor::WITHIN, hide = true)]
+    Within {
+        #[arg(trailing_var_arg = true)]
+        command: Vec<String>,
+    },
     #[command(name = runtime::COMMAND, hide = true)]
     Mock {
         script: PathBuf,
@@ -181,7 +186,10 @@ fn main() -> ExitCode {
     };
     let internal = matches!(
         command,
-        Command::Supervise { .. } | Command::Launch { .. } | Command::Mock { .. }
+        Command::Supervise { .. }
+            | Command::Launch { .. }
+            | Command::Within { .. }
+            | Command::Mock { .. }
     );
     let code = match execute(command) {
         Ok(code) => code,
@@ -246,6 +254,10 @@ fn execute(command: Command) -> Result<u8, Trouble> {
         Command::Launch { directory } => {
             supervisor::become_command(&directory)?;
             Ok(FAILED)
+        }
+        Command::Within { command } => {
+            supervisor::within(&command)?;
+            Ok(0)
         }
         Command::Mock {
             script,
@@ -346,8 +358,8 @@ fn run(input: &Path, target: Option<&str>) -> Result<u8, Trouble> {
     let (git, definition) = definition(target)?;
     let process = executor::usable(&git, &definition).map_err(Invalid)?;
     let repository = git.directory().to_string_lossy();
-
     let home = home()?;
+    executor::confinable(&git, &home).map_err(Invalid)?;
     let mut store = Store::open(&home)?;
     store.save_snapshot(&definition.snapshot)?;
     let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);

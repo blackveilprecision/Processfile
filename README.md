@@ -2,11 +2,11 @@
 
 **Development Process as Code.** A project describes in `Processfile.yaml` how changes are planned, implemented, checked, reviewed and merged. Processfile takes a task through that process: agents do the work, the project's own commands check it, and a deterministic engine decides what comes next. It says why, and nothing is merged that was not examined.
 
-**Status:** Milestone 1a. The whole process works, from a task to a local merge, but every agent is a *mock* that plays a script. Codex and Claude Code follow in Milestone 1b, so there is no use for it in real projects yet. The [roadmap](https://github.com/blackveilprecision/Processfile/issues/1) shows the progress.
+**Status:** Milestone 1b, in progress. The whole process works, from a task to a local merge, but every agent is still a *mock* that plays a script. Codex and Claude Code come next, so there is no use for it in real projects yet. The [roadmap](https://github.com/blackveilprecision/Processfile/issues/1) shows the progress.
 
 ## Try it
 
-You need macOS or Linux, [Rust](https://rustup.rs) 1.89 or later with a C compiler, and Git 2.38 or later. Only the first build needs the network, for the dependencies.
+You need macOS or Linux, [Rust](https://rustup.rs) 1.89 or later with a C compiler, and Git 2.38 or later. Linux also needs [bubblewrap](https://github.com/containers/bubblewrap) (the package `bubblewrap`), and a system that allows it unprivileged user namespaces. Only the first build needs the network, for the dependencies.
 
 ```sh
 git clone https://github.com/blackveilprecision/Processfile
@@ -80,7 +80,16 @@ sh greet.sh Ada
 
 `status` and `inspect` print JSON with `--json`. The exit code is 0 if the command succeeded or the run completed, 1 after an internal error, 2 if the usage or the configuration is wrong, 10 if the run is paused, 11 if it waits for a person, and 12 if it was stopped.
 
-Runs are kept in `~/.local/state/processfile`, or in `PROCESSFILE_HOME`, and never in your repository. Agents and checks run with your rights: they are separated from your checkout, but not locked in.
+Runs are kept in `~/.local/state/processfile`, or in `PROCESSFILE_HOME`, and never in your repository.
+
+Agents and checks run within rules of the operating system. They can write in their own copy of the repository, in temporary directories, and in the caches of common tools, but not in your checkout or your settings. Known places of keys are hidden, and variables that look like secrets are not passed on. This prevents accidents. It is no protection against hostile code: the network is open, and [some gaps](docs/architecture.md#12-persistence-and-recovery) are known. If the rules cannot be set up, nothing starts.
+
+If a tool has to write elsewhere, add the place to `settings.yaml` in the directory of the runs:
+
+```yaml
+writable:
+  - ~/.cache/our-tool
+```
 
 `diagnostics.jsonl` in the same directory notes which commands and options were used, never their values. Nothing is sent anywhere.
 
@@ -88,5 +97,5 @@ Runs are kept in `~/.local/state/processfile`, or in `PROCESSFILE_HOME`, and nev
 
 - [Vision](docs/vision.md): the purpose and the goals
 - [Architecture](docs/architecture.md): how it behaves, and what is guaranteed
-- [Milestone 1a](docs/milestones/1a-mock-workflow.md): what this version covers
+- [Milestone 1a](docs/milestones/1a-mock-workflow.md) and [1b](docs/milestones/1b-real-agents.md): what works, and what comes next
 - [AGENTS.md](AGENTS.md): how to work on this repository. `sh scripts/check.sh` runs everything that has to pass

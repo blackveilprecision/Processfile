@@ -403,6 +403,10 @@ impl Snapshot {
                 Blocking::Critical => Severity::Critical,
             },
             approval_policy: Digest::of(&config.approval),
+            real_runtime: config.roles.all().iter().any(|(_, role)| {
+                let runtime = config.runtimes.get(&role.runtime);
+                runtime.is_none_or(|runtime| runtime.kind != RuntimeKind::Mock)
+            }),
             limits: model::Limits {
                 plan_corrections: limits.plan_corrections,
                 reconciliations: limits.reconciliations,

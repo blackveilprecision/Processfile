@@ -2,12 +2,13 @@
 
 #[path = "common/cli.rs"]
 mod cli;
-use cli::Project;
+use cli::{ASK, Project};
 use serde_json::{Map, Value, json};
 use std::fs;
 
 const GOOD: &str = "Hello, everyone\n";
 const BAD: &str = "Goodbye\n";
+const GREETING: &str = "messages/greeting.txt";
 
 // What the agents do. A script is JSON, which is YAML as well.
 
@@ -489,7 +490,7 @@ fn uncommitted_files_are_a_part_of_the_candidate() {
     });
     assert_eq!(output["files"], expected);
     let told: Value = serde_json::from_str(&project.read("../told")).unwrap();
-    assert_eq!(told, expected);
+    assert_eq!(told, json!([{ "attempt": 3, "files": expected }]));
     // How long the engine took is recorded for every stage that has a workspace.
     assert!(output["timings"]["candidate"].is_u64(), "{output}");
     for stage in ["Plan", "Implement", "Test", "Review", "PreMerge"] {
@@ -694,8 +695,8 @@ fn refutation_needs_evidence_that_can_be_followed() {
         .map(|(id, (evidence, ..))| (&**id, "Refuted", evidence.clone()));
     let refuted = answers(&refuted.collect::<Vec<_>>())[0]["return"].to_string();
     let replace = format!(
-        "sed -e s#@BRANCH#processfile/$PROCESSFILE_RUN# -e s/@HEAD/$(git rev-parse HEAD)/ -e s/@OTHER/$(git commit-tree -m x HEAD^{{tree}})/ \
-         -e s/@ARTIFACT/$(ls \"$PROCESSFILE_HOME/artifacts\" | head -1 | cut -d. -f1)/ \
+        "{ASK}\nsed -e s#@BRANCH#processfile/$PROCESSFILE_RUN# -e s/@HEAD/$(git rev-parse HEAD)/ -e s/@OTHER/$(git commit-tree -m x HEAD^{{tree}})/ \
+         -e s/@ARTIFACT/$(cat \"$PROCESSFILE_HOME/../artifact\")/ \
          > \"$OUTPUT\" <<'END'\n{refuted}\nEND"
     );
     let unsettled = ids
@@ -715,6 +716,7 @@ fn refutation_needs_evidence_that_can_be_followed() {
         .then("challenge", &[json!([{ "run": replace }])])
         .then("arbitrate", &[arbitrate(&rulings.collect::<Vec<_>>())]);
     let project = script.project();
+    project.when_asked("ls '../the state/artifacts' | head -1 | cut -d. -f1 > ../artifact");
     project.write("messages/old.txt", "Hi\n");
     project.commit("An old message");
     let run = project.run(0);
@@ -838,33 +840,100 @@ fn malformed_and_incomplete_answers_pause_the_run() {
     });
 }
 
+/// Reviewer, challenger and arbiter may build something to reproduce a problem. It is kept, and nobody else finds it.
 #[test]
-fn only_the_arbiter_may_change_files_and_the_candidate_never_changes() {
+fn whoever_examines_a_candidate_may_change_files_and_the_candidate_never_changes() {
     let changing = |turn: Value| {
-        let mut actions = write(&[("messages/greeting.txt", "Tried\n"), ("proof.txt", "x\n")]);
+        let mut actions = vec![json!({ "run": "test ! -e proof.txt && git diff --quiet HEAD" })];
+        actions.extend(write(&[(GREETING, "Tried\n"), ("proof.txt", "x\n")]));
         actions.extend(turn.as_array().unwrap().clone());
         Value::Array(actions)
     };
     let raised = review(json!([finding("It is rude", Value::Null)]), json!({}));
     let ruled = arbitrate(&[("1", ruling("Refuted", "Proceed"))]);
+    let challenged = answers(&[("1", "Uncertain", file())]);
     let script = Script::new()
+        .then("check_plan", &[changing(accept()), accept()])
         .then("implement", &[greet(GOOD)])
-        .then("review", &[changing(raised.clone()), raised])
-        .then("challenge", &[answers(&[("1", "Uncertain", file())])])
+        .then("review", &[changing(raised)])
+        .then("challenge", &[changing(challenged)])
         .then("arbitrate", &[changing(ruled)]);
     let project = script.project();
     let run = project.run(0);
+    // Whoever examines a plan has nothing to try out.
     let expected =
-        "Plan CheckPlan Implement Test Review! Review Challenge Arbitrate PreMerge Merge";
+        "Plan CheckPlan! CheckPlan Implement Test Review Challenge Arbitrate PreMerge Merge";
     assert_stages(&project, &run, expected);
-    assert!(failures(&project, &run).contains("the reviewer must not change the workspace"));
-    for (stage, name) in [("Review", "5-reviewer"), ("Arbitrate", "8-arbiter")] {
+    assert!(failures(&project, &run).contains("the plan_checker must not change the workspace"));
+    for (stage, name) in [
+        ("CheckPlan", "2-plan_checker"),
+        ("Review", "6-reviewer"),
+        ("Challenge", "7-challenger"),
+        ("Arbitrate", "8-arbiter"),
+    ] {
         let kept = outputs(&project, &run, stage)[0]["kept"][name].clone();
         let file = format!("{}:proof.txt", kept.as_str().unwrap());
         assert_eq!(project.clone(&["show", &file]), "x");
     }
-    assert_eq!(project.read("messages/greeting.txt"), GOOD);
+    assert_eq!(project.read(GREETING), GOOD);
     assert!(!project.path("proof.txt").exists());
+}
+
+/// A file that nobody has expected is still there when a later implementer, who does not know about it, repairs something
+/// else. The reviewer sees only the last candidate.
+#[test]
+fn unexpected_file_of_an_earlier_attempt_is_shown_to_the_next_reviewer() {
+    let debug = "messages/debug.txt";
+    let work = |files: &[(&str, &str)]| {
+        let mut work = write(files);
+        work.push(json!({ "return": { "summary": "Done.", "files": [GREETING] } }));
+        Value::Array(work)
+    };
+    let examine = |answer: Value, n: u32| {
+        let tell = format!("cp \"$PROCESSFILE_FILES\" \"$PROCESSFILE_HOME/../told-{n}\"");
+        let mut turn = vec![json!({ "run": tell })];
+        turn.extend(answer.as_array().unwrap().clone());
+        Value::Array(turn)
+    };
+    let raised = review(json!([finding("It is rude", Value::Null)]), json!({}));
+    let script = Script::new()
+        .then(
+            "implement",
+            &[
+                work(&[(GREETING, BAD), (debug, "x\n")]),
+                work(&[(GREETING, "Hello, fool\n")]),
+                work(&[(GREETING, GOOD)]),
+            ],
+        )
+        // One that is not complete is no review.
+        .then(
+            "review",
+            &[
+                json!([{ "exit": 1 }]),
+                examine(raised, 1),
+                examine(review(json!([]), fixed()), 2),
+            ],
+        )
+        .then("challenge", &[answers(&[("1", "Confirmed", file())])]);
+    let project = script.project();
+    let run = project.run(0);
+    let expected = "Plan CheckPlan Implement Test Implement Test Review! Review Challenge \
+                    Implement Test Review PreMerge Merge";
+    assert_stages(&project, &run, expected);
+    let told = |n: u32| -> Vec<(u64, Value)> {
+        let told: Value = serde_json::from_str(&project.read(&format!("../told-{n}"))).unwrap();
+        let told = told.as_array().unwrap().iter();
+        told.map(|one| {
+            (
+                one["attempt"].as_u64().unwrap(),
+                one["files"]["unexpected"].clone(),
+            )
+        })
+        .collect()
+    };
+    assert_eq!(told(1), [(3, json!([debug])), (5, json!([]))]);
+    // What an earlier review has seen is not shown again.
+    assert_eq!(told(2), [(10, json!([]))]);
 }
 
 // Arbitration and people
@@ -1412,7 +1481,14 @@ fn authorization_flag_survives_the_attempt_that_raised_it() {
     let unknown = complete.replacen('{', "{\"flags\":[\"Risky\"],", 1);
     let cases = [
         ("review", and(flagged(pass()), json!({ "exit": 3 })), true),
-        ("review", and(flagged(pass()), write), true),
+        (
+            "review",
+            and(
+                and(flagged(pass()), write),
+                json!({ "commit": "Something else" }),
+            ),
+            true,
+        ),
         ("review", wrong, true),
         (
             "implement",

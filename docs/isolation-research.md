@@ -286,6 +286,8 @@ A failed Git command, or a nested repository outside of ignored output, makes th
 - Agents can write to all temporary directories, and so disturb other programs that keep files there.
 - Seatbelt is deprecated, and `sandbox_check` is not a public interface. There are unconfirmed reports about strict rules on macOS 27, which we did not test.
 - Checks that start containers do not work on Linux within the boundary.
+- On Linux, a protected setting can be created if it does not exist yet, and one that is a symbolic link can be replaced (§4).
+- On macOS, a process that leaves its parent and its group between two looks, 0.2 s apart, is not ended. It stays confined.
 - Caches are shared. One that is keyed wrongly can still mislead a check. Conan documents that its cache is not safe for concurrent use.
 - In a repository with filters, an agent's own Git would show changes that are none. This is a further reason to refuse them.
 - Memory and processors are not limited. On Linux, systemd could do it later.

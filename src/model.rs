@@ -109,6 +109,8 @@ pub struct Process {
     pub environment: Digest,
     pub blocking_severity: Severity,
     pub approval_policy: Digest,
+    /// Some role is played by a real agent, not only by the mock.
+    pub real_runtime: bool,
     pub limits: Limits,
 }
 

@@ -13,6 +13,10 @@ pub const AUTOMATIC: &str = include_str!("../../examples/greeting/automatic.yaml
 pub const RUN: [&str; 3] = ["run", "--input", "../task.md"];
 pub const APPROVAL: &str = include_str!("../../examples/greeting/approval.yaml");
 
+/// A command for a stage, which waits until what `Project::when_asked` was told is done.
+pub const ASK: &str = "asked=\"$PROCESSFILE_HOME/../asked\"; touch \"$asked\"; \
+                       for n in $(seq 400); do [ -e \"$asked\" ] || break; sleep 0.05; done; [ ! -e \"$asked\" ]";
+
 /// Fails if it does not happen soon.
 pub fn until(what: &str, mut happened: impl FnMut() -> bool) {
     let begin = Instant::now();
@@ -202,6 +206,24 @@ impl Project {
         let result = self.cli(&[&["decide", run], options, &["--for", point]].concat());
         assert_eq!(result.code, code, "{}", result.text);
         result.text
+    }
+
+    /// Lets a stage have this done in the project of the user, by running `ASK`. It cannot do that itself.
+    pub fn when_asked(&self, how: &str) {
+        let [place, asked] = ["", "../asked"].map(|path| self.path(path));
+        let how = how.to_string();
+        std::thread::spawn(move || {
+            while place.exists() {
+                if asked.exists() {
+                    let mut shell = command("sh");
+                    let done = shell.args(["-ec", &how]).current_dir(&place).status();
+                    if done.is_ok_and(|status| status.success()) {
+                        let _ = fs::remove_file(&asked);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
     }
 
     /// What the engine's clone says.

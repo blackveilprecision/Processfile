@@ -31,7 +31,7 @@ pub enum Input {
 
 /// The version of the decision rules. Raise it with every change that could make recorded events lead to other decisions,
 /// so that a run is only replayed by the rules that it was decided by.
-pub const RULES: u32 = 9;
+pub const RULES: u32 = 10;
 
 pub type Inputs = BTreeMap<Input, Digest>;
 
@@ -585,6 +585,8 @@ pub struct Run {
     id: String,
     task: Digest,
     process: Process,
+    /// This process or an earlier one of the run has a role for a real agent. It stays so, whatever became of the attempts.
+    real_runtime: bool,
     status: Status,
     candidate: Option<Candidate>,
     evidence: Vec<Evidence>,
@@ -625,6 +627,7 @@ impl Run {
         let mut run = Run {
             id: id.into(),
             task: Digest::of(task),
+            real_runtime: process.real_runtime,
             process,
             status: Status::Running,
             candidate: None,
@@ -871,6 +874,7 @@ impl Run {
             } => {
                 self.expect(&evidence, |evidence| Next::Refresh { evidence })?;
                 self.process = *process;
+                self.real_runtime |= self.process.real_runtime;
                 for tracked in self.findings.values_mut() {
                     tracked.weigh_again(self.process.blocking_severity);
                 }
@@ -2018,6 +2022,9 @@ impl Run {
         }));
         if !self.process.checks.values().any(|check| check.required) {
             reasons.insert(ApprovalReason::NoRequiredChecks);
+        }
+        if self.real_runtime {
+            reasons.insert(ApprovalReason::RealRuntime);
         }
         let plan = Subject::Plan(self.plan_digest());
         if self

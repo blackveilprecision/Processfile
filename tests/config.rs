@@ -10,7 +10,11 @@ use std::fs;
 use std::process::{Command, Output};
 
 fn valid() -> Files {
-    files(&Limits::default(), false, "Review.")
+    let files = files(&Limits::default(), false, "Review.");
+    let text = definition(&files)
+        .replace("type: mock, script: a.yaml", "type: codex")
+        .replace("type: mock, script: b.yaml", "type: claude-code");
+    files.with("Processfile.yaml", &text)
 }
 
 fn definition(files: &Files) -> String {
@@ -36,6 +40,19 @@ fn valid_definition_becomes_a_process() {
     assert_eq!(process.blocking_severity, Severity::High);
     assert_eq!(process.checks.len(), 3);
     assert_eq!(process.snapshot, snapshot.id());
+    // One real agent is enough, in whatever role, for a person to be asked.
+    let text = definition(&valid());
+    for (a, b, real) in [
+        ("codex", "claude-code", true),
+        ("codex", "mock, script: plan.md", true),
+        ("mock, script: plan.md", "claude-code", true),
+        ("mock, script: plan.md", "mock, script: plan.md", false),
+    ] {
+        let text = text.replace("codex", a).replace("claude-code", b);
+        let snapshot = Snapshot::resolve(&valid().with("Processfile.yaml", &text)).unwrap();
+        let process = snapshot.process("base", environment()).unwrap();
+        assert_eq!(process.real_runtime, real, "{a} {b}");
+    }
     // Prompts and trusted files are kept. A shared file belongs to the candidate.
     let files: Vec<_> = snapshot.files().keys().collect();
     assert_eq!(

@@ -153,6 +153,9 @@ fn explain(reason: &ApprovalReason) -> String {
         ApprovalReason::LastingConsequences => {
             "a provisional decision of the plan has lasting consequences".into()
         }
+        ApprovalReason::RealRuntime => {
+            "real agents took part, whose work a person has to approve for now".into()
+        }
         ApprovalReason::NoRequiredChecks => {
             "NO REQUIRED CHECK has validated the candidate, which the process allows".into()
         }

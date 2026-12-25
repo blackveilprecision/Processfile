@@ -8,20 +8,24 @@
 //! - `child` is created by the one supervisor that may start the command, or by an engine that rules out that one still
 //!   does. It then says which process group the command has.
 //! - `stop` asks the supervisor to end the command.
+//! - `within` says how far the command came: that its boundary (§6) stands, and then how it ended. The process that writes it
+//!   is inside, where the file cannot be opened, and has it as its input.
 //! - `exit.json` is written last, when nothing of the command is left.
 
 use crate::artifact::{Ending, Execution, Log};
+use crate::boundary::{self, Boundary};
 use crate::fault;
 use crate::git::{Failure, without_redirections};
 use crate::model::Digest;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::fs::{self, File, TryLockError};
 use std::io::{self, ErrorKind, Read, Write};
+use std::os::fd::AsFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -30,12 +34,16 @@ use std::time::{Duration, Instant};
 pub const COMMAND: &str = "__supervise";
 /// The hidden command that becomes the supervised one.
 pub const LAUNCH: &str = "__launch";
+/// The hidden command that starts the supervised one within its boundary.
+pub const WITHIN: &str = "__within";
 
 /// How much of a log is kept from its beginning, and as much again from its end.
 const LOG_PART: usize = 4 * 1024 * 1024;
 const TICK: Duration = Duration::from_millis(50);
 /// How often to ask whether the outcome is still wanted.
 const QUESTION: Duration = Duration::from_millis(250);
+/// How often to look for new processes of the command, where the kernel does not keep them together.
+const LOOK: Duration = Duration::from_millis(200);
 /// How long to wait for processes that were killed, or that nobody can identify.
 const PATIENCE: Duration = Duration::from_secs(5);
 
@@ -49,6 +57,31 @@ pub struct Request {
     pub directory: PathBuf,
     pub environment: BTreeMap<String, String>,
     pub seconds: u32,
+    /// What sets up the boundary. Without it, nothing starts.
+    #[serde(default)]
+    pub boundary: Vec<String>,
+    /// Variables that the command does not get.
+    #[serde(default)]
+    pub withheld: BTreeSet<String>,
+}
+
+impl Request {
+    pub fn confine(&mut self, boundary: Boundary) {
+        self.boundary = boundary.prefix;
+        self.withheld = boundary.withheld;
+        self.environment.extend(boundary.environment);
+    }
+}
+
+/// How far a command came.
+#[derive(Debug, Serialize, Deserialize)]
+enum Within {
+    /// The boundary stands. Nothing is known about the command yet.
+    Began,
+    /// There is no such command, or no boundary.
+    NotStarted(String),
+    /// Its exit code, unless a signal ended it.
+    Ended(Option<i32>),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -302,26 +335,13 @@ pub fn supervise(directory: &Path) -> Result<(), Failure> {
     write_whole(&directory.join("exit.json"), &exit)
 }
 
-/// These would have a build put its output somewhere else than into the workspace. There, a check could find what was built
-/// from something else, and two runs would share it.
-const OUTPUT_DIRECTORIES: [&str; 8] = [
-    "CARGO_BUILD_BUILD_DIR",
-    "CARGO_BUILD_TARGET_DIR",
-    "CARGO_TARGET_DIR",
-    "CABAL_BUILDDIR",
-    "DUNE_BUILD_DIR",
-    "MIX_BUILD_PATH",
-    "MIX_BUILD_ROOT",
-    "SWIFTPM_BUILD_DIR",
-];
-
 type Logs = [(Arc<Mutex<Capture>>, mpsc::Receiver<()>); 2];
 
 /// Starts the command. It does not begin before it is recorded which process group it has, so no crash can leave a command
 /// behind that nobody can find.
 fn launch(directory: &Path, request: &Request, mut claim: File) -> Result<(Child, Logs), Failure> {
     let mut command = Command::new(std::env::current_exe()?);
-    for name in OUTPUT_DIRECTORIES {
+    for name in &request.withheld {
         command.env_remove(name);
     }
     let mut child = without_redirections(&mut command)
@@ -354,7 +374,8 @@ fn launch(directory: &Path, request: &Request, mut claim: File) -> Result<(Child
     Ok((child, logs))
 }
 
-/// The process that becomes the command, as soon as its supervisor says so. If that is gone, nothing happens.
+/// The process that becomes the boundary with the command, as soon as its supervisor says so. If that is gone, nothing
+/// happens.
 pub fn become_command(directory: &Path) -> Result<(), Failure> {
     let mut go = Vec::new();
     io::stdin().read_to_end(&mut go)?;
@@ -362,11 +383,40 @@ pub fn become_command(directory: &Path) -> Result<(), Failure> {
         return Ok(());
     }
     let request: Request = serde_json::from_slice(&fs::read(directory.join("request.json"))?)?;
-    let error = Command::new(&request.program)
+    let [program, rules @ ..] = &request.boundary[..] else {
+        return Err("there is no boundary".into());
+    };
+    let record = File::create(directory.join("within"))?;
+    let error = Command::new(program)
+        .args(rules)
+        .arg(std::env::current_exe()?)
+        .args([WITHIN, "--"])
+        .arg(&request.program)
         .args(&request.arguments)
-        .stdin(Stdio::null())
+        .stdin(record.try_clone()?)
         .exec();
-    write_whole(&directory.join("not-started.json"), &error.to_string())
+    let reason = boundary::unavailable(&error.to_string());
+    note(&record, &Within::NotStarted(reason))
+}
+
+/// The process within the boundary that runs the command, and notes what came of it. It is asked about the exit code and not
+/// the boundary, because that one may hide which signal ended the command, or that it has failed itself.
+pub fn within(command: &[String]) -> Result<(), Failure> {
+    let record = File::from(io::stdin().as_fd().try_clone_to_owned()?);
+    note(&record, &Within::Began)?;
+    let [program, arguments @ ..] = command else {
+        return Err("no command".into());
+    };
+    let mut command = Command::new(program);
+    let ended = match command.args(arguments).stdin(Stdio::null()).status() {
+        Ok(status) => Within::Ended(status.code()),
+        Err(e) => Within::NotStarted(format!("{program}: {e}")),
+    };
+    note(&record, &ended)
+}
+
+fn note(mut record: &File, within: &Within) -> Result<(), Failure> {
+    Ok(record.write_all((serde_json::to_string(within)? + "\n").as_bytes())?)
 }
 
 fn watch(
@@ -378,43 +428,64 @@ fn watch(
     let begin = Instant::now();
     let limit = Duration::from_secs(request.seconds.into());
     let group = child.id();
-    let (status, ending): (ExitStatus, _) = loop {
-        if let Some(status) = child.try_wait()? {
-            break (status, Ending::Exited);
+    let (mut family, mut looked) = (Family::of(group), begin);
+    let ending = loop {
+        if child.try_wait()?.is_some() {
+            break Ending::Exited;
         }
         let ending = if directory.join("stop").exists() {
             Ending::Cancelled
         } else if begin.elapsed() >= limit {
             Ending::TimedOut
         } else {
+            if looked.elapsed() > LOOK {
+                // One look that fails is made up for by the next. The last one counts.
+                let _ = family.look();
+                looked = Instant::now();
+            }
             thread::sleep(pace(begin));
             continue;
         };
+        // As long as the processes have their parents, they show whose they are.
+        family.look()?;
         signal(group, "KILL")?;
-        break (child.wait()?, ending);
+        child.wait()?;
+        break ending;
     };
     // Nothing that it left behind may write into the workspace any more. Until that is shown, it has not ended.
-    // shortcut: processes that left the group are not found; use the platform's own containment when real agents run.
+    family.stop()?;
     stop(group)?;
     let milliseconds = begin.elapsed().as_millis() as u64;
-    if let Ok(reason) = fs::read(directory.join("not-started.json")) {
-        let reason: String = serde_json::from_slice(&reason)?;
-        let reason = format!("{}: {reason}", request.program.display());
-        return Ok(Exit::NotStarted(reason));
-    }
+    let record = fs::read_to_string(directory.join("within")).unwrap_or_default();
+    let mut notes = record.lines().rev();
+    let [stdout, stderr] = finish(logs)?;
+    let code = match notes.find_map(|note| serde_json::from_str(note).ok()) {
+        Some(Within::NotStarted(reason)) => return Ok(Exit::NotStarted(reason)),
+        Some(Within::Ended(code)) if ending == Ending::Exited => code,
+        None if ending == Ending::Exited => {
+            let said = fs::read(directory.join("stderr"))?;
+            let reason = boundary::unavailable(&String::from_utf8_lossy(&said));
+            return Ok(Exit::NotStarted(reason));
+        }
+        _ => None,
+    };
+    Ok(Exit::Ended {
+        code,
+        ending,
+        milliseconds,
+        stdout,
+        stderr,
+    })
+}
+
+fn finish(logs: Logs) -> Result<[Captured; 2], Failure> {
     let deadline = Instant::now() + PATIENCE / 2;
     let [stdout, stderr] = logs.map(|(log, end)| {
         let left = deadline.saturating_duration_since(Instant::now());
         let open = end.recv_timeout(left) == Err(mpsc::RecvTimeoutError::Timeout);
         log.lock().map_err(|_| "a log failed")?.finish(open)
     });
-    Ok(Exit::Ended {
-        code: status.code(),
-        ending,
-        milliseconds,
-        stdout: stdout?,
-        stderr: stderr?,
-    })
+    Ok([stdout?, stderr?])
 }
 
 /// A log on its way to a file. Its beginning is written at once, and its end is kept until nothing more comes.
@@ -501,6 +572,115 @@ fn stop(group: u32) -> Result<(), Failure> {
     Ok(())
 }
 
+/// All processes of a command that were seen, also those that have left its group. Claude Code, for example, starts every
+/// command of an agent in a group of its own.
+///
+/// On Linux there is nothing to look for: the boundary has its own processes, and the first of them is in the group of the
+/// command. It only ends when the kernel has ended all others.
+///
+/// shortcut: a process that leaves its group and its parent between two looks is not found; if that happens in practice,
+/// mark the processes of a run through the rules of the boundary (`docs/isolation-research.md`, §6).
+struct Family {
+    /// With the time when each was started, because a number can be used again.
+    members: BTreeMap<u32, String>,
+    /// Those that a member has begun.
+    groups: BTreeSet<u32>,
+    first: u32,
+}
+
+struct Seen {
+    process: u32,
+    parent: u32,
+    group: u32,
+    ended: bool,
+    started: String,
+}
+
+impl Family {
+    fn of(first: u32) -> Self {
+        Family {
+            members: BTreeMap::new(),
+            groups: BTreeSet::from([first]),
+            first,
+        }
+    }
+
+    /// Finds out who belongs to it now, and says who of them still lives.
+    fn look(&mut self) -> Result<Vec<u32>, Failure> {
+        if !cfg!(target_os = "macos") {
+            return Ok(Vec::new());
+        }
+        let output = Command::new("ps")
+            .args(["-A", "-o", "pid=,ppid=,pgid=,stat=,lstart="])
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .output()?;
+        if !output.status.success() {
+            return Err(NO_PS.into());
+        }
+        let read = |line: &str| {
+            let mut fields = line.split_whitespace();
+            let mut number = || fields.next()?.parse::<u32>().ok();
+            let (process, parent, group) = (number()?, number()?, number()?);
+            Some(Seen {
+                process,
+                parent,
+                group,
+                ended: fields.next()?.starts_with('Z'),
+                started: fields.collect::<Vec<_>>().join(" "),
+            })
+        };
+        let output = String::from_utf8_lossy(&output.stdout);
+        let all: Vec<_> = output.lines().filter_map(read).collect();
+        // A number is not given to a new group as long as somebody is in the old one.
+        self.groups
+            .retain(|group| all.iter().any(|seen| seen.group == *group));
+        let mut members = BTreeMap::new();
+        loop {
+            let before = members.len();
+            for seen in &all {
+                let known = self.members.get(&seen.process) == Some(&seen.started)
+                    || self.groups.contains(&seen.group)
+                    || members.contains_key(&seen.parent);
+                if known && members.insert(seen.process, seen.started.clone()).is_none() {
+                    self.groups
+                        .extend((seen.process == seen.group).then_some(seen.group));
+                }
+            }
+            if members.len() == before {
+                break;
+            }
+        }
+        self.members = members;
+        let alive = all.iter().filter(|seen| !seen.ended);
+        let alive = alive.map(|seen| seen.process);
+        Ok(alive
+            .filter(|process| self.members.contains_key(process))
+            .collect())
+    }
+
+    /// Kills all of them, and waits until they are gone.
+    fn stop(&mut self) -> Result<(), Failure> {
+        let begin = Instant::now();
+        loop {
+            let alive = self.look()?;
+            if alive.is_empty() {
+                return Ok(());
+            }
+            if begin.elapsed() > PATIENCE {
+                return Err(Occupied { group: self.first }.into());
+            }
+            let alive = alive.iter().map(|process| process.to_string());
+            Command::new("sh")
+                .args(["-c", "kill -s KILL \"$@\" 2>/dev/null", "sh"])
+                .args(alive)
+                .stdin(Stdio::null())
+                .status()?;
+            thread::sleep(pace(begin));
+        }
+    }
+}
+
 /// Sends a signal to all processes of a group, and says whether any of them still lives. The signal `0` does nothing.
 fn signal(group: u32, signal: &str) -> Result<bool, Failure> {
     let script = "kill -s \"$1\" -- \"-$0\" 2>/dev/null; echo $?; exec ps -A -o pgid=,stat=";
@@ -569,13 +749,14 @@ fn stop_survivors(directory: &Path, ignored: Option<u32>) -> Result<Option<Strin
     if !signal(group, "0")? {
         return Ok(None);
     }
-    if let (Some(then), Some(now)) = (&launched.boot, boot())
-        && *then != now
-    {
+    let now = boot();
+    if launched.boot.is_some() && now.is_some() && launched.boot != now {
         let done = format!("left process group {group} alone, because the computer was restarted");
         return Ok(Some(done));
     }
-    if launched.started.is_some() && launched.started == started(group)? {
+    // If it is not known whether the computer was restarted, the time says nothing: on Linux it begins again with that.
+    let same_start = launched.boot.is_some() && launched.boot == now;
+    if same_start && launched.started.is_some() && launched.started == started(group)? {
         stop(group)?;
         return Ok(Some("stopped processes that were left running".into()));
     }
@@ -639,6 +820,8 @@ mod tests {
             directory: directory.into(),
             environment: BTreeMap::new(),
             seconds: 10,
+            boundary: Vec::new(),
+            withheld: BTreeSet::new(),
         }
     }
 
@@ -679,7 +862,8 @@ mod tests {
         for (started, boot, ignore, expected) in [
             // The very process that was launched.
             (None, boot.clone(), false, "were left running"),
-            (None, None, false, "were left running"),
+            // It is the same, but nobody can tell.
+            (None, None, false, "still has processes"),
             // Another one, although it may be seconds old or have been started at almost the same time.
             (earlier(), boot.clone(), false, "still has processes"),
             (earlier(), None, false, "still has processes"),

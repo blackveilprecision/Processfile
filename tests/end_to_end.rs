@@ -459,8 +459,8 @@ fn build_output_of_earlier_work_never_helps_a_check() {
 #[test]
 fn nothing_is_examined_in_a_workspace_that_cannot_be_restored() {
     // A directory from which nothing can be deleted.
-    let locked = "test -e \"$PROCESSFILE_HOME/again\" || \
-                  { touch \"$PROCESSFILE_HOME/again\"; mkdir d; touch d/f; chmod 500 d; exit 1; }";
+    let locked = "test -e \"$PROCESSFILE_HOME/../again\" || \
+                  { touch \"$PROCESSFILE_HOME/../again\"; mkdir d; touch d/f; chmod 500 d; exit 1; }";
     let project = with_checks(&[
         ("a_locks", locked, false, "1m"),
         ("b_passes", "true", true, "1m"),
@@ -556,8 +556,11 @@ fn incomplete_turns_are_not_accepted() {
             "no answer for `review`",
         ),
         (
-            review(&format!("  - - delete: greet.sh\n    - {good}\n")),
-            "must not change the workspace",
+            implement(
+                "  - - return: { result: { CheckPlan: [] } }",
+                "  - - delete: greet.sh\n    - return: { result: { CheckPlan: [] } }",
+            ),
+            "the plan_checker must not change the workspace",
         ),
         (
             review(&format!(
