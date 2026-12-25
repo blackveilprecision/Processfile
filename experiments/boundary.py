@@ -41,7 +41,7 @@ def environment(env, runtime=None, keep=()):
     return {n: v for n, v in env.items() if n not in out}, out
 
 class Boundary:
-    def __init__(b, home, state, run, checkouts=(), runtime=None, writable=(), hidden=(), env=os.environ):
+    def __init__(b, home, state, run, checkouts=(), runtime=None, writable=(), hidden=(), env=os.environ, keychain=False):
         b.H = H = real(home); b.S = real(state); b.run = [real(r) for r in run]; j = lambda n: os.path.join(H, n)
         checkouts = [real(c) for c in checkouts]
         for bad in checkouts + [b.S]:
@@ -51,8 +51,10 @@ class Boundary:
         if runtime:
             variable, default, settings = CLI[runtime]; own = env.get(variable) or j(default)
             b.tools.add(own); fixed += [os.path.join(own, s) for s in settings.split()]
-            # On macOS a program that renews its login in the keychain writes this file itself. Without it, the new login is lost.
-            if runtime == "claude": b.files = [j(".claude.json")] + [real(j("Library/Keychains/login.keychain-db"))] * (sys.platform == "darwin")
+            if runtime == "claude": b.files = [j(".claude.json")]
+            # Only for experiments, and only if asked for: the design gives no agent write access to the login keychain. On macOS a
+            # program that renews its login there writes this file itself.
+            if runtime == "claude" and keychain and sys.platform == "darwin": b.files.append(real(j("Library/Keychains/login.keychain-db")))
         b.tools = sorted({real(t) for t in b.tools} | {real(w) for w in writable})
         fixed += [p for p in env.get("PATH", "").split(":") if p.startswith("/")]
         # A link and what it leads to are both protected.
@@ -104,7 +106,7 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser()
     for n in ("--home", "--state"): p.add_argument(n, required=True)
     for n in ("--run", "--checkout", "--writable", "--hidden", "--keep"): p.add_argument(n, action="append", default=[])
-    p.add_argument("--runtime"); p.add_argument("--show", action="store_true"); p.add_argument("command", nargs="*"); a = p.parse_args()
-    prefix = Boundary(a.home, a.state, a.run, a.checkout, a.runtime, a.writable, a.hidden).prefix(os.environ.get("MARK", "none"))
+    p.add_argument("--runtime"); p.add_argument("--show", action="store_true"); p.add_argument("--keychain", action="store_true", help="let claude write the login keychain, for experiments"); p.add_argument("command", nargs="*"); a = p.parse_args()
+    prefix = Boundary(a.home, a.state, a.run, a.checkout, a.runtime, a.writable, a.hidden, keychain=a.keychain).prefix(os.environ.get("MARK", "none"))
     if a.show: print(json.dumps(prefix)); sys.exit()
     env, _ = environment(dict(os.environ), a.runtime, a.keep); os.execvpe(prefix[0], prefix + a.command, env)

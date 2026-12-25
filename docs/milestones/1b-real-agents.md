@@ -15,7 +15,7 @@ Each is reviewed separately. No product code before the review of 1b.1, except t
 | Increment | Contents |
 |---|---|
 | **1b.1** Isolation research | a: existing tools. b: experiments without a model. c: a few real turns, once the owner has agreed to the usage. d: the design, its limits and the plan. [Results](../isolation-research.md) |
-| **1b.2** Trusted Local | The approved design: workspaces, commits by the engine, protection of what is not the agent's, the end of all processes, machine settings, mandatory approval. Shown with the mock |
+| **1b.2** Trusted Local | The approved design, shown with the mock. a: clones, commits by the engine, retention. b: the boundary, machine settings, the end of all processes, compiler caches. c: mandatory approval, all scenarios again |
 | **1b.3** Adapters | Start, resume, structured output, research, usage and cost where reported, limits. An unrecognized failure pauses the run. `doctor` (CLI versions, login, capabilities, missing permissions). Selected resources. Fake CLIs that replay output |
 | **1b.4** Prompts | Prompts and evidence for the six roles, with an optional request for feedback. A reviewer accounts for each reported loss (§11), alone or in groups, as intentional, equivalently preserved, defective or uncertain. The accounts are recorded and decide nothing. `init` never overwrites a file |
 | **1b.5** Recovery | Interrupted turns continue. `resume --wait` waits for a known reset time without holding the run. `test` runs manual checks, which are no evidence. Diagnostics |

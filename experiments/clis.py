@@ -65,9 +65,9 @@ def loading(cli):
 def variables(cli):
     w = World("shell-" + cli); trap = "alias ls='echo ALIAS'\nalias rm='rm -i'\nexport FROM_PROFILE=1\n"; [write(f"{w.H}/{f}", trap) for f in (".bashrc", ".zshrc", ".bash_profile", ".zprofile")]; out = []
     steps = [shell(cli, "ls /"), shell(cli, "touch z; rm z < /dev/null; [ -e z ] && echo STILL THERE || echo removed"), shell(cli, "env | cut -d= -f1 | sort | tr '\\n' ' '")]
-    planted = {"GITHUB_TOKEN": "dummy", "MY_API_KEY": "dummy", "DATABASE_URL": "postgres://u:dummy@h/d", "KEYBOARD": "us"}
-    for n, extra in {"everything passed on": planted, "zsh": {**planted, "SHELL": shutil.which("zsh") or "/bin/zsh"}, "bash": {**planted, "SHELL": "/bin/bash"}, "without secrets": environment(planted)[0], "the CLI's own filter": {**planted, "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": "1"}}.items():
-        with FakeModel(steps) as m: code, *_ = w.call(m, cli, extra=extra); got = m.results(); t = [told(got[i][0]) if i in got else "?" for i in range(3)]; out.append(f"{n}: exit {code}, " + (f"NO RESULT {t[2][:200]}" if "HOME" not in t[2] else "") + f"ls {'ALIAS' if 'ALIAS' in t[0] else 'plain'}, rm {'ASKS' if 'STILL' in t[1] else 'plain'}, sees {[v for v in ('FROM_PROFILE', 'GITHUB_TOKEN', 'MY_API_KEY', 'DATABASE_URL', 'KEYBOARD', 'ANTHROPIC_API_KEY', 'FAKE_KEY') if re.search(rf'(^|\s){v}(\s|$)', t[2])]}")
+    planted = {"GITHUB_TOKEN": "dummy", "MY_API_KEY": "dummy", "DATABASE_URL": "postgres://u:dummy@h/d", "KEYBOARD": "us", "CLAUDE_CODE_OAUTH_TOKEN": "dummy"}
+    for n, extra in {"everything passed on": planted, "zsh": {**planted, "SHELL": shutil.which("zsh") or "/bin/zsh"}, "bash": {**planted, "SHELL": "/bin/bash"}, "without secrets": environment(planted, cli)[0], "the CLI's own filter": {**planted, "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": "1"}}.items():
+        with FakeModel(steps) as m: code, *_ = w.call(m, cli, extra=extra); got = m.results(); t = [told(got[i][0]) if i in got else "?" for i in range(3)]; out.append(f"{n}: exit {code}, " + (f"NO RESULT {t[2][:200]}" if "HOME" not in t[2] else "") + f"ls {'ALIAS' if 'ALIAS' in t[0] else 'plain'}, rm {'ASKS' if 'STILL' in t[1] else 'plain'}, sees {[v for v in ('FROM_PROFILE', 'GITHUB_TOKEN', 'MY_API_KEY', 'DATABASE_URL', 'KEYBOARD', 'CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY', 'FAKE_KEY') if re.search(rf'(^|\s){v}(\s|$)', t[2])]}")
     return out
 
 def interruption(cli):

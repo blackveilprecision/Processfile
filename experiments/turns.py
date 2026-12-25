@@ -2,7 +2,8 @@
 """turns.py <directory> <allowance> <turn>...: real turns of the installed CLIs, with their login, within the boundary.
 
 This uses the subscription. No other script does. Every start of a CLI counts as a turn, also a failed one, and is written down
-before it starts; beyond the allowance nothing starts. Turns joined with `+` run at the same time."""
+before it starts; beyond the allowance nothing starts. Turns joined with `+` run at the same time. The end shows starts, turns in which
+a model answered, and completed turns. A cost that a CLI reports is its estimate, not what was paid."""
 import fcntl, json, os, re, signal, subprocess, sys, threading, time, uuid
 from boundary import Boundary, environment
 MAC = sys.platform == "darwin"; HERE = os.path.dirname(os.path.abspath(__file__)); H = os.path.expanduser("~")
@@ -83,19 +84,23 @@ def turn(spec):
         except ValueError: r["not json"] = r.get("not json", 0) + 1; continue
         k = o.get("type", "?") + ("/" + str(o["subtype"]) if o.get("subtype") else "") + ("/" + o["item"]["type"] if "item" in o else ""); r["events"][k] = r["events"].get(k, 0) + 1
         if k == "system/init": r |= {"key from": o.get("apiKeySource"), "web tools": [x for x in o.get("tools", []) if "Web" in x], "loaded": {n: len(o.get(n) or []) for n in ("mcp_servers", "skills", "plugins", "agents")}, "version": o.get("claude_code_version")}
+        if o.get("type") == "assistant" and o["message"].get("model") != "<synthetic>" or k.startswith("item.") and o["item"]["type"] != "error": r["answered"] = True
         if o.get("type") == "assistant":
             for x in o["message"]["content"]:
                 if x.get("type") == "tool_use": r["tools"][x["name"]] = r["tools"].get(x["name"], 0) + 1
-        if o.get("type") == "result": r |= {"same session": o.get("session_id") == (old["session"] if old else session), "is_error": o.get("is_error"), "answer": o.get("structured_output") or o.get("result"), "usage": {n: v for n, v in (o.get("usage") or {}).items() if isinstance(v, int)}, "cost": o.get("total_cost_usd"), "server tools": (o.get("usage") or {}).get("server_tool_use")}
+        if o.get("type") == "result": r |= {"same session": o.get("session_id") == (old["session"] if old else session), "is_error": o.get("is_error"), "answer": o.get("structured_output") or o.get("result"), "usage": {n: v for n, v in (o.get("usage") or {}).items() if isinstance(v, int)}, "estimated cost of the session": o.get("total_cost_usd"), "server tools": (o.get("usage") or {}).get("server_tool_use")}
         if o.get("type") == "rate_limit_event": r["limit event"] = sorted(o.get("rate_limit_info", {}))
         if k == "thread.started": r["session"] = o["thread_id"]; r["same session"] = old is None or o["thread_id"] == old["session"]
         if k == "turn.completed": r["usage"] = o.get("usage")
         if k in ("error", "turn.failed"): r.setdefault("errors", []).append(str(o.get("message") or o.get("error"))[:300])
         if k.startswith("item.completed"): r["tools"][o["item"]["type"]] = r["tools"].get(o["item"]["type"], 0) + 1
+    # As far as the output shows it. An answer of the model is proof of a turn, and only a turn that ended by itself is completed.
+    r["model turn"] = bool(r.get("answered")); r["completed"] = r["model turn"] and code == 0 and not r.get("is_error") and any(k in r["events"] for k in ("result/success", "turn.completed"))
     if old and cli == "claude": r["session"] = old["session"]
     if os.path.exists(box_out + "/last") and cli == "codex": last = open(box_out + "/last").read(); r["answer"] = json.loads(last) if last.startswith("{") else last
     r["stderr"] = open(out + "/err").read()[-300:]; r["written outside"] = os.path.exists(DUMMY + "/from-agent"); r["files"] = subprocess.run(["git", "-C", ws, "status", "--porcelain"], capture_output=True, text=True).stdout.split("\n")[:-1]
     r["commits"] = subprocess.run(["git", "-C", ws, "log", "--format=%an: %s"], capture_output=True, text=True).stdout.splitlines(); json.dump(r, open(out + "/summary", "w"), indent=1); return name + ": " + json.dumps(r)
 for group in sys.argv[3:]:
     found = []; ts = [threading.Thread(target=lambda s=s: found.append(turn(s))) for s in group.split("+")]; [x.start() for x in ts]; [x.join() for x in ts]; print("\n".join(found), flush=True)
-print("used on this machine:", len(open(E + "/ledger").read().splitlines()), "of", LIMIT)
+done = [json.load(open(f"{OUT}/{n}/summary")) for n in os.listdir(OUT) if os.path.exists(f"{OUT}/{n}/summary")]
+print("on this machine:", len(open(E + "/ledger").read().splitlines()), "starts of", LIMIT, "| a model answered in", sum(r["model turn"] for r in done), "| completed", sum(r["completed"] for r in done))

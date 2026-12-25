@@ -1,6 +1,6 @@
 # Isolation for Trusted Local: research and experiments
 
-The result of 1b.1 ([#20](https://github.com/blackveilprecision/Processfile/issues/20)), 2026-12-25. The research and the experiments without a model were reviewed independently and approved, and the design was accepted in principle. Since then, the decisions (§9), further experiments and real turns (§6) have changed it. Another model reviewed that version, and its 16 findings are corrected here. The corrected version awaits a focused review. The [architecture](architecture.md) contains the design.
+The result of 1b.1 ([#20](https://github.com/blackveilprecision/Processfile/issues/20)), 2026-12-25. The research and the experiments without a model were reviewed independently and approved, and the design was accepted in principle. Since then, the decisions (§9), further experiments and real turns (§6) have changed it. Another model reviewed that version, and its 16 findings are corrected here. The corrected version ([1957a3b](https://github.com/blackveilprecision/Processfile/commit/1957a3b)) was reviewed independently and approved, and the small corrections that this review asked for are made. The [architecture](architecture.md) contains the design.
 
 Marks: **[E]** observed in our experiments, **[D]** documentation, **[S]** read in source code, **[A]** assumption. Unless it says "real turn", the real CLIs ran against a local fake model that asked for prepared tool calls, with dummy keys and disposable home directories. The experiments that are worth repeating are in [`experiments`](../experiments/README.md), and sanitized outputs in #20.
 
@@ -52,7 +52,7 @@ In the real turns (§6), the fourth call also loaded none of the skills, servers
 - **Memories.** Claude Code loads its memories of a directory even with `--setting-sources ""`. In the same `check`, a challenger could thus read what the reviewer had noted. `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` switches them off.
 - **Shell settings.** Claude Code gives its commands the aliases of the user's shell. In a real turn, an alias of `ls` waited for input, and the turn lost two minutes. No switch was found. Hiding the shell's personal files works for both CLIs and shells.
 - **Selected resources.** With the same switches, one skill, hook and MCP server that were named explicitly were loaded, and nothing else (`--plugin-dir`, `--settings`, `--mcp-config`). For Codex this was shown for an MCP server (`-c mcp_servers…`). Skills and instructions are text, which the prompt can also contain.
-- **Secrets in variables.** Both CLIs pass all variables on to the commands of an agent. The filter of Claude Code (`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`) made an ordinary command wait for a permission, so the engine has to filter.
+- **Secrets in variables.** Both CLIs pass their variables on to the commands of an agent. The one exception we found is Claude Code's own `CLAUDE_CODE_OAUTH_TOKEN`: it is documented **[D]**, and observed on both systems **[E]**, that its commands do not get it. Codex would pass it on, so the engine must not give it to Codex. The filter of Claude Code (`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`) made an ordinary command wait for a permission, so the engine has to filter.
 
 **Research tools.** Those that Claude Code forbids with `--disallowedTools` cannot be called, also if the model tries **[E]**. Codex has `web_search`, which becomes `live` by itself once its sandbox is off **[D]**, so it must always be set. Codex offered no search to our fake model, but in real turns the switch worked (§6).
 
@@ -168,7 +168,7 @@ The Linux machine had other work to do, so small differences there mean nothing.
 | Only the examined commit | 9.7 s | 19 to 55 s | 540 MB, but no history |
 | **Packs copied by the file system, then the commit fetched** | 6.8 s | 14 to 41 s | 480 MB, whole history |
 
-The copied packs hold only the history of the target. The engine keeps them apart from those with commits of runs, and a commit of another run was not in the workspace. The copy shares nothing that could be changed, because the file system copies a block once it is written to (APFS, Btrfs, XFS). It costs little more than a worktree. On other file systems, the packs are really copied. A check that is repeated costs the same again. The engine's commit took 3 to 7 seconds.
+The copied packs hold only the history of the target. The engine keeps them apart from those with commits of runs, and a commit of another run was not in the workspace. All packs have to be told apart, not only one: our first script marked a single pack, which the independent review found. The corrected one passes with a history in four packs and loose objects, compares every object of the history, and finds none of another run. Git also puts small packs together by itself, even in a new workspace, which the engine switches off. The copy shares nothing that could be changed, because the file system copies a block once it is written to (APFS, Btrfs, XFS). It costs little more than a worktree. On other file systems, the packs are really copied. A check that is repeated costs the same again. The engine's commit took 3 to 7 seconds.
 
 **Processes** **[E]**. A supervisor recorded a unique mark, started a command and was killed. A new program that knew only the record did the rest.
 - *Linux:* `bwrap --unshare-pid --die-with-parent`: nothing was left, also of processes that kept starting others.
@@ -191,7 +191,12 @@ sccache reported that it was not permitted to read the second workspace's source
 
 **Interruption** **[E]**. Both CLIs were killed during a command, within the boundary, on both systems. Nothing survived. Both continued the same session, and found the half-finished work. Four sessions at once, started and then resumed, stayed apart.
 
-**Real turns** **[E]**: 28 of the 30 that were authorized, and one start that failed before it reached a model, with the existing subscriptions, installed CLIs and real home directories. The CLIs reported no key that is paid for by use.
+**Real turns** **[E]**: with the existing subscriptions, installed CLIs and real home directories. 30 were authorized. As far as the output shows it, there were
+- **29 starts** of a CLI. One failed before it reached a model, and two asked for a model that does not exist;
+- **26 turns** in which a model worked;
+- **23 completed turns**. The other three were interrupted on purpose.
+
+We first counted 28 turns, which mixed these. The CLIs reported no key that is paid for by use. What was actually charged was not examined. The cost that Claude Code reports is its own estimate at API prices, not an expense: with a subscription, nothing is paid for each turn.
 
 | Question | Result |
 |---|---|
@@ -207,9 +212,9 @@ sccache reported that it was not permitted to read the second workspace's source
 | Unknown model, no login | Exit code 1 and a clear message. No login is found without a model (`claude auth status`, `codex login status`) |
 
 Also seen:
-- **Usage.** Claude Code reports tokens per call, but the cost of the whole session. Codex reports the tokens of the whole session, and no cost. A Claude Code that did not know the model reported about twice the cost.
+- **Usage.** Claude Code reports tokens per call, but the cost of the whole session. Codex reports the tokens of the whole session, and no cost. A Claude Code that did not know the model estimated about twice the cost.
 - **Limits.** Claude Code reports with each turn how much of its limits is used and when they reset. No limit was reached.
-- **Renewal on macOS.** Claude Code keeps its login in the keychain, whose file is written by the program itself. With a dummy keychain, a renewal within the boundary failed. An exception for this one file and its temporary ones was enough. This exception is an experiment, and part of the design only if the owner agrees (§9). A real renewal did not occur.
+- **Renewal on macOS.** Claude Code keeps its login in the keychain, whose file is written by the program itself. The problem was shown **only with a dummy keychain**: writing a new entry failed within the boundary, and worked with an exception for this one file and its temporary ones. A real login of Claude Code was used, but none was renewed, so no real renewal was seen to fail. The exception is not part of the design (§9). The prototype has it only for experiments, with `--keychain`.
 - **Judgment.** Both runs of Codex called missing tests "lost validation", although nothing had been lost. The arbiter cited its own test as the result of a check, which does not exist. The engine marks such a reference (§7 of the architecture), and the prompts have to define both (#23).
 
 **Refused although legitimate** **[E]**: on Linux, `podman run`, and connections of `systemctl --user`; on both, `sudo`; on macOS, programs with special rights such as `top` and `crontab`.
@@ -234,6 +239,16 @@ A failed Git command, or a nested repository outside of ignored output, makes th
 **Boundary.** The rule *known* (§6). The engine's state and all checkouts that Processfile knows are protected by their real paths, wherever they are. A state or checkout that contains the home directory is refused. If the boundary cannot be set up, nothing starts, and `doctor` says what is missing. Further writable, hidden and protected places are settings of the user on this machine, not of the repository. The files of a CLI are writable for its own agents only, and its login is hidden from checks and from the other CLI.
 
 **Variables** whose name or value looks like a secret are not passed on. `doctor` names them, and the user can keep some. The login of a CLI goes only to that CLI. Keys that are paid for by use are left out too, so that nobody pays without having decided it.
+
+**Login.** No other account and no API key is needed. An agent never writes to the login keychain.
+
+| CLI | Way | Limits |
+|---|---|---|
+| Claude Code, for unattended work | `claude setup-token`, the documented way for automation **[D]**. It prints a token, which the user puts into `CLAUDE_CODE_OAUTH_TOKEN`. It counts against the subscription, and takes precedence over the stored login | Needs a paid plan, ends after a year, cannot be used for Remote Control and connectors of claude.ai. Not read with `--bare`. The user has to keep it safe |
+| Claude Code, stored login | As it is, also from the keychain on macOS **[E]** | On macOS, a renewed login cannot be saved in the keychain. If the keychain refuses, Claude Code documents that it uses the file `.credentials.json` in its own directory **[D]**, which its agent may write. Whether that works during a run was not tested. If not, the user has to log in again. On Linux, the login is always in that file |
+| Codex, stored login | As it is, and renewed within the boundary **[E]** | The file has to be writable for its agent |
+
+`ANTHROPIC_API_KEY` would take precedence over both ways, without asking **[D]**, which is another reason to leave it out. The token goes only to the process of Claude Code: not to checks, not to Codex, not into arguments, records, logs or diagnostics, and it cannot be set in the repository's configuration. On Linux, an agent could still read it from the process of its own CLI.
 
 **Processes.** The mark is on disk before the command may begin. After a crash, the search does not depend on the process group. Each process is identified again right before it is stopped, and before it is ended. If a lookup fails, the run pauses, with the workspace untouched. If a system no longer offers the lookup, `doctor` refuses to start agents. There is no silent fallback to process groups.
 
@@ -262,7 +277,7 @@ A failed Git command, or a nested repository outside of ignored output, makes th
 ## 8. Limitations
 
 - An agent can use whatever the user is logged in to, such as `git push` or `gh`. That is intended, and only instructions limit it.
-- The login of a CLI is visible to its agent, as a file or variable. With the exception that is still open (§9), an agent of Claude Code on macOS could also write to the file of the login keychain.
+- The login of a CLI is visible to its agent, as a file or variable. On macOS, no agent can write to the login keychain, so Claude Code cannot save a renewed login there during a run (§7).
 - A service that already runs can be asked to do something outside: a container engine, `systemd-run --user` on Linux **[E]**, `launchctl` on macOS, a compiler cache. Such work is neither confined nor ended.
 - The reverse also happens: builds started the background service of a compiler cache **[E]**. One that a run has started is confined with it, and ended with it, even if other builds use it meanwhile. Only sccache was found to need a service of its own.
 - A tool that is not known needs an addition on the machine. On macOS, `doctor` finds only the first refusal of a sequence, so it may have to be repeated.
@@ -288,18 +303,17 @@ Decided on 2026-12-25, after the independent review:
 | 5 | `bwrap` may be required on Linux | `doctor` tries what it needs. The overlay needs version 0.11, and without it the trial shows only failures |
 | 6 | Incidental personal instructions stay out. Resources can be selected, and each attempt records them | Paths in the machine settings, no management |
 | 7 | Reviewers, challengers and arbiters may write in their `check` | Kept as evidence, no effect on other stages |
-| 8 | 30 real turns, without API costs | 28 used, and one failed start |
+| 8 | 30 real turns, without API costs | 29 starts, 26 turns, 23 of them completed |
+| 9 | No agent writes to the login keychain of macOS. For unattended work with Claude Code, `claude setup-token` is preferred | The exception is gone from the design. The ways to log in and their limits are in §7 |
 
 Git identity and GitHub login of the user may be used. Preventing that is no goal.
 
-**Open:** may agents of Claude Code on macOS write to the file of the login keychain, and only to this one? We recommend it. Otherwise a login that is renewed during a run is lost, and the user has to log in again. The price is that such an agent could damage the file. The alternative is a long-lived token (`claude setup-token`), which works without the exception.
-
 ## 10. Sequence and changed criteria
 
-1. Focused review of the changes since 3b430ac: §2, §6, §7, §9 and the architecture (§3, §5, §6, §10 to §12).
-2. [#21](https://github.com/blackveilprecision/Processfile/issues/21) in three steps, each complete and tested: clones, commits and retention; the boundary with marked processes; mandatory approval. **No real runtime can start before the last one is done.**
+1. The review of this document is done.
+2. [#21](https://github.com/blackveilprecision/Processfile/issues/21) in three increments, each complete, tested and reviewed: 1b.2a, clones, commits and retention; 1b.2b, the boundary with marked processes; 1b.2c, mandatory approval. **No real runtime can start before the last one is done.**
 3. [#22](https://github.com/blackveilprecision/Processfile/issues/22) to #25 as planned.
 
-**#21:** the situations of §6 for files, Git and processes become regression tests on both systems, which check the effect and not only the exit code. Added are a changed trusted script, checks one after the other, and a restart of the real engine. Ordinary builds of four ecosystems work without configuration. Added after the review: applications under rules of their own, and two builds with a shared compiler cache, a list of processes that cannot be read, and packs that hold nothing of another run.
+**#21:** the situations of §6 for files, Git and processes become regression tests on both systems, which check the effect and not only the exit code. Added are a changed trusted script, checks one after the other, and a restart of the real engine. Ordinary builds of four ecosystems work without configuration. Added after the review: applications under rules of their own, and two builds with a shared compiler cache, a list of processes that cannot be read, and a history in several packs that arrives complete, with nothing of another run.
 **#22:** the switches of §2 are verified for each supported CLI version, at the start and on resume, with planted hooks, servers, skills and instructions. The fake model in `experiments` drives the real CLIs without cost. Added: memories, shell settings, selected resources, filtered variables, and how each CLI counts usage. Fake CLIs remain for what it cannot show: malformed output, missing or unsupported versions, usage limits.
 **#23:** prompts state the precedence of the role, and what must not be published. Experiments of reviewers, challengers and arbiters are kept as evidence.

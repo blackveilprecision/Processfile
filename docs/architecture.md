@@ -56,7 +56,7 @@ A run is **`running`** while a process holds it and works. A technical interrupt
 
 ## 5. Runtimes and supervision
 
-The CLIs are used as installed, with their login. The engine switches off what they load by themselves: hooks, MCP servers, skills, memories, personal instructions and shell settings. Without a switch, the prompt gives the role precedence. Machine settings can select such **resources**, which each attempt records with model and CLI version.
+The CLIs are used as installed, with their login, which reaches no other process, record or log. An agent never writes to the login keychain of macOS. The engine switches off what they load by themselves: hooks, MCP servers, skills, memories, personal instructions and shell settings. Without a switch, the prompt gives the role precedence. Machine settings can select such **resources**, which each attempt records with model and CLI version. It also records, as far as the CLI shows it, whether a model worked, whether its turn was completed, and usage. A reported cost is an estimate, not an expense.
 
 Each agent and check gets a **supervisor** process that outlives the engine. It holds a lock, records how to recognize the command's processes before that begins, enforces timeout and cancellation, ends what is left, even detached, and writes the exit record once nothing is. Processes are recognized by their PID namespace on Linux, and a random mark in the boundary's rules (§6) on macOS. Only what certainly belongs to the command is signalled.
 

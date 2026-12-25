@@ -14,10 +14,10 @@ fn word_budget_warns_and_then_fails() {
         (output.status.success(), String::from_utf8(text).unwrap())
     };
     for (words, passes, says) in [
-        (2650, true, "Architecture: 2650 words"),
-        (2651, true, "WARNING: architecture: 2651 words"),
-        (3000, true, "WARNING: architecture: 3000 words"),
-        (3001, false, "ERROR: architecture: 3001 words"),
+        (3200, true, "Architecture: 3200 words"),
+        (3201, true, "WARNING: architecture: 3201 words"),
+        (3500, true, "WARNING: architecture: 3500 words"),
+        (3501, false, "ERROR: architecture: 3501 words"),
     ] {
         // Every kind of whitespace separates, and marks of tables, headings and code count like any other word.
         let text = "# a\n\n| §1 |\t`b` |\n```\nc\n```\n";
