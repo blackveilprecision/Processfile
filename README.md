@@ -29,7 +29,7 @@ The scripts of the agents are next to [demo.sh](examples/greeting/demo.sh), and 
 
 ### Step by step
 
-This is the second run by hand, in a repository of your own:
+This is the second run by hand, in a repository of your own. Git must know your name and email address for its first commit (`git config --global user.name` and `user.email`):
 
 ```sh
 cargo build
@@ -46,7 +46,19 @@ processfile validate
 processfile run --input "$task"
 ```
 
-The run stops with `awaiting_human`, the reason, and the commands that are possible now. Look at what happened, and approve it with the command that was printed:
+The run stops, says why, and lists the commands that are possible now. The identifiers are different each time:
+
+```
+Run 40a23930: awaiting_human
+  Reason:    approval of the merge, because a changed path is not in `automatic_paths`
+  …
+  Possible now:
+    processfile decide 40a23930 approve --for 946f58dba4a2
+    processfile decide 40a23930 fix --for 946f58dba4a2 --message <text>
+    …
+```
+
+Here, `40a23930` is the run, written `<run>` below, and `946f58dba4a2` stands for exactly what was examined, written `<id>`. If anything about that changes, the engine refuses the decision and `processfile status` shows a new one. Look at what happened, and approve it with the command that was printed:
 
 ```sh
 processfile inspect <run>
