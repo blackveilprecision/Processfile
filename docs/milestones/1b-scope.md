@@ -98,10 +98,37 @@ After the review of 1b.2a, **two increments** (§4) come before the first real t
 | **Schemas** | `schemars` 1.2 | Maintained, MIT. `serde` keeps deciding whether an answer is valid, so `jsonschema` is not needed |
 | **Login, retries within a turn, limits** | The CLIs | They do all three, and report it |
 | **Storage, locks, migrations, diagnostics, times** | What exists | SQLite, locks of the standard library, `tempfile`. Events have times, and executions durations. Only usage is missing |
-| **Tests** | What exists | `cargo nextest` needed 169 s for all 302 tests on Linux, of which one test alone took 112 s. So the tool saves little. Dividing the few tests that kill the program at every point would (C). `cargo-mutants` can be used by hand. `insta` and `proptest` would replace tests that work |
+| **Tests** | Keep the current checks | See [Testing Processfile itself](#testing-processfile-itself) for measurements and optional tools |
 | **Our other projects** | Lessons, no code | Work Distributor's adapters show the arguments and events of both CLIs. Its code is TypeScript. Our collection of reusable functions has nothing for this |
 
 **Not built, therefore:** management of Git packs, an `unsafe` module and its tests, handling of compiler caches, a trial of permissions, `doctor`, `init`, settings for resources, a framework for fake CLIs, a scheduler for limits.
+
+### Testing Processfile itself
+
+Evidence through `7900461`. These choices concern our Rust development only. Managed projects choose their own commands. Nothing here changes 1b, conditions the first task or adds a required check.
+
+[check.sh](../../scripts/check.sh) runs formatting, Clippy in two feature configurations, all-feature tests, two concurrent demos with matching event logs and the word budget. The script needs invoking. What the tests establish differs:
+
+- **Examples and regressions.** A negative case rejects an unsupported ruling. A regression reproduces a known failure, such as a repeated retry granting extra attempts (`tests/store.rs`). `Sim`, `Mirror` and the CLI project helpers in `tests/common` exercise the engine, storage and real repositories.
+- **Generated properties.** [random.rs](../../tests/random.rs) already runs 6,000 repeatable seeds with an independent `World`, disturbed deliveries, varying limits, replay and minimum counts for rare events. [#8](https://github.com/blackveilprecision/Processfile/issues/8) records a 40,000-run trial that exposed five failures in the model itself. Keep explicit examples as an independent check.
+- **Fault injection.** The `faults` feature kills the program at named or numbered points. Recovery and refresh tests resume and compare outcomes. The isolation probes in `experiments/` run separately.
+- **Mutation.** Deliberately changing an implementation rule tests whether the suite notices. [#5](https://github.com/blackveilprecision/Processfile/issues/5) records 51 + 30 breakages, [#6](https://github.com/blackveilprecision/Processfile/issues/6) 48 + 43, [#7](https://github.com/blackveilprecision/Processfile/issues/7) 44 and #8 another 36 (including #16 and #17). Of #6's first 48, nine initially escaped, leading to five new tests and two strengthened ones. In #7, follow-up exposed a missing Git diagnostic and one change had no effect. [#17](https://github.com/blackveilprecision/Processfile/issues/17) left extra file scanning undetected. These are 252 trials across revisions, not a score. No cargo-mutants invocation, results or repeatable mutation driver found in the repository or issues. The rounds were reported separately from routine checks. How many edits were by hand, scripted locally or made by a tool is unknown.
+
+| Tool | Recommendation | Benefit and cost |
+|---|---|---|
+| [cargo-mutants](https://mutants.rs/) (established CLI, MIT) | Use selectively or manually | Automate guard inversions, constant returns, retests and restoration. Pay for builds and tests per variant plus survivor review. Keep bespoke omissions and ordering faults involving Git or persistence. |
+| [Proptest](https://github.com/proptest-rs/proptest) (established, MIT or Apache-2.0) | Investigate after 1b | Shrinking and failure persistence could save agent time reducing long traces. Adds strategies, compilation, cases and reruns during shrinking. |
+| [proptest-state-machine](https://docs.rs/proptest-state-machine/) (younger 0.x, MIT or Apache-2.0) | Investigate after 1b | Can generate and shrink legal transitions if plain vectors produce too many invalid traces. Costs an adapter and precondition maintenance. Keep the independent model and deliberate invalid deliveries. |
+| [cargo-nextest](https://nexte.st/) (established CLI, MIT or Apache-2.0) | Retain existing implementation | Linux trial, 302 tests in 169 s, one taking 112 s. No demonstrated agent savings or new coverage from changing runners. |
+| [Insta](https://insta.rs/) (established, Apache-2.0) | Retain existing implementation | One exact `stored-v8.json` comparison with opt-in rewrite, event comparison and focused JSON assertions are cheap. Snapshot review and redactions add upkeep. Revisit if many stable report fixtures need manual diffs or formatting regressions escape. |
+
+**Small mutation trial, proposed only.** The audit workspace had no Cargo, rustc or cargo-mutants. No fresh catches, survivors, timings or usage savings were measured. Expected savings are unmeasured for all tools. In a disposable checkout with cached dependencies, list first with `cargo mutants --list -f src/policy.rs --re overrules`. Confirm the list includes only the desired changes, at most four. Narrow by the listed descriptions if needed. Run the same selection without `--list`, adding `--jobs 1 -- --test workflow`. Require a green baseline and actual tests. Stop after five minutes including builds. Compare with `arbiter_overrules_a_preference_provisionally`, `arbiter_cannot_waive_facts_requirements_or_assumptions` and `arbiter_refutes_a_plan_objection`: reversing the preference check or always accepting or rejecting should fail. For a patch, [`--in-diff`](https://mutants.rs/print.html) narrows by changed lines but can miss surrounding guards. Inspect the whole function for small changes.
+
+Recheck plausible survivors against relevant broader tests within budget. Separate a missing assertion from a filtered-out test, equivalent behavior, irrelevant cost, build failure or timeout. Record baseline and incremental wall time, CPU, peak memory, edits avoided and actual review time or turns where known. Keep a focused regression for demonstrated gaps. No threshold.
+
+**Two experiments to consider after 1b.** For a hard-to-reduce failure, generate short action lists around approval, base movement, a failed recheck, stale delivery and retry. Shrink actions, not seed numbers. Compare shortest reproductions and reduction effort against seeded replay. Require current candidate, base, policy and evidence for approval, passing required checks despite provisional findings, identical replay decisions, no duplicate completion and bounded retries and reconciliations per granted allowance. Retain real crash tests for external effects.
+
+For slow feedback, time setup, Git operations and restart per crash point before splitting tests. The recovery sweep already uses eight workers and refresh sweeps six. Check contention and preserve every point and outcome. The timing record does not identify the 112 s test by name.
 
 ## 4. Path to the first real task
 
