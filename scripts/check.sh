@@ -8,7 +8,14 @@ cargo clippy --locked --all-targets -- -D warnings
 # The tests of recovery need points at which the program ends like in a crash. The demonstration uses it without them.
 cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --locked --all-features
-sh examples/greeting/demo.sh >/dev/null
+# Two executions at once go through the same events.
+events=$(mktemp -d)
+trap 'rm -rf "$events"' EXIT
+sh examples/greeting/demo.sh "$events/first" >/dev/null &
+first=$!
+sh examples/greeting/demo.sh "$events/second" >/dev/null
+wait "$first"
+cmp "$events/first" "$events/second"
 # Last, so that a warning is not lost in the output of the tests.
 sh scripts/word-budget.sh
 echo "All checks passed on $(uname -s)."

@@ -1,13 +1,16 @@
 //! What `status` and `inspect` show.
 
-use processfile::artifact::{Body, Checkout, Ending, Log, Output, Research};
+use processfile::artifact::{Body, Checkout, Ending, Log, Output, Research, Resolution, Side};
 use processfile::engine::{
     Action, End, Event, Next, PauseReason, Refresh, Run, StageResult, Status, Subject,
     TrackedFinding, Wait,
 };
 use processfile::executor::{self, Outside};
 use processfile::git::Failure;
-use processfile::model::{Finding, FindingId, PathReason, Reference, Stage};
+use processfile::model::{
+    Assessment, Finding, FindingId, Judgment, PathReason, PlanRuling, Raised, Recheck, Reference,
+    Relation, Stage,
+};
 use processfile::policy::ApprovalReason;
 use processfile::provenance::Kind;
 use processfile::store::{Entry, Recorded, Store};
@@ -293,6 +296,7 @@ fn last_merge(store: &Store, history: &[Recorded]) -> Option<Output> {
 pub fn inspect(store: &Store, home: &Path, id: &str, as_json: bool) -> Result<(), Failure> {
     let run = store.load(id)?;
     let history = store.history(id)?;
+    let defects = store.defects(id)?;
     // An artifact that is missing or damaged is reported in its place.
     let artifact = |recorded: &Recorded| {
         let digest = recorded.artifact.as_ref()?;
@@ -319,6 +323,7 @@ pub fn inspect(store: &Store, home: &Path, id: &str, as_json: bool) -> Result<()
             "status": status_json(store, home, &run)?,
             "validity": validity,
             "run": run,
+            "defects": defects,
             "events": events,
         });
         println!("{output:#}");
@@ -378,6 +383,16 @@ pub fn inspect(store: &Store, home: &Path, id: &str, as_json: bool) -> Result<()
             println!("    evidence: {}", cite(reference));
         }
     }
+    if !defects.is_empty() {
+        println!("\nDefects found after the merge");
+    }
+    for defect in &defects {
+        println!(
+            "  {} {}: {}",
+            defect.number, defect.recorded_at, defect.message
+        );
+        println!("    merged by run {id} as {}", defect.merge_commit);
+    }
     if let Ok(cleaned) = fs::read(executor::run_directory(home, id).join("cleaned.json")) {
         println!("\nWorktrees");
         println!("  removed after the run");
@@ -386,6 +401,13 @@ pub fn inspect(store: &Store, home: &Path, id: &str, as_json: bool) -> Result<()
             println!("  {name} is kept in commit {commit}");
         }
     }
+    let (_, repository, _) = store.open_run(id)?;
+    let clone = repository.map_or_else(String::new, |repository| {
+        format!(
+            " --git-dir='{}'",
+            clone_directory(home, &repository).display()
+        )
+    });
     println!("\nEvents");
     for recorded in &history {
         println!(
@@ -397,7 +419,7 @@ pub fn inspect(store: &Store, home: &Path, id: &str, as_json: bool) -> Result<()
         match artifact(recorded) {
             Some(Ok(artifact)) => {
                 if let Body::Output(output) = artifact.body {
-                    show_output(&output);
+                    show_output(&output, &clone);
                 }
             }
             Some(Err(flaw)) => println!("        ! {flaw}"),
@@ -458,6 +480,9 @@ fn show_finding(id: FindingId, tracked: &TrackedFinding) {
     for reference in tracked.finding.evidence.iter().chain(&tracked.basis) {
         println!("      evidence: {}", cite(reference));
     }
+    for check in &tracked.relies_on {
+        println!("      considered again if the check `{check}` ceases to pass");
+    }
 }
 
 fn cite(reference: &Reference) -> String {
@@ -478,17 +503,15 @@ fn cite(reference: &Reference) -> String {
     }
 }
 
-fn show_output(output: &Output) {
+fn show_output(output: &Output, clone: &str) {
     for flag in &output.flags {
         println!("        a person has to authorize this: {flag:?}");
     }
     if let Some(summary) = &output.summary {
         println!("        {summary}");
     }
-    if let Some(StageResult::Test(checks) | StageResult::PreMerge(checks)) = &output.result {
-        for (name, status) in checks {
-            println!("        {name}: {status:?}");
-        }
+    for line in output.result.iter().flat_map(explain_result) {
+        println!("        {}", line.replace('\n', "\n          "));
     }
     for execution in &output.executions {
         println!(
@@ -510,9 +533,11 @@ fn show_output(output: &Output) {
     for what in &output.recovered {
         println!("        recovery: {what}");
     }
-    for path in &output.given_up {
-        println!(
-            "        {path}: the change of the earlier candidate is gone, and it is as in the new base"
+    if let Some(resolution) = &output.resolution {
+        show_resolution(
+            resolution,
+            clone,
+            output.candidate.as_deref().unwrap_or("HEAD"),
         );
     }
     for (name, commit) in &output.kept {
@@ -535,6 +560,150 @@ fn show_output(output: &Output) {
         println!(
             "        feedback: {}: {}",
             feedback.category, feedback.observation
+        );
+    }
+}
+
+/// What a stage came to, with everything that it bases that on.
+fn explain_result(result: &StageResult) -> Vec<String> {
+    let because = |evidence: &[Reference]| {
+        let evidence: Vec<_> = evidence.iter().map(cite).collect();
+        match evidence.is_empty() {
+            true => " (NO EVIDENCE)".into(),
+            false => format!(" ({})", evidence.join(", ")),
+        }
+    };
+    let judged = |judgment: &Judgment| format!("{} -> {}", judgment.question, judgment.selected);
+    let missing = |what: &Option<String>| what.iter().map(|m| format!("missing: {m}")).collect();
+    match result {
+        StageResult::Plan(plan) => {
+            let mut lines: Vec<_> = missing(&plan.missing_information);
+            lines.push(plan.content.trim_end().into());
+            let assumed = plan.assumptions.iter();
+            lines.extend(assumed.map(|judgment| format!("assumed: {}", judged(judgment))));
+            lines
+        }
+        StageResult::CheckPlan(objections) if objections.is_empty() => vec!["accepted".into()],
+        StageResult::CheckPlan(objections) => {
+            let lines = objections.iter();
+            lines
+                .map(|o| format!("{:?}: {}", o.kind, o.summary))
+                .collect()
+        }
+        StageResult::ArbitratePlan(arbitration) => {
+            let mut lines: Vec<_> = missing(&arbitration.missing_information);
+            lines.extend((1..).zip(&arbitration.rulings).map(|(n, ruling)| {
+                let ruling = match ruling {
+                    PlanRuling::Refuted { evidence } => format!("refuted{}", because(evidence)),
+                    PlanRuling::Reconcile { instruction } => format!("to reconcile: {instruction}"),
+                    PlanRuling::Proceed(judgment) => format!("overruled: {}", judged(judgment)),
+                };
+                format!("objection {n} {ruling}")
+            }));
+            lines
+        }
+        StageResult::Implement(candidate) => {
+            let mut lines = vec![format!("candidate {}", candidate.commit)];
+            let assess = candidate.inventory.keys();
+            lines.extend(assess.map(|item| format!("{item} has to be assessed")));
+            lines
+        }
+        StageResult::Test(checks) | StageResult::PreMerge(checks) => {
+            let lines = checks.iter();
+            lines
+                .map(|(name, status)| format!("{name}: {status:?}"))
+                .collect()
+        }
+        StageResult::Review(review) => {
+            let raised = review.findings.iter().map(|Raised { finding, relation }| {
+                let relation = match relation {
+                    None | Some(Relation::New) => String::new(),
+                    Some(Relation::Continues(id)) => format!(", continues finding {}", id.0),
+                    Some(Relation::CausedByFixOf(id)) => {
+                        format!(", caused by the fix of finding {}", id.0)
+                    }
+                };
+                let (severity, summary) = (finding.severity, &finding.summary);
+                format!(
+                    "raised [{severity:?}]{relation}: {summary}{}",
+                    because(&finding.evidence)
+                )
+            });
+            let assessed = review
+                .assessments
+                .iter()
+                .map(|(item, assessment)| match assessment {
+                    Assessment::Sound => format!("{item} is sound"),
+                    Assessment::Equivalent(evidence) => {
+                        format!("{item} is replaced{}", because(evidence))
+                    }
+                    Assessment::ValidationLost(what) => format!("{item} LOSES VALIDATION: {what}"),
+                });
+            let answered = review.rechecks.iter().map(|(id, recheck)| {
+                let (what, evidence) = match recheck {
+                    Recheck::Fixed { evidence } => ("is fixed", evidence),
+                    Recheck::Holds { evidence } => ("stays as it is", evidence),
+                    Recheck::Reopened { evidence } => ("is open again", evidence),
+                };
+                format!("finding {} {what}{}", id.0, because(evidence))
+            });
+            let mut lines: Vec<_> = raised.chain(assessed).chain(answered).collect();
+            if review.findings.is_empty() {
+                lines.insert(0, "raised nothing".into());
+            }
+            lines
+        }
+        StageResult::Challenge(answers) => {
+            let answers = answers.iter().map(|(id, answer)| {
+                format!(
+                    "finding {}: {:?}{}",
+                    id.0,
+                    answer.conclusion,
+                    because(&answer.evidence)
+                )
+            });
+            answers.collect()
+        }
+        StageResult::Arbitrate(rulings) => {
+            let rulings = rulings.iter().map(|(id, ruling)| {
+                format!(
+                    "finding {}: {:?}{}, chose {:?}: {}",
+                    id.0,
+                    ruling.answer.conclusion,
+                    because(&ruling.answer.evidence),
+                    ruling.choice,
+                    judged(&ruling.judgment)
+                )
+            });
+            rulings.collect()
+        }
+        // The engine decides these, so they are among the decisions.
+        StageResult::Verdict(_) | StageResult::Approve(_) => Vec::new(),
+        StageResult::Merge(result) => vec![format!("{result:?}")],
+    }
+}
+
+fn show_resolution(resolution: &Resolution, clone: &str, now: &str) {
+    let Resolution {
+        candidate,
+        base,
+        merged,
+        lost,
+    } = resolution;
+    println!("        the candidate resolves a conflict between {candidate} and the base {base}");
+    println!("          what the implementer decided: git{clone} diff {merged} {now}");
+    if lost.is_empty() {
+        println!("          no change of either side is missing");
+    }
+    for loss in lost {
+        let side = match loss.side {
+            Side::Candidate => "the earlier candidate",
+            Side::Target => "the target",
+        };
+        let how = if loss.whole { "ALL of" } else { "PART of" };
+        println!(
+            "          {}: {how} the change of {side} is gone ({} added lines are missing, {} removed ones are back)",
+            loss.path, loss.added, loss.removed
         );
     }
 }

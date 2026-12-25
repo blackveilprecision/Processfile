@@ -137,10 +137,15 @@ impl Project {
         let output = command.envs(environment.iter().copied()).output().unwrap();
         let mut text = String::from_utf8(output.stdout).unwrap();
         text.push_str(std::str::from_utf8(&output.stderr).unwrap());
-        Result {
-            code: output.status.code().unwrap(),
-            text,
+        let code = output.status.code().unwrap();
+        // Whatever a run waits for, it says why, and how to go on.
+        if code == 10 || code == 11 {
+            let (_, after) = text.split_once("  Reason:    ").expect(&text);
+            let (_, commands) = after.split_once("  Possible now:\n").expect(&text);
+            assert!(!after.starts_with('\n'), "{text}");
+            assert!(commands.starts_with("    processfile "), "{text}");
         }
+        Result { code, text }
     }
 
     /// Has the program killed at this point, like in a crash, and returns what it said until then.

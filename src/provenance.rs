@@ -120,13 +120,17 @@ pub fn decisions(before: Option<&Run>, after: &Run) -> Vec<Decision> {
     }
     for (id, tracked) in after.findings() {
         let earlier = before.and_then(|run| run.findings().get(id));
-        let state = |t: &TrackedFinding| (t.disposition, t.restated.len(), t.reopened.len());
+        let state = |t: &TrackedFinding| {
+            let basis = (t.basis.clone(), t.relies_on.clone());
+            (t.disposition, t.restated.len(), t.reopened.len(), basis)
+        };
         if earlier.map(state) != Some(state(tracked)) {
             let outcome = json!({
                 "finding": id,
                 "disposition": tracked.disposition,
                 "restated": tracked.restated.len(),
                 "reopened": tracked.reopened.len(),
+                "relies_on": tracked.relies_on,
             });
             add(Kind::Finding, outcome, json!(tracked.basis), new.clone());
         }

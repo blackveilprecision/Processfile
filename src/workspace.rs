@@ -2,12 +2,14 @@
 //!
 //! The engine owns a bare clone per project. Nothing that a run executes gets to see the user's repository.
 
+use crate::artifact::Resolution;
 use crate::config::{self, Config, Snapshot};
 use crate::fault;
 use crate::git::{self, Change, Failure, Git};
 use crate::model::{Candidate, Digest, PathReason};
+use crate::resolution::Conflict;
 use crate::supervisor::write_whole;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
@@ -539,7 +541,7 @@ impl Workspace {
             if !self.contains(&commit, last)? {
                 return refuse("the candidate does not contain the earlier one");
             }
-            let left = self.conflict_markers(last, &commit)?;
+            let left = self.conflict(last)?.markers(&commit)?;
             if !left.is_empty() {
                 let more = if left.len() > 9 { ", ..." } else { "" };
                 let left = left[..left.len().min(9)].join(", ");
@@ -549,58 +551,15 @@ impl Workspace {
         self.describe(commit, snapshot, config)
     }
 
-    /// Where a commit that merges the base into `last` still has the markers of Git in the files that conflicted. Git does not
-    /// mind if they are committed. What they look like depends on the files, so the merge is repeated to see it.
-    fn conflict_markers(&self, last: &str, commit: &str) -> Result<Vec<String>, Failure> {
-        // Like in `work`, where the names of both sides became part of the markers.
-        self.show(last)?;
-        let (merged, conflicts) = self.check.merge_trees("HEAD", &self.base)?;
-        let read = |tree: &str, path: &str| -> Result<Vec<u8>, Failure> {
-            let entry = self.clone.entry(tree, path)?;
-            match entry.filter(|entry| entry.mode.starts_with("100")) {
-                Some(entry) => self.clone.blob(&entry.object),
-                None => Ok(Vec::new()),
-            }
-        };
-        let mut found = Vec::new();
-        for path in conflicts.iter().flatten() {
-            let merged = read(&merged, path)?;
-            let ends = lines(&merged).filter_map(|line| {
-                let size = repeated(line, b'>');
-                let label = line[size..].strip_prefix(b" ")?;
-                (size > 0 && label.starts_with(self.base.as_bytes())).then_some(size)
-            });
-            let sizes: BTreeSet<_> = ends.collect();
-            for (n, line) in lines(&read(commit, path)?).enumerate() {
-                if let Some((kind, size)) = marker(line)
-                    && sizes.contains(&size)
-                {
-                    found.push((path, n + 1, kind, line.to_vec()));
-                }
-            }
-        }
-        if found.is_empty() {
-            return Ok(Vec::new());
-        }
-        // Lines that either side has are content, such as an example. The file may have had another name there.
-        let earlier = self.clone.run(&["merge-base", last, &self.base])?;
-        for side in [last, &self.base] {
-            let changes = self.clone.changes(&earlier, side)?;
-            let changed = changes.iter().map(|change| &change.new);
-            let changed = changed.filter(|new| new.exists() && !new.is_submodule());
-            let changed: Vec<_> = changed.map(|new| new.object.as_str()).collect();
-            for content in self.clone.blobs(&changed)? {
-                let known: HashSet<_> = lines(&content).collect();
-                found.retain(|(.., line)| !known.contains(line.as_slice()));
-            }
-        }
-        // By itself, `=======` may well underline a heading.
-        let real = |path: &String| {
-            let mut found = found.iter();
-            found.any(|(other, _, kind, _)| *other == path && *kind != b'=')
-        };
-        let left = found.iter().filter(|(path, ..)| real(path));
-        Ok(left.map(|(path, n, ..)| format!("{path}:{n}")).collect())
+    /// The merge of the base into an earlier candidate that conflicted with it, as Git leaves it. This uses `check`.
+    fn conflict<'a>(&'a self, earlier: &'a str) -> Result<Conflict<'a>, Failure> {
+        self.show(earlier)?;
+        Conflict::of(&self.clone, &self.check, earlier, &self.base)
+    }
+
+    /// What became of both sides in a commit that resolves such a conflict.
+    pub fn resolution(&self, earlier: &str, commit: &str) -> Result<Resolution, Failure> {
+        self.conflict(earlier)?.resolution(commit)
     }
 
     /// What a commit changes, compared with the base.
@@ -624,43 +583,6 @@ impl Workspace {
             commit,
         }))
     }
-
-    /// What `last` had changed and a later commit, which contains the base, has as in the base. Only of interest if `last`
-    /// was made for an earlier base.
-    pub fn given_up(&self, last: &str, commit: &str) -> Result<Vec<String>, Failure> {
-        if self.contains(last, &self.base)? {
-            return Ok(Vec::new());
-        }
-        let paths = |old: &str, new: &str| -> Result<BTreeSet<String>, Failure> {
-            let changes = self.clone.changes(old, new)?;
-            Ok(changes.into_iter().map(|change| change.path).collect())
-        };
-        let earlier = self.clone.run(&["merge-base", last, &self.base])?;
-        let (changed, changed_now) = (paths(&earlier, last)?, paths(&self.base, commit)?);
-        let different = paths(&self.base, last)?;
-        let given_up = changed.intersection(&different);
-        Ok(given_up
-            .filter(|path| !changed_now.contains(*path))
-            .cloned()
-            .collect())
-    }
-}
-
-fn lines(content: &[u8]) -> impl Iterator<Item = &[u8]> {
-    let lines = content.split(|byte| *byte == b'\n');
-    lines.map(|line| line.strip_suffix(b"\r").unwrap_or(line))
-}
-
-/// The character of a line that may be a conflict marker, and how often it is repeated: nothing or a space follows.
-fn marker(line: &[u8]) -> Option<(u8, usize)> {
-    let kind = *line.first().filter(|kind| b"<|=>".contains(kind))?;
-    let size = repeated(line, kind);
-    let ends = line.get(size).is_none_or(u8::is_ascii_whitespace);
-    ends.then_some((kind, size))
-}
-
-fn repeated(line: &[u8], byte: u8) -> usize {
-    line.iter().take_while(|other| **other == byte).count()
 }
 
 /// The commits that a log of Git names, the latest first. Git itself shows only what it can read, and says nothing about
@@ -824,6 +746,8 @@ pub fn clone_directory(home: &Path, repository: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
     use crate::git::definition;
 
     /// The user's repository, with a definition that is not committed yet.
@@ -964,13 +888,13 @@ mod tests {
     const LIST: &str = ":the list.txt";
 
     /// Two sides change what is in the base, so that they conflict. Then somebody resolves that in the worktree. Returns
-    /// what is wrong with the commit.
+    /// what is wrong with the commit, or what became of both sides.
     fn resolution(
         style: &str,
         base: impl Fn(&Git),
         sides: [&dyn Fn(&Git); 2],
         resolve: impl Fn(&Git),
-    ) -> Result<String, String> {
+    ) -> Result<Resolution, String> {
         let directory = tempfile::tempdir().unwrap();
         let user = project(directory.path());
         base(&user);
@@ -998,7 +922,13 @@ mod tests {
         let found = git::definition(&user, None).unwrap();
         let candidate = next.candidate(Some(&last), &found.snapshot, &found.config);
         match candidate.unwrap() {
-            Ok(candidate) => Ok(candidate.commit),
+            Ok(candidate) => {
+                next.show(&next.base).unwrap();
+                let resolution = next.resolution(&last, &candidate.commit).unwrap();
+                let sides = [&resolution.candidate, &resolution.base];
+                assert_eq!(sides, [&last, &next.base]);
+                Ok(resolution)
+            }
             Err(Refusal::Uncommitted(reason) | Refusal::Other(reason)) => Err(reason),
         }
     }
@@ -1010,7 +940,7 @@ mod tests {
         attributes: &str,
         around: [&str; 2],
         resolve: impl Fn(&str) -> String,
-    ) -> Result<String, String> {
+    ) -> Result<Resolution, String> {
         let [ours, theirs] = around;
         let common = if ours == theirs { ours } else { "" };
         let base = |git: &Git| {
@@ -1029,7 +959,6 @@ mod tests {
 
     #[test]
     fn conflict_markers_are_found_whatever_becomes_of_the_file() {
-        const LINES: &str = "1\n2\n3\n4\n5\n6\n7\n8\n9\n";
         const EXAMPLE: &str = "<<<<<<< HEAD\n=======\n>>>>>>> branch\n";
         let base = |git: &Git| write(git, "a.txt", LINES);
         let change = |git: &Git, to: &str, line: &str| {
@@ -1069,6 +998,371 @@ mod tests {
     }
 
     #[test]
+    fn example_hides_no_conflict_marker_that_is_left() {
+        const EXAMPLE: &str = "Example:\n<<<<<<< HEAD\n=======\n>>>>>>> branch\n";
+        // Somebody has only taken out the last marker, which is the only one that no example can contain.
+        let left = |git: &Git, before: &str, after: &str| {
+            let conflict = "<<<<<<< HEAD\nours\n=======\ntheirs\n";
+            write(git, "a.rs", &format!("{before}{conflict}{after}"));
+        };
+        // What the file has in the base and on both sides, and what surrounds the conflict that is left in it.
+        let cases = [
+            // The example is in another file, whichever side has added it.
+            (["1\n", "ours\n", "theirs\n"], ["", ""], "a.rs:1, a.rs:3"),
+            // It is in the same file, and its lines are there once more.
+            (
+                [&*format!("{EXAMPLE}1\n"), "ours\n", "theirs\n"],
+                [EXAMPLE, ""],
+                "a.rs:5, a.rs:7",
+            ),
+            (
+                ["1\n", &*format!("ours\n{EXAMPLE}"), "theirs\n"],
+                ["", EXAMPLE],
+                "a.rs:1, a.rs:3",
+            ),
+        ];
+        for ([base, ours, theirs], [before, after], lines) in cases {
+            for side in [0, 1] {
+                let write = |n: usize, text: &str| {
+                    let text = text.to_string();
+                    move |git: &Git| {
+                        write(git, "a.rs", &text);
+                        if n == side {
+                            write(git, "docs/merging.md", EXAMPLE);
+                        }
+                    }
+                };
+                // What is in the base stays there on both sides.
+                let common = base.strip_suffix("1\n").unwrap();
+                let sides = [ours, theirs].map(|text| format!("{common}{text}"));
+                let sides = [write(0, &sides[0]), write(1, &sides[1])];
+                let sides: [&dyn Fn(&Git); 2] = [&sides[0], &sides[1]];
+                let resolve = |git: &Git| left(git, before, after);
+                let found = resolution("merge", write(2, base), sides, resolve);
+                let reason = found.unwrap_err();
+                assert!(reason.ends_with(&format!("left at {lines}")), "{reason}");
+            }
+        }
+        // Both sides have an example of their own.
+        let [ours, theirs] = ["ours\n", "theirs\n"].map(|text| {
+            let text = format!("{text}{EXAMPLE}");
+            move |git: &Git| write(git, "a.rs", &text)
+        });
+        let both = |git: &Git| write(git, "a.rs", &format!("both\n{EXAMPLE}{EXAMPLE}"));
+        resolution(
+            "merge",
+            |git| write(git, "a.rs", "1\n"),
+            [&ours, &theirs],
+            both,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn example_stays_one_if_the_implementer_renames_the_file() {
+        const EXAMPLE: &str = "Example:\n<<<<<<< HEAD\n=======\n>>>>>>> branch\n";
+        let text = |line: &str| format!("{EXAMPLE}2\n3\n4\n5\n6\n{line}\n");
+        let [base, ours, theirs] = ["7", "ours", "theirs"].map(|line| {
+            let text = text(line);
+            move |git: &Git| write(git, "a.txt", &text)
+        });
+        let rename_with = |line: &'static str| {
+            move |git: &Git| {
+                write(git, "a.txt", &text(line));
+                rename(git, "sub.txt");
+            }
+        };
+        let sides: [&dyn Fn(&Git); 2] = [&ours, &theirs];
+        resolution("merge", &base, sides, rename_with("both")).unwrap();
+        let left = rename_with("<<<<<<< HEAD\nours");
+        let reason = resolution("merge", &base, sides, left).unwrap_err();
+        assert!(reason.ends_with("left at sub.txt:10"), "{reason}");
+    }
+
+    /// What a resolution loses of either side: `candidate` or `target`, the file, `all` or `part`, and how many lines are
+    /// missing and back.
+    fn losses(sides: [&dyn Fn(&Git); 2], resolve: impl Fn(&Git)) -> Vec<String> {
+        let base = |git: &Git| {
+            write(git, "a.txt", LINES);
+            write(git, "b.txt", &LINES.replace('1', "b"));
+            write(git, "image", "1\0");
+            write(git, "dir/1.txt", LINES);
+            write(git, "dir/2.txt", LINES);
+        };
+        let resolution = resolution("merge", base, sides, resolve).unwrap();
+        let lost = resolution.lost.iter().map(|loss| {
+            let side = format!("{:?}", loss.side).to_lowercase();
+            let how = if loss.whole { "all" } else { "part" };
+            let (path, added, removed) = (&loss.path, loss.added, loss.removed);
+            format!("{side} {path} {how} {added} {removed}")
+        });
+        lost.collect()
+    }
+
+    const LINES: &str = "1\n2\n3\n4\n5\n6\n7\n8\n9\n";
+
+    /// `LINES` with other ones in place of some.
+    fn lines_with(changes: &[(char, &str)]) -> String {
+        let mut text = LINES.to_string();
+        for (line, new) in changes {
+            text = text.replace(&format!("{line}\n"), new);
+        }
+        text
+    }
+
+    const NONE: [&str; 0] = [];
+
+    /// Writes `a.txt`.
+    fn a(changes: &[(char, &str)]) -> impl Fn(&Git) + use<> {
+        let text = lines_with(changes);
+        move |git| write(git, "a.txt", &text)
+    }
+
+    /// A candidate has to change something.
+    fn nothing(git: &Git) {
+        write(git, "notes.txt", "Kept.\n");
+    }
+
+    fn and_notes(change: &dyn Fn(&Git)) -> impl Fn(&Git) {
+        move |git| {
+            change(git);
+            nothing(git);
+        }
+    }
+
+    fn remove(git: &Git, path: &str) {
+        fs::remove_file(git.directory().join(path)).unwrap();
+    }
+
+    fn rename(git: &Git, to: &str) {
+        let path = |name: &str| git.directory().join(name);
+        fs::rename(path("a.txt"), path(to)).unwrap();
+    }
+
+    #[test]
+    fn whatever_a_resolution_loses_of_either_side_is_named() {
+        // Three changes to one file: the validation, the errors and the faster way. The target changes the same place, and
+        // another one, where it removes something as well.
+        let ours = a(&[('2', "validate\n"), ('5', "faster\n"), ('8', "errors\n")]);
+        let theirs = |git: &Git| {
+            a(&[('4', ""), ('5', "logged\n"), ('7', "7\nmore\n")])(git);
+            write(git, "new.txt", "new\n");
+            write(git, "b.txt", "b\n");
+        };
+        let sides: [&dyn Fn(&Git); 2] = [&ours, &theirs];
+        let all = [
+            ('2', "validate\n"),
+            ('4', ""),
+            ('5', "faster\nlogged\n"),
+            ('7', "7\nmore\n"),
+            ('8', "errors\n"),
+        ];
+        assert_eq!(losses(sides, a(&all)), NONE);
+        let mut changed = all;
+        changed[4].1 = "8\n";
+        assert_eq!(losses(sides, a(&changed)), ["candidate a.txt part 1 1"]);
+        changed = all;
+        (changed[1].1, changed[3].1) = ("4\n", "7\n");
+        assert_eq!(losses(sides, a(&changed)), ["target a.txt part 1 1"]);
+        changed = all;
+        changed[2].1 = "faster and logged\n";
+        let expected = ["candidate a.txt part 1 0", "target a.txt part 1 0"];
+        assert_eq!(losses(sides, a(&changed)), expected);
+        // Everything from one side. The files that did not conflict count as well.
+        let expected = ["candidate a.txt all 3 2"];
+        let only_theirs = |git: &Git| {
+            theirs(git);
+            nothing(git);
+        };
+        assert_eq!(losses(sides, only_theirs), expected);
+        let only_ours = |git: &Git| {
+            ours(git);
+            remove(git, "new.txt");
+            write(git, "b.txt", &LINES.replace('1', "b"));
+        };
+        let expected = [
+            "target a.txt all 2 1",
+            "target b.txt all 0 8",
+            "target new.txt all 1 0",
+        ];
+        assert_eq!(losses(sides, only_ours), expected);
+        // Whatever else the implementer does is no loss.
+        let more = |git: &Git| {
+            a(&all)(git);
+            write(git, "other.txt", "other\n");
+        };
+        assert_eq!(losses(sides, more), NONE);
+        let elsewhere = |git: &Git| {
+            a(&all)(git);
+            rename(git, "sub.txt");
+        };
+        assert_eq!(losses(sides, elsewhere), NONE);
+
+        // Both have made the same change besides.
+        let ours = a(&[('2', "same\n"), ('5', "ours\n")]);
+        let theirs = a(&[('2', "same\n"), ('5', "theirs\n")]);
+        let both = a(&[('2', "same\n"), ('5', "ours\ntheirs\n")]);
+        assert_eq!(losses([&ours, &theirs], both), NONE);
+        let neither = a(&[('5', "ours\ntheirs\n")]);
+        let expected = ["candidate a.txt part 1 1", "target a.txt part 1 1"];
+        assert_eq!(losses([&ours, &theirs], neither), expected);
+        // It is still there if everything is taken from one side.
+        let expected = ["candidate a.txt part 1 0"];
+        assert_eq!(losses([&ours, &theirs], and_notes(&theirs)), expected);
+    }
+
+    #[test]
+    fn resolution_loses_no_more_than_what_is_missing() {
+        // The last line may not end.
+        let [ours, theirs, both] = ["ours", "theirs", "ours\ntheirs"].map(|last| {
+            let text = format!("{LINES}{last}");
+            move |git: &Git| write(git, "a.txt", &text)
+        });
+        assert_eq!(losses([&ours, &theirs], both), NONE);
+
+        // Lines that were only moved are not counted, but nothing is left of that if the file is as on the other side.
+        let ours = |git: &Git| write(git, "a.txt", "2\n1\n3\n4\n5\n6\n7\n8\n9\n");
+        let theirs = a(&[('2', "theirs\n")]);
+        let expected = ["candidate a.txt all 0 0"];
+        assert_eq!(losses([&ours, &theirs], and_notes(&theirs)), expected);
+
+        // Another file with the same content is no replacement.
+        let ours = a(&[('5', "ours\n")]);
+        let theirs = |git: &Git| {
+            a(&[('5', "theirs\n")])(git);
+            write(git, "p.txt", "same\n");
+            write(git, "q.txt", "same\n");
+        };
+        let without = |git: &Git| {
+            a(&[('5', "ours\ntheirs\n")])(git);
+            remove(git, "q.txt");
+        };
+        let expected = ["target q.txt all 1 0"];
+        assert_eq!(losses([&ours, &theirs], without), expected);
+    }
+
+    #[test]
+    fn new_file_in_a_directory_that_the_other_side_renames_is_not_lost_unnoticed() {
+        let moves = |git: &Git| {
+            let path = |name: &str| git.directory().join(name);
+            fs::rename(path("dir"), path("lib")).unwrap();
+        };
+        let adds = |git: &Git| write(git, "dir/new.txt", "one\ntwo\nthree\n");
+        // Git has put it there, and asks whether that is right.
+        let kept = |git: &Git| {
+            fs::metadata(git.directory().join("lib/new.txt")).unwrap();
+            nothing(git);
+        };
+        let dropped = |git: &Git| {
+            remove(git, "lib/new.txt");
+            nothing(git);
+        };
+        let replaced = |git: &Git| write(git, "lib/new.txt", "other\n");
+        for side in ["candidate", "target"] {
+            let sides: [&dyn Fn(&Git); 2] = match side {
+                "candidate" => [&adds, &moves],
+                _ => [&moves, &adds],
+            };
+            let expected = [format!("{side} dir/new.txt all 3 0")];
+            assert_eq!(losses(sides, kept), NONE);
+            assert_eq!(losses(sides, dropped), expected);
+            assert_eq!(losses(sides, replaced), expected);
+        }
+    }
+
+    #[test]
+    fn renamed_file_loses_nothing_by_that() {
+        // One side has renamed the file, or both have.
+        let ours = |git: &Git| {
+            a(&[('2', "validate\n"), ('5', "ours\n")])(git);
+            rename(git, "c.txt");
+        };
+        let theirs = a(&[('5', "theirs\n"), ('8', "errors\n")]);
+        let c = |changes: &[(char, &str)]| {
+            let text = lines_with(changes);
+            move |git: &Git| write(git, "c.txt", &text)
+        };
+        let both = [
+            ('2', "validate\n"),
+            ('5', "ours\ntheirs\n"),
+            ('8', "errors\n"),
+        ];
+        assert_eq!(losses([&ours, &theirs], c(&both)), NONE);
+        assert_eq!(losses([&theirs, &ours], c(&both)), NONE);
+        let less = c(&both[..2]);
+        assert_eq!(losses([&ours, &theirs], &less), ["target a.txt part 1 1"]);
+        assert_eq!(
+            losses([&theirs, &ours], &less),
+            ["candidate a.txt part 1 1"]
+        );
+        let expected = ["candidate a.txt all 2 1"];
+        assert_eq!(losses([&theirs, &ours], and_notes(&ours)), expected);
+        let old_name = |git: &Git| {
+            remove(git, "c.txt");
+            a(&both)(git);
+        };
+        assert_eq!(
+            losses([&ours, &theirs], old_name),
+            ["candidate c.txt part 0 0"]
+        );
+        let renamed = |git: &Git| {
+            theirs(git);
+            rename(git, "d.txt");
+        };
+        let chosen = |git: &Git| {
+            remove(git, "d.txt");
+            c(&both)(git);
+        };
+        assert_eq!(losses([&ours, &renamed], chosen), ["target d.txt part 0 0"]);
+    }
+
+    #[test]
+    fn whole_file_that_a_resolution_loses_is_named() {
+        // One has changed what the other has deleted.
+        let ours = a(&[('2', "validate\n")]);
+        let theirs = |git: &Git| remove(git, "a.txt");
+        assert_eq!(losses([&ours, &theirs], nothing), ["target a.txt all 0 8"]);
+        let deleted = |git: &Git| {
+            theirs(git);
+            nothing(git);
+        };
+        assert_eq!(
+            losses([&ours, &theirs], deleted),
+            ["candidate a.txt all 1 0"]
+        );
+
+        // Git does not say in the file that it could not merge it.
+        let image = |content: &'static str| move |git: &Git| write(git, "image", content);
+        let sides: [&dyn Fn(&Git); 2] = [&image("ours\0"), &image("theirs\0")];
+        assert_eq!(losses(sides, nothing), ["target image all 1 0"]);
+
+        // The mode, and the order of the lines.
+        let ours = |git: &Git| {
+            a(&[('5', "ours\n")])(git);
+            let path = git.directory().join("b.txt");
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let theirs = |git: &Git| {
+            a(&[('5', "theirs\n")])(git);
+            write(git, "b.txt", "2\nb\n3\n4\n5\n6\n7\n8\n9\n");
+        };
+        let undone = |git: &Git| {
+            a(&[('5', "ours\ntheirs\n")])(git);
+            write(git, "b.txt", &LINES.replace('1', "b"));
+            let path = git.directory().join("b.txt");
+            fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+        };
+        let expected = ["candidate b.txt all 0 0", "target b.txt all 0 0"];
+        assert_eq!(losses([&ours, &theirs], undone), expected);
+        let without_mode = |git: &Git| {
+            undone(git);
+            write(git, "b.txt", "2\nb\n3\n4\n5\n6\n7\n8\n9\nmore\n");
+        };
+        let expected = ["candidate b.txt all 0 0"];
+        assert_eq!(losses([&ours, &theirs], without_mode), expected);
+    }
+
+    #[test]
     fn conflict_markers_of_a_resolution_are_found_and_nothing_else() {
         const EXAMPLE: &str = "Example:\n<<<<<<< HEAD\n=======\n>>>>>>> branch\n";
         type Resolve = fn(&str) -> String;
@@ -1087,7 +1381,7 @@ mod tests {
                 "1, 3, 5",
             ),
             // Only what Git has added counts, although the first line looks the same.
-            ("merge", "", EXAMPLE, same, "9"),
+            ("merge", "", EXAMPLE, same, "5, 7, 9"),
             // Neither other line ends nor a file whose changes Git does not show hide it, and one line is enough.
             ("merge", "", "", windows, "1, 3, 5"),
             ("merge", "*.txt -diff merge", "", same, "1, 3, 5"),

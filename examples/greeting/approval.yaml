@@ -1,4 +1,5 @@
 # Changes the program, which needs a person. The reviewer is wrong about something, and the challenger refutes it.
+# If the target moves, plan checker and reviewer have a second turn.
 plan:
   - - return:
         result:
@@ -6,6 +7,7 @@ plan:
             content: Let greet.sh accept a name, and add a test.
             assumptions: []
 check_plan:
+  - - return: { result: { CheckPlan: [] } }
   - - return: { result: { CheckPlan: [] } }
 implement:
   - - write:
@@ -35,6 +37,13 @@ review:
                   evidence: [File: { path: greet.sh, lines: [2, 3] }]
             assessments: { tests/name.sh: Sound }
             rechecks: {}
+  - - return:
+        result:
+          Review:
+            findings: []
+            assessments: { tests/name.sh: Sound }
+            rechecks:
+              "1": { Holds: { evidence: [File: { path: greet.sh, lines: [3, 3] }] } }
 challenge:
   - - return:
         result:

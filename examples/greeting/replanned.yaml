@@ -1,0 +1,95 @@
+# The first plan misses a requirement, so it is corrected before anybody implements it. Later, reviewer and challenger
+# cannot settle whether the approach itself is a mistake. The arbiter shows that it is, and the work is planned again.
+plan:
+  - - return:
+        result:
+          Plan:
+            content: Let greet.sh always print `Hello` and its first argument.
+            assumptions: []
+  - - return:
+        result:
+          Plan:
+            content: Let greet.sh print `Hello` and its first argument, and the old message if there is none.
+            assumptions: []
+  - - return:
+        result:
+          Plan:
+            content: Let greet.sh always start with the message in messages/greeting.txt, and add a name if there is one.
+            assumptions: []
+check_plan:
+  - - return:
+        result:
+          CheckPlan:
+            - kind: MissingRequirement
+              summary: Without a name nothing may change, but the greeting would end with a comma.
+  - - return: { result: { CheckPlan: [] } }
+  - - return: { result: { CheckPlan: [] } }
+implement:
+  - - write:
+        path: greet.sh
+        content: |
+          #!/bin/sh
+          if [ -n "$1" ]; then
+              printf 'Hello, %s\n' "$1"
+          else
+              cat messages/greeting.txt
+          fi
+    - write:
+        path: tests/name.sh
+        content: |
+          test "$(sh greet.sh 'Ada Lovelace')" = 'Hello, Ada Lovelace'
+    - commit: Greet by name
+    - return: { summary: greet.sh accepts a name. A test covers a name with a space. }
+  - - write:
+        path: greet.sh
+        content: |
+          #!/bin/sh
+          greeting=$(cat messages/greeting.txt)
+          printf '%s\n' "$greeting${1:+, $1}"
+    - commit: Take the greeting from one place
+    - return: { summary: The message is only in messages/greeting.txt again. }
+review:
+  - - return:
+        result:
+          Review:
+            findings:
+              - finding:
+                  kind: Ordinary
+                  severity: High
+                  summary: The greeting is in two places now, so a new message no longer reaches everybody.
+                  evidence: [File: { path: greet.sh, lines: [3, 3] }]
+            assessments: { tests/name.sh: Sound }
+            rechecks: {}
+  - - return:
+        result:
+          Review:
+            findings: []
+            assessments: { tests/name.sh: Sound }
+            rechecks:
+              "1": { Fixed: { evidence: [File: { path: greet.sh, lines: [2, 3] }] } }
+challenge:
+  - - return:
+        result:
+          Challenge:
+            "1":
+              conclusion: Uncertain
+              evidence: [File: { path: messages/greeting.txt, lines: [1, 1] }]
+arbitrate:
+  # It may change files to try something out. That never becomes part of the candidate.
+  - - run: echo Welcome > messages/greeting.txt && sh greet.sh Ada | grep Hello
+    - return:
+        result:
+          Arbitrate:
+            "1":
+              answer:
+                conclusion: Confirmed
+                evidence:
+                  - File: { path: greet.sh, lines: [3, 3] }
+                  - Text: With another message, greet.sh Ada still said Hello.
+              choice: Replan
+              judgment:
+                question: Can the program keep a greeting of its own?
+                selected: No, the plan has to take it from the message
+                alternatives: [Repeat the message in both places]
+                confidence: High
+                lasting_consequences: false

@@ -1,4 +1,4 @@
-//! Complete runs with the real program, Git, processes and database (scenarios 1, 2 and 27, and what protects the user).
+//! Complete runs with the real program, Git, processes and database (scenarios 1, 2, 27 and 28, and what protects the user).
 
 #[path = "common/cli.rs"]
 mod cli;
@@ -709,6 +709,87 @@ fn unsupported_projects_are_refused_before_anything_starts() {
 }
 
 #[test]
+fn inspect_shows_what_every_stage_came_to_and_why() {
+    let replanned = Project::new(include_str!("../examples/greeting/replanned.yaml"));
+    let run = replanned.run(11);
+    let text = replanned.cli(&["inspect", &run]).text;
+    for line in [
+        "\n        Let greet.sh always print `Hello` and its first argument.\n",
+        "\n        MissingRequirement: Without a name nothing may change",
+        "\n        accepted\n",
+        "\n        tests/name.sh has to be assessed\n",
+        "\n        behavior: Passed\n",
+        "\n        raised [High]: The greeting is in two places now, so a new message no longer reaches everybody. (greet.sh:3-3)\n",
+        "\n        tests/name.sh is sound\n",
+        "\n        finding 1: Uncertain (messages/greeting.txt:1-1)\n",
+        "\n        finding 1: Confirmed (greet.sh:3-3, \"With another message, greet.sh Ada still said Hello.\"), chose Replan: ",
+        "\n        raised nothing\n",
+        "\n        finding 1 is fixed (greet.sh:2-3)\n",
+    ] {
+        assert!(text.contains(line), "{line}: {text}");
+    }
+    replanned.decide(&run, "approve", 0);
+    let text = replanned.cli(&["inspect", &run]).text;
+    let merged = format!("\n        Merged({:?})\n", replanned.main());
+    assert!(text.contains(&merged), "{text}");
+}
+
+/// Scenario 28.
+#[test]
+fn defect_that_is_found_after_the_merge_is_recorded_with_run_and_commit() {
+    let project = Project::new(APPROVAL);
+    let run = project.run(11);
+    let add = |text: &str| project.cli(&["defect", "add", &run, "--message", text]);
+    let early = add("Too early.");
+    assert_eq!(early.code, 2);
+    assert!(early.text.contains("has not merged"), "{}", early.text);
+    project.decide(&run, "approve", 0);
+    let merged = project.main();
+    // The target moves on, and the commit stays the same.
+    project.write("other.txt", "1\n");
+    project.commit("Other");
+    let before = project.inspect(&run);
+    assert_eq!(before["defects"], serde_json::json!([]));
+
+    let first = add("Names with two spaces lose one.");
+    assert_eq!(first.code, 0, "{}", first.text);
+    assert!(first.text.contains(&merged), "{}", first.text);
+    assert_eq!(add("An empty name greets nobody.").code, 0);
+    assert_eq!(add(" ").code, 2);
+    let nobody = project.cli(&["defect", "add", "nobody", "--message", "?"]);
+    assert_eq!(nobody.code, 2, "{}", nobody.text);
+    let inside = project.cli_with(
+        &["defect", "add", &run, "--message", "From a stage."],
+        &[("PROCESSFILE_RUN", &run)],
+    );
+    assert_eq!(inside.code, 2, "{}", inside.text);
+
+    let after = project.inspect(&run);
+    let messages = [
+        "Names with two spaces lose one.",
+        "An empty name greets nobody.",
+    ];
+    assert_eq!(after["defects"].as_array().unwrap().len(), 2);
+    for (n, message) in messages.iter().enumerate() {
+        let defect = &after["defects"][n];
+        assert_eq!(defect["number"], n + 1);
+        assert_eq!(defect["message"], *message);
+        assert_eq!(defect["run"], run.as_str());
+        assert_eq!(defect["merge_commit"], merged.as_str());
+        assert!(defect["recorded_at"].as_str().unwrap().starts_with("20"));
+    }
+    let text = project.cli(&["inspect", &run]).text;
+    assert!(text.contains(&format!("merged by run {run} as {merged}")));
+    assert!(messages.iter().all(|m| text.contains(m)), "{text}");
+    // Nothing else is different, and everything can still be repeated.
+    for part in ["status", "validity", "run", "events"] {
+        assert_eq!(after[part], before[part]);
+    }
+    let store = processfile::store::Store::open(&project.home()).unwrap();
+    store.replay(&run).unwrap();
+}
+
+#[test]
 fn usage_is_recorded_as_a_pattern_without_values() {
     let project = Project::new(AUTOMATIC);
     // Nothing is created only to record something.
@@ -733,6 +814,8 @@ fn usage_is_recorded_as_a_pattern_without_values() {
         &["status", secret],
         &[("PROCESSFILE_RUN", &run), ("PROCESSFILE_ATTEMPT", "3")],
     );
+    project.cli(&["defect", "add", &run, "--message", secret, "--severty=high"]);
+    project.cli(&["defect", "remvoe", secret]);
     let file = project.home().join("diagnostics.jsonl");
     let text = fs::read_to_string(&file).unwrap();
     assert!(
@@ -743,7 +826,7 @@ fn usage_is_recorded_as_a_pattern_without_values() {
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert_eq!(lines.len(), 7, "{text}");
+    assert_eq!(lines.len(), 9, "{text}");
     assert_eq!(lines[0]["command"], "run");
     assert_eq!(lines[0]["exit_code"], 0);
     assert_eq!(lines[1]["command"], "inspcet");
@@ -762,6 +845,10 @@ fn usage_is_recorded_as_a_pattern_without_values() {
         (&lines[6]["run"], &lines[6]["attempt"]),
         (&run.into(), &"3".into())
     );
+    assert_eq!(lines[7]["command"], "defect add");
+    assert_eq!(lines[7]["known_options"], serde_json::json!(["message"]));
+    assert_eq!(lines[7]["unknown_options"], serde_json::json!(["severty"]));
+    assert_eq!(lines[8]["command"], "defect remvoe");
 
     // If nothing can be recorded, nobody notices.
     fs::remove_file(&file).unwrap();

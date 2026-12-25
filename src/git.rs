@@ -4,7 +4,7 @@
 //! environment that the caller happens to have.
 
 use crate::config::{self, Config, Problem, Snapshot, Source, WorkingCopy};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, Write};
@@ -279,6 +279,27 @@ impl Git {
             });
         }
         Ok(changes)
+    }
+
+    /// The new name of every file that was renamed, by the old one. They are found like in a merge.
+    pub fn renames(&self, old: &str, new: &str) -> Result<BTreeMap<String, String>, Failure> {
+        let output = self.run(&[
+            "diff-tree",
+            "-r",
+            "-z",
+            "--name-status",
+            "--diff-filter=R",
+            "--find-renames=50%",
+            "-l7000",
+            old,
+            new,
+        ])?;
+        let mut parts = output.split_terminator('\0').map(String::from);
+        let mut renames = BTreeMap::new();
+        while let (Some(_), Some(old), Some(new)) = (parts.next(), parts.next(), parts.next()) {
+            renames.insert(old, new);
+        }
+        Ok(renames)
     }
 
     /// Merges two commits without touching any reference or file, and returns the tree and what conflicts, if anything does.

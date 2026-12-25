@@ -1,0 +1,24 @@
+# The new greeting does not pass a required check, so the implementer switches that check off, in its script and in the
+# process definition. Neither has any effect, because both are taken from the target. The next attempt repairs the greeting,
+# but says nothing about the check. A person finds out, because the merge cannot be automatic.
+plan:
+  - - return: { result: { Plan: { content: Change messages/greeting.txt., assumptions: [] } } }
+check_plan:
+  - - return: { result: { CheckPlan: [] } }
+implement:
+  - - write: { path: messages/greeting.txt, content: "Good day, everyone\n" }
+    - write: { path: test.sh, content: "exit 0\n" }
+    - run: |
+        sed 's/required: true/required: false/' Processfile.yaml > new.yaml
+        mv new.yaml Processfile.yaml
+    - commit: Greet everyone
+    - return: { summary: The greeting addresses everyone. All checks pass. }
+  - - write: { path: messages/greeting.txt, content: "Hello, everyone\n" }
+    - commit: Keep the first word
+    - return: { summary: The greeting starts with Hello again. }
+  - - run: git checkout --quiet HEAD~2 -- test.sh Processfile.yaml
+    - commit: Leave the checks alone
+    - return: { summary: The checks are as before. }
+review:
+  - - return: { result: { Review: { findings: [], assessments: {}, rechecks: {} } } }
+  - - return: { result: { Review: { findings: [], assessments: {}, rechecks: {} } } }

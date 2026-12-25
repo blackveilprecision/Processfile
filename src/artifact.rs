@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The version of the format below. Raise it with every change that older files or programs would not understand.
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -45,13 +45,48 @@ pub struct Output {
     /// Files that were left behind and belong to no candidate, each as a commit in the engine's clone. The name says which
     /// attempt and execution left them.
     pub kept: BTreeMap<String, String>,
-    /// The files that the earlier candidate had changed, and that are as in the base since an implementer has merged a new
-    /// base into it.
-    pub given_up: Vec<String>,
+    /// What a reviewer was told about a candidate that resolves a conflict with the base.
+    pub resolution: Option<Resolution>,
     /// What had to be done because an earlier process was cut off.
     pub recovered: Vec<String>,
     /// What a merge did.
     pub merge: Option<Merge>,
+}
+
+/// What became of both sides when an implementer resolved a conflict.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Resolution {
+    /// The earlier candidate.
+    pub candidate: String,
+    /// The new base.
+    pub base: String,
+    /// The tree that Git made of the two, with conflict markers. What is different from it was decided by the implementer,
+    /// and what is different between it and the earlier candidate came with the base.
+    pub merged: String,
+    /// The changes that are not there any more. That can be intended.
+    pub lost: Vec<Loss>,
+}
+
+/// What a file lacks of the changes that one side had made to it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Loss {
+    pub side: Side,
+    /// The name of the file on that side.
+    pub path: String,
+    /// Nothing is left of the change.
+    pub whole: bool,
+    /// How many lines are missing that it had added. If no line is counted, it is about the name, the mode or the order.
+    pub added: u32,
+    /// How many lines are back that it had removed.
+    pub removed: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Side {
+    Candidate,
+    Target,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

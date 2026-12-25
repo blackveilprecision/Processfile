@@ -1,0 +1,13 @@
+# The same change as in automatic.yaml, but the implementer is still at work when the program is killed.
+plan:
+  - - return: { result: { Plan: { content: Change messages/greeting.txt., assumptions: [] } } }
+check_plan:
+  - - return: { result: { CheckPlan: [] } }
+implement:
+  - - write: { path: messages/greeting.txt, content: "Hello, everyone\n" }
+    - run: touch "$PROCESSFILE_HOME/implementing"
+    - run: until [ -e "$PROCESSFILE_HOME/continue" ]; do sleep 0.1; done
+    - commit: Greet everyone
+    - return: { summary: The greeting now addresses everyone. }
+review:
+  - - return: { result: { Review: { findings: [], assessments: {}, rechecks: {} } } }

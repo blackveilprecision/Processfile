@@ -302,6 +302,13 @@ fn conflicting(resolve: &[&str], review: &[&str]) -> Project {
     project
 }
 
+/// What the reviews were told about the resolution of a conflict.
+fn resolutions(inspected: &Value) -> Vec<Value> {
+    let events = inspected["events"].as_array().unwrap().iter();
+    let told = events.map(|event| event["content"]["Output"]["resolution"].clone());
+    told.filter(|resolution| !resolution.is_null()).collect()
+}
+
 const ASSESSED: &str = "return: { result: { Review: { findings: [], assessments: { tests/more.sh: Sound }, rechecks: {} } } }";
 const RESOLVE: &str = "run: grep -q '<<<<<<<' messages/greeting.txt && test -e other.txt && test -e tests/more.sh\n    \
      - run: echo 'Hello, all of you' > messages/greeting.txt\n    - commit: Resolve\n    - return: { summary: Both. }";
@@ -332,7 +339,8 @@ fn conflict_is_resolved_by_the_implementer_of_the_new_base() {
     assert!(parents.ends_with(&format!(" {target}")), "{parents}");
     let text = project.cli(&["inspect", &run]).text;
     assert!(text.contains("conflicts with the candidate"), "{text}");
-    assert!(!text.contains("of the earlier candidate is gone"), "{text}");
+    // The new line takes the place of both.
+    assert!(text.contains("resolves a conflict between"), "{text}");
 }
 
 #[test]
@@ -360,18 +368,90 @@ fn resolution_cannot_drop_anything_silently() {
     let project = conflicting(&[drop], &[PASS, PASS, ASSESSED]);
     let run = project.run(0);
     let inspected = project.inspect(&run);
-    let events = inspected["events"].as_array().unwrap().iter();
-    let given_up = events.filter_map(|e| e["content"]["Output"]["given_up"].as_array());
-    let given_up: Vec<_> = given_up.filter(|paths| !paths.is_empty()).collect();
-    assert_eq!(
-        given_up,
-        [&vec![
-            json!("messages/greeting.txt"),
-            json!("tests/more.sh")
-        ]]
-    );
+    let lost = |side: &str, path: &str, added: u32, removed: u32| json!({ "side": side, "path": path, "whole": true, "added": added, "removed": removed });
+    let expected = json!([
+        lost("Candidate", "messages/greeting.txt", 1, 0),
+        lost("Candidate", "tests/more.sh", 1, 0),
+    ]);
+    assert_eq!(resolutions(&inspected).last().unwrap()["lost"], expected);
     let failures = inspected["run"]["failures"].to_string();
     assert!(failures.contains("was not assessed"), "{failures}");
+}
+
+/// The reviewer keeps what it was told, and says nothing about it.
+const NOTE: &str = "run: cp \"$PROCESSFILE_RESOLUTION\" \"$PROCESSFILE_HOME/../told\"";
+
+#[test]
+fn reviewer_is_told_what_a_resolution_loses_within_a_file() {
+    // Both sides change the first line. The candidate also checks its argument, and the target also says goodbye.
+    let program = |last: &str, check: &str, bye: &str| {
+        ["#!/bin/sh", check, "# 3", "# 4", bye, "# 6", "# 7", last]
+            .map(|line| format!("{line}\n"))
+            .concat()
+    };
+    let turn = |text: &str| {
+        let write = json!({ "write": { "path": "greet.sh", "content": text } });
+        format!("{write}\n    - commit: Change\n    - return: {{ summary: Done. }}")
+    };
+    let greet = "cat messages/greeting.txt";
+    let ours = turn(&program(&format!("{greet} # ours"), "test $# -lt 2", "# 5"));
+    let theirs = program(&format!("{greet} # theirs"), "# 2", "echo Bye >&2");
+    let resolved = |check: &str, bye: &str| turn(&program(&format!("{greet} # both"), check, bye));
+    let cases = [
+        // Nothing but the line that conflicted, which now is another one.
+        (resolved("test $# -lt 2", "echo Bye >&2"), 1, 1),
+        (resolved("# 2", "echo Bye >&2"), 2, 1),
+        (resolved("test $# -lt 2", "# 5"), 1, 2),
+    ];
+    each(cases, |(resolve, ours_lost, theirs_lost)| {
+        // The first attempt to resolve it fails a check, and so the reviewer sees only the second one.
+        let broken = "run: echo 'exit 3' > greet.sh\n    - commit: Broken\n    - return: { summary: Broken. }";
+        let first = then(
+            "run: grep -q ours greet.sh",
+            &then("run: test -z \"$PROCESSFILE_RESOLUTION\"", MOVE),
+        );
+        let stages: [(&str, &[&str]); 2] = [
+            ("implement", &[&ours, broken, &resolve]),
+            ("review", &[&then(&first, PASS), &then(NOTE, PASS)]),
+        ];
+        let project = moving(
+            &stages,
+            &format!("cp ../theirs.sh greet.sh; {COMMIT} Theirs"),
+        );
+        std::fs::write(project.path("../theirs.sh"), &theirs).unwrap();
+        project.write("greet.sh", &program(greet, "# 2", "# 5"));
+        project.commit("Longer");
+        // Nobody has to decide because of what is lost, only because of the path.
+        let run = project.run(11);
+        let waits = project.status(&run)["reason"].to_string();
+        assert!(waits.contains("not in `automatic_paths`"), "{waits}");
+        assert!(!waits.contains(';'), "{waits}");
+        let inspected = project.inspect(&run);
+        let told = std::fs::read(project.path("../told")).unwrap();
+        let told: Value = serde_json::from_slice(&told).unwrap();
+        assert_eq!(resolutions(&inspected), std::slice::from_ref(&told));
+        // Everything can be looked up.
+        let cause = &inspected["run"]["requests"][0]["cause"]["BaseConflict"];
+        assert_eq!(told["candidate"], cause["candidate"]);
+        assert_eq!([&told["base"], &cause["base"]], [&json!(project.main()); 2]);
+        let candidate = project.status(&run)["candidate"].clone();
+        let commits = [&told["merged"], &candidate].map(|commit| commit.as_str().unwrap());
+        let decided = project.clone(&["diff", commits[0], commits[1]]);
+        assert!(decided.contains("-<<<<<<< HEAD"), "{decided}");
+        let part = |side: &str, added: u32| json!({ "side": side, "path": "greet.sh", "whole": added == 2, "added": added, "removed": added - 1 });
+        let expected = [part("Candidate", ours_lost), part("Target", theirs_lost)];
+        assert_eq!(told["lost"], json!(expected));
+        let text = project.cli(&["inspect", &run]).text;
+        for (side, added) in [("earlier candidate", ours_lost), ("target", theirs_lost)] {
+            // Each side has changed two lines.
+            let how = if added == 2 { "ALL" } else { "PART" };
+            let line = format!("greet.sh: {how} of the change of the {side} is gone ({added} ");
+            assert!(text.contains(&line), "{text}");
+        }
+        Store::open(&project.home()).unwrap().replay(&run).unwrap();
+        project.decide(&run, "approve", 0);
+        assert_merged(&project, &run, told["base"].as_str().unwrap());
+    });
 }
 
 #[test]
@@ -553,7 +633,8 @@ fn check_that_replaces_a_test_that_disappeared_has_to_go_on_passing() {
     project.decide_with(&run, &again, 11);
     let inspected = project.inspect(&run);
     let cause = &inspected["run"]["requests"][1]["cause"];
-    assert_eq!(cause["ReplacementLost"], json!(["tests/more.sh"]));
+    let lost = json!({ "items": ["tests/more.sh"], "findings": [] });
+    assert_eq!(cause["EvidenceLost"], lost);
     let failures = inspected["run"]["failures"].to_string();
     assert!(failures.contains("was not assessed"), "{failures}");
     let target = project.main();
@@ -847,6 +928,18 @@ fn assert_as_expected(project: &Project, run: &str, way: Way, expected: &[String
         project.decide(run, "approve", 0);
     }
     assert_merged(project, run, &target);
+    // Whoever was killed, the reviewer was told what became of the conflict. The implementer has kept its own line.
+    let resolutions = resolutions(&project.inspect(run));
+    let mut lost: Vec<_> = resolutions.iter().map(|r| &r["lost"]).collect();
+    // An attempt that was interrupted says so, too.
+    lost.dedup();
+    let line = json!([{ "side": "Target", "path": "messages/greeting.txt", "whole": true, "added": 1, "removed": 0 }]);
+    let expected = if way == Way::Conflicts {
+        &[&line][..]
+    } else {
+        &[]
+    };
+    assert_eq!(lost, expected);
     let place = |rest: &str| format!("refs/processfile/{run}/{rest}");
     let names = |rest: &str| project.clone(&["for-each-ref", "--format=%(refname)", &place(rest)]);
     let refreshed = place(&format!("refreshed-{target}"));

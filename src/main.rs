@@ -84,6 +84,11 @@ enum Command {
         #[arg(long)]
         message: Option<String>,
     },
+    /// Keep track of defects that were found after the merge
+    Defect {
+        #[command(subcommand)]
+        command: DefectCommand,
+    },
     #[command(name = supervisor::COMMAND, hide = true)]
     Supervise { directory: PathBuf },
     #[command(name = supervisor::LAUNCH, hide = true)]
@@ -94,6 +99,17 @@ enum Command {
         output: PathBuf,
         stage: String,
         turn: usize,
+    },
+}
+
+#[derive(Subcommand)]
+enum DefectCommand {
+    /// Record a defect in what a run has merged. This changes nothing else
+    Add {
+        run: String,
+        /// What is wrong
+        #[arg(long)]
+        message: String,
     },
 }
 
@@ -139,9 +155,10 @@ impl From<Failure> for Trouble {
 impl From<Error> for Trouble {
     fn from(error: Error) -> Self {
         match error {
-            Error::NoSuchRun(_) | Error::OtherRules { .. } | Error::Unsupported(_) => {
-                Self::Invalid(error.to_string())
-            }
+            Error::NoSuchRun(_)
+            | Error::NotMerged(_)
+            | Error::OtherRules { .. }
+            | Error::Unsupported(_) => Self::Invalid(error.to_string()),
             error => Self::Internal(error.into()),
         }
     }
@@ -211,6 +228,9 @@ fn execute(command: Command) -> Result<u8, Trouble> {
             stage,
             message,
         } => decide(&run, choice(action, stage, message)?, &point),
+        Command::Defect {
+            command: DefectCommand::Add { run, message },
+        } => add_defect(&run, &message),
         Command::Supervise { directory } => {
             supervisor::supervise(&directory)?;
             Ok(0)
@@ -481,4 +501,17 @@ fn decide(id: &str, action: Action, point: &str) -> Result<u8, Trouble> {
             Ok(0)
         }
     }
+}
+
+fn add_defect(run: &str, message: &str) -> Result<u8, Trouble> {
+    outside_of_stages()?;
+    if message.trim().is_empty() {
+        return Err(Invalid("--message: say what is wrong".into()).into());
+    }
+    let defect = Store::open(&home()?)?.add_defect(run, message)?;
+    println!(
+        "Defect {} of run {run} is recorded, which was merged as {}. See `processfile inspect {run}`",
+        defect.number, defect.merge_commit
+    );
+    Ok(0)
 }

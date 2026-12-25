@@ -21,14 +21,25 @@ use std::{collections::BTreeSet, fmt};
 /// Marks the database as ours ("PrFi").
 const APPLICATION: i32 = 0x5072_4669;
 /// The version of the stored form of `Run`. Raise it with every change that older state cannot be read with.
-const STATE_VERSION: u32 = 6;
+const STATE_VERSION: u32 = 7;
 /// The schema, one step per version. Steps are only ever added.
-const MIGRATIONS: [&str; 3] = [
+const MIGRATIONS: [&str; 4] = [
     include_str!("schema.sql"),
     // The Git repository that the run works for. Simulated runs have none.
     "ALTER TABLE runs ADD COLUMN repository TEXT;",
     // Rises whenever a process takes over the run.
     "ALTER TABLE runs ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0;",
+    // What people found out after the merge. A run that has ended does not change by that, so these are no events.
+    "CREATE TABLE defects (
+        run TEXT NOT NULL REFERENCES runs,
+        number INTEGER NOT NULL,
+        merge_commit TEXT NOT NULL,
+        message TEXT NOT NULL,
+        recorded_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ')),
+        PRIMARY KEY (run, number)
+    ) STRICT;
+    CREATE TRIGGER defects_keep BEFORE UPDATE ON defects BEGIN SELECT RAISE(ABORT, 'defects never change'); END;
+    CREATE TRIGGER defects_stay BEFORE DELETE ON defects BEGIN SELECT RAISE(ABORT, 'defects never change'); END;",
 ];
 
 pub struct Store {
@@ -87,6 +98,16 @@ pub enum Entry {
     Event(Event),
 }
 
+/// Something that is wrong with what a run has merged.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Defect {
+    pub number: u32,
+    pub run: String,
+    pub merge_commit: String,
+    pub message: String,
+    pub recorded_at: String,
+}
+
 /// The state of the artifact files.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ArtifactReport {
@@ -106,6 +127,7 @@ pub enum Error {
     IdReused(String),
     RunExists(String),
     NoSuchRun(String),
+    NotMerged(String),
     NoSuchSnapshot(Digest),
     /// The process does not follow from its snapshot.
     OtherProcess,
@@ -146,6 +168,7 @@ impl fmt::Display for Error {
             Self::IdReused(id) => write!(f, "another event has the identifier `{id}`"),
             Self::RunExists(id) => write!(f, "run `{id}` exists already"),
             Self::NoSuchRun(id) => write!(f, "there is no run `{id}`"),
+            Self::NotMerged(id) => write!(f, "run `{id}` has not merged anything"),
             Self::NoSuchSnapshot(id) => write!(f, "there is no snapshot {}", id.as_str()),
             Self::OtherProcess => write!(f, "the process does not follow from its snapshot"),
             Self::NoOutput => write!(
@@ -471,6 +494,43 @@ impl Store {
             Body::Task(text) => Ok(text),
             Body::Output(_) => Err(Error::Damaged("the task is something else".into())),
         }
+    }
+
+    // Defects
+
+    /// Records a defect together with the commit that brought it into the target.
+    pub fn add_defect(&mut self, run: &str, message: &str) -> Result<Defect, Error> {
+        let (state, _) = read_run(&self.db, run)?;
+        let merged = state.evidence().iter().find_map(|e| match &e.result {
+            StageResult::Merge(MergeResult::Merged(commit)) => Some(commit),
+            _ => None,
+        });
+        let merged = merged.ok_or_else(|| Error::NotMerged(run.into()))?;
+        let number = self.db.query_row(
+            "INSERT INTO defects (run, number, merge_commit, message)
+             SELECT ?1, count(*) + 1, ?2, ?3 FROM defects WHERE run = ?1 RETURNING number",
+            params![run, merged, message],
+            |row| row.get::<_, u32>(0),
+        )?;
+        let mut defects = self.defects(run)?;
+        Ok(defects.swap_remove(number as usize - 1))
+    }
+
+    pub fn defects(&self, run: &str) -> Result<Vec<Defect>, Error> {
+        let mut query = self.db.prepare(
+            "SELECT number, run, merge_commit, message, recorded_at FROM defects
+             WHERE run = ?1 ORDER BY number",
+        )?;
+        let defects = query.query_map([run], |row| {
+            Ok(Defect {
+                number: row.get(0)?,
+                run: row.get(1)?,
+                merge_commit: row.get(2)?,
+                message: row.get(3)?,
+                recorded_at: row.get(4)?,
+            })
+        })?;
+        Ok(defects.collect::<Result<_, _>>()?)
     }
 
     // Artifacts

@@ -43,13 +43,19 @@ struct Line<'a> {
 /// Reduces what was typed to a pattern.
 pub fn usage(cli: &clap::Command, arguments: &[String]) -> Usage {
     let mut arguments = arguments.iter().peekable();
-    let command = arguments.next_if(|a| !a.starts_with('-'));
-    let known = command.and_then(|name| cli.find_subcommand(name));
+    let (mut known, mut command) = (cli, Vec::new());
+    while known.has_subcommands()
+        && let Some(name) = arguments.next_if(|a| !a.starts_with('-'))
+    {
+        let Some(found) = known.find_subcommand(name) else {
+            command.push(name_or_unnamed(name));
+            break;
+        };
+        command.push(found.get_name().into());
+        known = found;
+    }
     let mut usage = Usage {
-        command: command.map(|name| match known {
-            Some(known) => known.get_name().into(),
-            None => name_or_unnamed(name),
-        }),
+        command: (!command.is_empty()).then(|| command.join(" ")),
         known_options: BTreeSet::new(),
         unknown_options: BTreeSet::new(),
     };
@@ -65,10 +71,8 @@ pub fn usage(cli: &clap::Command, arguments: &[String]) -> Usage {
             Some((name, value)) => (name, Some(value)),
             None => (name, None),
         };
-        let option = known
-            .unwrap_or(cli)
-            .get_arguments()
-            .find(|o| o.get_long() == Some(name));
+        let mut options = known.get_arguments();
+        let option = options.find(|option| option.get_long() == Some(name));
         let Some(option) = option else {
             if name == "help" || name == "version" {
                 usage.known_options.insert(name.into());

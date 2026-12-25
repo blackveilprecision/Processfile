@@ -865,7 +865,12 @@ fn conflict_with_the_base_is_resolved_by_an_implementer_after_the_plan_was_check
     let cause = &sim.run.requests()[0].cause;
     let base = sim.run.process().base.clone();
     let paths = ["file".to_string()].into();
-    assert_eq!(cause, &Cause::BaseConflict { base, paths });
+    let expected = Cause::BaseConflict {
+        base,
+        candidate: earlier.unwrap().commit,
+        paths,
+    };
+    assert_eq!(cause, &expected);
     // The whole change is reviewed again.
     assert_eq!(sim.until(Review).since, None);
     assert_eq!(sim.drive()[1..], [Implement, Test, Review, PreMerge, Merge]);

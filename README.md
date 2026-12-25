@@ -1,0 +1,80 @@
+# Processfile
+
+**Development Process as Code.** A project describes in `Processfile.yaml` how changes are planned, implemented, checked, reviewed and merged. Processfile takes a task through that process: agents do the work, the project's own commands check it, and a deterministic engine decides what comes next. It says why, and nothing is merged that was not examined.
+
+**Status:** Milestone 1a. The whole process works, from a task to a local merge, but every agent is a *mock* that plays a script. Codex and Claude Code follow in Milestone 1b, so there is no use for it in real projects yet. The [roadmap](https://github.com/blackveilprecision/Processfile/issues/1) shows the progress.
+
+## Try it
+
+You need macOS or Linux, [Rust](https://rustup.rs) 1.89 or later with a C compiler, and Git 2.38 or later. Only the first build needs the network, for the dependencies.
+
+```sh
+git clone https://github.com/blackveilprecision/Processfile
+cd Processfile
+sh examples/greeting/demo.sh
+```
+
+This builds the program and works on six tasks in temporary repositories, which are removed at the end. It prints every command, and ends with `All six runs went as expected.`
+
+| Run | What happens |
+|---|---|
+| `automatic` | Everything succeeds. The policy allows this change to be merged automatically |
+| `replanned` | The plan is rejected before it is implemented, and again because of the review. A person approves the merge |
+| `dispute` | A check fails, then the review rejects the change. A last question cannot be settled, so it is decided provisionally, and only the merge waits for a person |
+| `interrupted` | The program is killed while the implementer works, and again in the middle of the merge. Nothing is lost or done twice |
+| `moved` | Somebody changes `main` while a person decides. The approval no longer counts, and the change is examined again on the new `main` |
+| `disabled` | The candidate disables a required check. That has no effect, and a person is told |
+
+The scripts of the agents are next to [demo.sh](examples/greeting/demo.sh), and the process is in [Processfile.yaml](examples/greeting/project/Processfile.yaml).
+
+### Step by step
+
+This is the second run by hand, in a repository of your own:
+
+```sh
+cargo build
+alias processfile="$PWD/target/debug/processfile"
+export PROCESSFILE_HOME="$(mktemp -d)"
+task="$PWD/examples/greeting/approval.md"
+project="$(mktemp -d)"
+cp -R examples/greeting/project/. "$project"
+cp examples/greeting/replanned.yaml "$project/.processfile/mock.yaml"
+cd "$project"
+git init --initial-branch=main && git add --all && git commit -m Initial
+
+processfile validate
+processfile run --input "$task"
+```
+
+The run stops with `awaiting_human`, the reason, and the commands that are possible now. Look at what happened, and approve it with the command that was printed:
+
+```sh
+processfile inspect <run>
+processfile decide <run> approve --for <id>
+sh greet.sh Ada
+```
+
+## Commands
+
+| Command | Purpose |
+|---|---|
+| `processfile validate` | Check the process definition on the target branch, or with `--worktree` the files on disk |
+| `processfile run --input <file>` | Start a run, and work on it until it completes, pauses or needs a person |
+| `processfile status [run]` | Where runs stand, why, and what is possible now |
+| `processfile inspect <run>` | Everything that is recorded: evidence, findings, decisions, defects and events |
+| `processfile resume <run>` | Continue a run that is paused, or whose process was killed |
+| `processfile decide <run> <action> --for <id>` | Answer what a run waits for |
+| `processfile defect add <run> --message <text>` | Record a defect that was found after the merge |
+
+`status` and `inspect` print JSON with `--json`. The exit code is 0 if the command succeeded or the run completed, 1 after an internal error, 2 if the usage or the configuration is wrong, 10 if the run is paused, 11 if it waits for a person, and 12 if it was stopped.
+
+Runs are kept in `~/.local/state/processfile`, or in `PROCESSFILE_HOME`, and never in your repository. Agents and checks run with your rights: they are separated from your checkout, but not locked in.
+
+`diagnostics.jsonl` in the same directory notes which commands and options were used, never their values. Nothing is sent anywhere.
+
+## More
+
+- [Vision](docs/vision.md): the purpose and the goals
+- [Architecture](docs/architecture.md): how it behaves, and what is guaranteed
+- [Milestone 1a](docs/milestones/1a-mock-workflow.md): what this version covers
+- [AGENTS.md](AGENTS.md): how to work on this repository. `sh scripts/check.sh` runs everything that has to pass

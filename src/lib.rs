@@ -19,6 +19,7 @@ pub mod merge;
 pub mod model;
 pub mod policy;
 pub mod provenance;
+pub mod resolution;
 pub mod runtime;
 pub mod store;
 pub mod supervisor;

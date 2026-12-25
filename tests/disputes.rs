@@ -1315,6 +1315,71 @@ fn replacement_that_fails_later_replaces_nothing() {
 }
 
 #[test]
+fn finding_that_a_check_settled_is_considered_again_once_that_check_fails() {
+    // The challenger relies on advice, which stops working later. Nothing else would have the finding looked at.
+    let check = |attempt: u32| json!([{ "Check": { "name": "advice", "attempt": attempt } }]);
+    let holds = |evidence: Value| json!({ "1": { "Holds": { "evidence": evidence } } });
+    let reopened = json!({ "1": { "Reopened": { "evidence": file() } } });
+    let cases = [
+        // Another reason keeps it settled. The check that failed is none.
+        (holds(file()), "", "Rejected"),
+        (holds(check(8)), "Challenge", "PreExisting"),
+        (reopened, "Challenge", "PreExisting"),
+    ];
+    each(cases, |(recheck, more, disposition)| {
+        let program = "#!/bin/sh\ncat messages/greeting.txt # as before\n";
+        let project = Script::new()
+            .then("implement", &[implement(&[("greet.sh", program)])])
+            .then(
+                "review",
+                &[
+                    review(json!([finding("It is slow", Value::Null)]), json!({})),
+                    pass(),
+                    review(json!([]), recheck),
+                ],
+            )
+            .then(
+                "challenge",
+                &[
+                    answers(&[("1", "Refuted", check(4))]),
+                    answers(&[("1", "PreExisting", file())]),
+                ],
+            )
+            .project();
+        let advice = "checks:\n  advice: { command: 'test -e \"$PROCESSFILE_HOME/../works\"', run_on: [post_implementation], required: false }";
+        project.replace("Processfile.yaml", "checks:", advice);
+        project.commit("Advice");
+        fs::write(project.path("../works"), "").unwrap();
+        let run = project.run(11);
+        let first = "Plan CheckPlan Implement Test Review Challenge PreMerge";
+        assert_stages(&project, &run, first);
+        assert_eq!(
+            findings(&project, &run)["1"]["relies_on"],
+            json!(["advice"])
+        );
+        let text = project.cli(&["inspect", &run]).text;
+        assert!(text.contains("the check `advice` ceases to pass"), "{text}");
+
+        fs::remove_file(project.path("../works")).unwrap();
+        let again = ["repeat", "--stage", "test", "--message", "Still fast?"];
+        project.decide_with(&run, &again, 11);
+        // A review that says nothing about it is incomplete. What was checked before the merge is as good as before.
+        let expected = format!("{first} Test Review! Review {more}");
+        assert_stages(&project, &run, &expected);
+        assert!(failures(&project, &run).contains("was not answered"));
+        let state = state(&project, &run);
+        let lost = json!({ "items": [], "findings": [1] });
+        assert_eq!(state["requests"][1]["cause"]["EvidenceLost"], lost);
+        let settled = &state["findings"]["1"];
+        assert_eq!(settled["disposition"], disposition);
+        assert_eq!(settled["relies_on"], json!([]));
+        let store = processfile::store::Store::open(&project.home()).unwrap();
+        store.replay(&run).unwrap();
+        project.decide(&run, "approve", 0);
+    });
+}
+
+#[test]
 fn authorization_flag_survives_the_attempt_that_raised_it() {
     let flagged = |mut turn: Value| {
         let actions = turn.as_array_mut().unwrap();

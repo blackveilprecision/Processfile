@@ -51,11 +51,28 @@ impl Random {
         Snapshot::resolve(&files).unwrap()
     }
 
-    fn answer(&mut self) -> Answer {
+    fn answer(&mut self, run: &Run) -> Answer {
         use Conclusion::*;
         Answer {
             conclusion: self.pick(&[Confirmed, Refuted, PreExisting, Nonblocking, Uncertain]),
-            evidence: if self.one_in(4) { vec![] } else { evidence() },
+            evidence: match self.one_in(4) {
+                true => vec![],
+                false => self.evidence(run),
+            },
+        }
+    }
+
+    /// Sometimes a check, whether or not it passed, by itself or among other evidence.
+    fn evidence(&mut self, run: &Run) -> Vec<Reference> {
+        let tested = run.evidence().iter().rev().find(|e| e.stage == Stage::Test);
+        let check = Reference::Check {
+            name: self.pick(&["advice", "advice", "unit"]).into(),
+            attempt: tested.unwrap().attempt,
+        };
+        match self.below(6) {
+            0 | 1 => vec![check],
+            2 => [evidence(), vec![check]].concat(),
+            _ => evidence(),
         }
     }
 
@@ -145,7 +162,7 @@ impl Random {
                         if !t.disposition.needs_recheck() && choice > 1 {
                             return None;
                         }
-                        let evidence = evidence();
+                        let evidence = self.evidence(run);
                         let recheck = match choice {
                             0 => Recheck::Holds { evidence },
                             1 => Recheck::Reopened { evidence },
@@ -188,14 +205,14 @@ impl Random {
             }
             Stage::Challenge => {
                 let ids = run.findings().keys();
-                StageResult::Challenge(ids.map(|id| (*id, self.answer())).collect())
+                StageResult::Challenge(ids.map(|id| (*id, self.answer(run))).collect())
             }
             Stage::Arbitrate => {
                 let ids = run.findings().keys();
                 StageResult::Arbitrate(
                     ids.map(|id| {
                         let ruling = Ruling {
-                            answer: self.answer(),
+                            answer: self.answer(run),
                             choice: self.pick(&[Choice::Fix, Choice::Proceed, Choice::Replan]),
                             judgment: judgment(false),
                         };
@@ -298,6 +315,8 @@ struct World {
     gone: BTreeSet<String>,
     /// What it says replaces an item that is not changed any more.
     replaced: BTreeMap<String, Assessment>,
+    /// The checks that passed among the evidence that closed a finding, or confirmed later that it is closed.
+    relied: BTreeMap<FindingId, BTreeSet<String>>,
     /// The findings that a challenger had to look at, at some time.
     serious: BTreeSet<FindingId>,
     approved: BTreeSet<Digest>,
@@ -324,6 +343,7 @@ impl World {
             assessed: BTreeMap::new(),
             gone: BTreeSet::new(),
             replaced: BTreeMap::new(),
+            relied: BTreeMap::new(),
             serious: BTreeSet::new(),
             approved: BTreeSet::new(),
             contains: String::new(),
@@ -410,6 +430,66 @@ impl World {
         })
     }
 
+    fn passes(&self, name: &str) -> bool {
+        let results = self.results.get(&self.checked(Stage::Test));
+        results.is_some_and(|results| results.get(name) == Some(&CheckStatus::Passed))
+    }
+
+    /// Whether a finding was closed because of an advisory check that does not pass any more.
+    fn basis_lost(&self, id: &FindingId) -> bool {
+        let mut relied = self.relied.get(id).into_iter().flatten();
+        relied.any(|name| name == "advice" && !self.passes(name))
+    }
+
+    /// Follows what answers say about findings, if they count.
+    fn rely(&mut self, before: &Run, result: &StageResult, after: &Run) {
+        use Disposition::*;
+        let was = |id: &FindingId| before.findings().get(id).map(|t| t.disposition);
+        let answers: Vec<(FindingId, &Vec<Reference>)> = match result {
+            StageResult::Review(review) => {
+                let rechecks = review.rechecks.iter();
+                let closing = rechecks.filter_map(|(id, recheck)| match recheck {
+                    // Nobody has asked whether it is still fixed, so this changes nothing.
+                    Recheck::Holds { .. } if was(id) == Some(Fixed) && !self.basis_lost(id) => None,
+                    Recheck::Fixed { evidence } | Recheck::Holds { evidence } => {
+                        Some((*id, evidence))
+                    }
+                    Recheck::Reopened { .. } => None,
+                });
+                closing.collect()
+            }
+            StageResult::Challenge(answers) => {
+                let open = answers.iter().filter(|(id, _)| was(id) == Some(Open));
+                open.map(|(id, answer)| (*id, &answer.evidence)).collect()
+            }
+            StageResult::Arbitrate(rulings) => {
+                let disputed = rulings.iter().filter(|(id, _)| was(id) == Some(Disputed));
+                let evidence = disputed.map(|(id, ruling)| (*id, &ruling.answer.evidence));
+                evidence.collect()
+            }
+            _ => return,
+        };
+        for (id, tracked) in after.findings() {
+            let earlier = before.findings().get(id);
+            if !closed(tracked) || earlier.is_none_or(|t| t.reopened != tracked.reopened) {
+                self.relied.remove(id);
+            }
+        }
+        for (id, evidence) in answers {
+            if !closed(&after.findings()[&id]) {
+                continue;
+            }
+            let named = evidence.iter().filter_map(|reference| match reference {
+                Reference::Check { name, .. } => Some(name.clone()),
+                _ => None,
+            });
+            let earlier = self.relied.remove(&id).unwrap_or_default();
+            let all = earlier.into_iter().chain(named);
+            let passing = all.filter(|name| self.passes(name)).collect();
+            self.relied.insert(id, passing);
+        }
+    }
+
     /// A finding is only minor as long as it always was below the blocking severity.
     fn weigh(&mut self, run: &Run) {
         for (id, tracked) in run.findings() {
@@ -462,6 +542,9 @@ impl World {
         for (item, assessment) in &self.replaced {
             let holds = self.still_holds(assessment);
             assert!(holds, "nothing replaces {item}, which disappeared");
+        }
+        for id in self.relied.keys() {
+            assert!(!self.basis_lost(id), "{id:?} relies on a check that fails");
         }
         if let Some(needed) = self.needs_approval() {
             assert!(self.approved.contains(&needed), "not approved");
@@ -711,7 +794,32 @@ impl Walk {
                 );
                 self.count("replacement of what is gone lost");
             }
+            // If the checks are to be repeated, their next result decides.
+            let tested = before.validity(Stage::Test) == Validity::Valid;
+            if let Some(review) = review.filter(|_| counts && tested) {
+                for (id, tracked) in before.findings() {
+                    if !closed(tracked) || !self.world.basis_lost(id) {
+                        continue;
+                    }
+                    self.count("closed finding lost its evidence");
+                    let now = &self.run.findings()[id];
+                    let reopened = now.reopened.len() > tracked.reopened.len();
+                    let answered = review.rechecks.contains_key(id) || reopened;
+                    assert!(answered, "{id:?} was overlooked");
+                }
+            }
             self.world.follow(&event, counts);
+            if let Event::Finished {
+                end: End::Completed(result),
+                attempt,
+                ..
+            } = &event
+                && !failed
+                && usable
+                && self.run.attempt(*attempt) == AttemptState::Completed(Validity::Valid)
+            {
+                self.world.rely(&before, result, &self.run);
+            }
             self.world.weigh(&self.run);
             let minor = |run: &Run| {
                 let findings = run.findings().values();
@@ -1110,6 +1218,7 @@ fn random_runs_never_break_the_rules() {
         "approval",
         "cancelled during a merge",
         "caused by a fix",
+        "closed finding lost its evidence",
         "closed finding raised again",
         "completed",
         "conflict",

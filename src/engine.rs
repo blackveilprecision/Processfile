@@ -31,7 +31,7 @@ pub enum Input {
 
 /// The version of the decision rules. Raise it with every change that could make recorded events lead to other decisions,
 /// so that a run is only replayed by the rules that it was decided by.
-pub const RULES: u32 = 7;
+pub const RULES: u32 = 8;
 
 pub type Inputs = BTreeMap<Input, Digest>;
 
@@ -176,14 +176,21 @@ pub enum Cause {
     /// Required checks of this stage gave no result, and the run was resumed.
     ChecksWithoutResult(Stage),
     Findings,
-    /// No check that was named as a replacement for these changed items passes any more.
-    ReplacementLost(Vec<String>),
+    /// Checks do not pass any more that earlier answers rely on.
+    EvidenceLost {
+        /// Changed items for which no check passes any more that was named as a replacement.
+        items: Vec<String>,
+        /// Closed findings.
+        findings: Vec<FindingId>,
+    },
     /// Reconciliation failed, so the plan needs a different approach.
     Alternative,
     /// Git could not merge the new base into the candidate by itself, because of these files. The next candidate has to
     /// contain both.
     BaseConflict {
         base: String,
+        /// The candidate that conflicts with it.
+        candidate: String,
         paths: BTreeSet<String>,
     },
     Person(String),
@@ -206,6 +213,8 @@ pub struct TrackedFinding {
     pub serious: bool,
     /// The evidence behind the disposition.
     pub basis: Vec<Reference>,
+    /// The checks among the evidence that closed it. If one ceases to pass, a review has to consider the finding again.
+    pub relies_on: BTreeSet<String>,
     /// Every time it was reopened. New evidence makes it a new question for the challenger.
     pub reopened: Vec<Reopening>,
     /// The last commit on which a reviewer saw it.
@@ -277,6 +286,17 @@ impl TrackedFinding {
             basis: std::mem::replace(&mut self.basis, reason.clone()),
             reason,
         });
+        self.relies_on.clear();
+    }
+
+    /// What a challenger or arbiter concluded. Only a decision that closes the finding relies on anything.
+    fn settle(&mut self, to: Disposition, basis: Vec<Reference>, relies_on: BTreeSet<String>) {
+        self.disposition = to;
+        self.basis = basis;
+        self.relies_on = match to.settled() {
+            true => relies_on,
+            false => BTreeSet::new(),
+        };
     }
 
     /// A reviewer saw it again. If it was settled or fixed, only a reason opens it again.
@@ -857,8 +877,12 @@ impl Run {
                 match outcome {
                     Refresh::Merged(candidate) => self.candidate = Some(candidate),
                     Refresh::Conflicts(paths) => {
-                        let base = self.process.base.clone();
-                        self.request(Stage::Implement, Cause::BaseConflict { base, paths });
+                        let conflict = Cause::BaseConflict {
+                            base: self.process.base.clone(),
+                            candidate: self.commit(),
+                            paths,
+                        };
+                        self.request(Stage::Implement, conflict);
                     }
                 }
                 self.target_moved = false;
@@ -1209,7 +1233,7 @@ impl Run {
                         "lost validation was called fixed, but the change not assessed again",
                     );
                 }
-                _ if !tracked.disposition.needs_recheck() => {}
+                _ if !tracked.disposition.needs_recheck() && !self.basis_lost(tracked) => {}
                 None if !raised_again.contains(id) => {
                     return Some("an earlier finding was not answered");
                 }
@@ -1224,21 +1248,56 @@ impl Run {
         None
     }
 
+    /// The check that this names, and where its result is, if it passed there.
+    fn passed_then<'a>(&self, reference: &'a Reference) -> Option<(&'a String, usize)> {
+        let Reference::Check { name, attempt } = reference else {
+            return None;
+        };
+        let position = self.evidence.iter().rposition(|e| e.attempt == *attempt)?;
+        let results = match &self.evidence[position].result {
+            StageResult::Test(results) | StageResult::PreMerge(results) => results,
+            _ => return None,
+        };
+        (results.get(name) == Some(&CheckStatus::Passed)).then_some((name, position))
+    }
+
     /// Whether this is a check that passed, and still counts.
     fn passed(&self, reference: &Reference) -> bool {
-        let Reference::Check { name, attempt } = reference else {
-            return false;
-        };
-        let position = self.evidence.iter().rposition(|e| e.attempt == *attempt);
-        position.is_some_and(|position| {
-            let results = match &self.evidence[position].result {
-                StageResult::Test(results) | StageResult::PreMerge(results) => results,
-                _ => return false,
-            };
-            results.get(name) == Some(&CheckStatus::Passed)
-                && self.validity_of(position) == Validity::Valid
-                && self.passes(name) == Some(true)
+        self.passed_then(reference).is_some_and(|(name, position)| {
+            self.validity_of(position) == Validity::Valid && self.passes(name) == Some(true)
         })
+    }
+
+    /// Whether an advisory check does not pass on the current candidate, or does not exist any more. A required one stops
+    /// the run by itself.
+    fn fails(&self, name: &str) -> bool {
+        let check = self.process.checks.get(name);
+        !check.is_some_and(|check| check.required) && self.passes(name) == Some(false)
+    }
+
+    /// What has to stay true of the evidence that closes a finding: checks that passed. Everything else is a fact about a
+    /// commit or an attempt, which cannot change, or no success. It only supports the decision.
+    fn relied_on(&self, evidence: &[Reference]) -> BTreeSet<String> {
+        let checks = evidence.iter().filter_map(|r| self.passed_then(r));
+        // Whoever names a check that fails already has considered that.
+        let checks = checks.filter(|(name, _)| !self.fails(name));
+        checks.map(|(name, _)| name.clone()).collect()
+    }
+
+    /// Whether a closed finding relies on a check that does not pass any more.
+    fn basis_lost(&self, tracked: &TrackedFinding) -> bool {
+        tracked.relies_on.iter().any(|name| self.fails(name))
+    }
+
+    /// Whether an answer about a closed finding is supported, by something else than the check that it has lost.
+    fn stands(&self, tracked: &TrackedFinding, evidence: &[Reference]) -> bool {
+        let lost = |reference: &Reference| match reference {
+            Reference::Check { name, .. } => tracked.relies_on.contains(name) && self.fails(name),
+            _ => false,
+        };
+        evidence
+            .iter()
+            .any(|r| !lost(r) && supported(std::slice::from_ref(r)))
     }
 
     /// Whether a check passes on the current candidate, wherever it was run. `None` as long as it may still be run.
@@ -1271,13 +1330,19 @@ impl Run {
         !checks.contains(&Some(true)) && !pending
     }
 
-    fn replacements_lost(&self) -> Vec<String> {
+    /// What has to be reviewed again, because it relies on checks that do not pass any more.
+    fn evidence_lost(&self) -> Option<Cause> {
         let reviewed = self.reviewed.iter();
-        let lost = reviewed.flat_map(|reviewed| {
+        let items = reviewed.flat_map(|reviewed| {
             let items = reviewed.replacements.keys();
             items.filter(|item| self.replacement_lost(reviewed, item))
         });
-        lost.cloned().collect()
+        let items: Vec<_> = items.cloned().collect();
+        let findings = self.findings.iter();
+        let findings = findings.filter(|(_, tracked)| self.basis_lost(tracked));
+        let findings: Vec<_> = findings.map(|(id, _)| *id).collect();
+        let any = !items.is_empty() || !findings.is_empty();
+        any.then_some(Cause::EvidenceLost { items, findings })
     }
 
     /// The finding that an assessment stands for, if it says that validation was lost.
@@ -1320,24 +1385,43 @@ impl Run {
             rechecks,
         } = review;
         for (id, recheck) in &rechecks {
+            let Some(tracked) = self.findings.get(id) else {
+                continue;
+            };
+            let (Recheck::Fixed { evidence }
+            | Recheck::Holds { evidence }
+            | Recheck::Reopened { evidence }) = recheck;
+            let (lost, stands) = (self.basis_lost(tracked), self.stands(tracked, evidence));
+            // Whatever else closed it before still counts.
+            let earlier = tracked.relies_on.iter().filter(|name| !self.fails(name));
+            let mut relies_on: BTreeSet<_> = earlier.cloned().collect();
+            relies_on.extend(self.relied_on(evidence));
             let Some(tracked) = self.findings.get_mut(id) else {
                 continue;
             };
             match recheck {
-                Recheck::Fixed { evidence } => {
-                    if supported(evidence) && tracked.seen_in != commit {
-                        tracked.disposition = Disposition::Fixed;
-                        tracked.basis = evidence.clone();
+                Recheck::Fixed { .. } if stands && tracked.seen_in != commit => {
+                    tracked.disposition = Disposition::Fixed;
+                    tracked.basis = evidence.clone();
+                    tracked.relies_on = relies_on;
+                }
+                Recheck::Fixed { .. } if !lost => {}
+                Recheck::Holds { .. } if !lost && !tracked.disposition.needs_recheck() => {}
+                Recheck::Fixed { .. } | Recheck::Holds { .. } => {
+                    let reason = "not shown that the decision still applies";
+                    let reopen = (!stands).then(|| vec![Reference::Text(reason.into())]);
+                    // Nobody sees a defect that is still fixed.
+                    if !stands || tracked.disposition != Disposition::Fixed {
+                        tracked.seen(&commit, reopen, blocking);
+                    }
+                    if tracked.closed() {
+                        tracked.relies_on = relies_on;
+                        if lost {
+                            tracked.basis = evidence.clone();
+                        }
                     }
                 }
-                Recheck::Holds { evidence } if tracked.disposition.needs_recheck() => {
-                    let reason = "not shown that the decision still applies";
-                    let reopen =
-                        (!supported(evidence)).then(|| vec![Reference::Text(reason.into())]);
-                    tracked.seen(&commit, reopen, blocking);
-                }
-                Recheck::Holds { .. } => {}
-                Recheck::Reopened { evidence } => {
+                Recheck::Reopened { .. } => {
                     tracked.seen(&commit, Some(evidence.clone()), blocking);
                 }
             }
@@ -1442,6 +1526,7 @@ impl Run {
             disposition: Disposition::Open,
             serious: false,
             basis: Vec::new(),
+            relies_on: BTreeSet::new(),
             reopened: Vec::new(),
             seen_in: commit,
         };
@@ -1455,17 +1540,19 @@ impl Run {
     fn settle_findings(&mut self) {
         if let Some(StageResult::Challenge(answers)) = self.valid_result(Stage::Challenge) {
             for (id, answer) in answers {
+                let relies_on = self.relied_on(&answer.evidence);
                 if let Some(tracked) = self.findings.get_mut(&id)
                     && self.challenged.contains(&id)
                 {
-                    tracked.disposition = policy::after_challenge(tracked.kind(), &answer);
-                    tracked.basis = answer.evidence;
+                    let disposition = policy::after_challenge(tracked.kind(), &answer);
+                    tracked.settle(disposition, answer.evidence, relies_on);
                 }
             }
         }
         if let Some(StageResult::Arbitrate(rulings)) = self.valid_result(Stage::Arbitrate) {
             let disputed = self.disputed();
             for (id, ruling) in rulings {
+                let relies_on = self.relied_on(&ruling.answer.evidence);
                 let Some(tracked) = self
                     .findings
                     .get_mut(&id)
@@ -1474,8 +1561,7 @@ impl Run {
                     continue;
                 };
                 let (disposition, provisional) = policy::after_arbitration(tracked.kind(), &ruling);
-                tracked.disposition = disposition;
-                tracked.basis = ruling.answer.evidence;
+                tracked.settle(disposition, ruling.answer.evidence, relies_on);
                 if provisional {
                     let evidence = tracked.basis.clone();
                     self.decided(Subject::Finding(id), ruling.judgment, evidence);
@@ -1718,8 +1804,9 @@ impl Run {
                 }
             }
             Some(StageResult::Review(_)) => {
-                let lost = self.replacements_lost();
-                self.request(Stage::Review, Cause::ReplacementLost(lost));
+                if let Some(lost) = self.evidence_lost() {
+                    self.request(Stage::Review, lost);
+                }
             }
             _ => unreachable!("only these results can be valid and unacceptable"),
         }
@@ -1766,7 +1853,7 @@ impl Run {
             Cause::Reconcile | Cause::Alternative => &[Stage::ArbitratePlan],
             Cause::ChecksFailed { stage, .. } | Cause::ChecksWithoutResult(stage) => &[*stage],
             Cause::Findings => &[Stage::Verdict],
-            Cause::ReplacementLost(_) => &[Stage::Test, Stage::PreMerge],
+            Cause::EvidenceLost { .. } => &[Stage::Test, Stage::PreMerge],
             Cause::Person(_) | Cause::BaseConflict { .. } => &[],
         };
         let evidence = self
@@ -1829,7 +1916,7 @@ impl Run {
                 self.checks_with(stage, &results, |status| status != passed)
                     .is_empty()
             }
-            Some(StageResult::Review(_)) => self.replacements_lost().is_empty(),
+            Some(StageResult::Review(_)) => self.evidence_lost().is_none(),
             Some(StageResult::Verdict(verdict)) => verdict == Verdict::Pass,
             Some(_) => true,
         }
@@ -2009,10 +2096,10 @@ impl Run {
     }
 
     /// The last review, if the next one may be limited to what changed since. A new plan, a new base or a person's
-    /// request calls for a full review. A lost replacement only concerns the items that relied on it.
+    /// request calls for a full review. A check that ceased to pass only concerns what relied on it.
     fn focused_since(&self, stage: Stage) -> Option<&Reviewed> {
         let full = |request: &Request| {
-            request.stage == Stage::Review && !matches!(request.cause, Cause::ReplacementLost(_))
+            request.stage == Stage::Review && !matches!(request.cause, Cause::EvidenceLost { .. })
         };
         self.reviewed.as_ref().filter(|reviewed| {
             stage == Stage::Review

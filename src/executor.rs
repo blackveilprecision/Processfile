@@ -7,8 +7,8 @@
 use crate::artifact::{Agent, Ending, Execution, Output};
 use crate::config::{Config, Role, RunOn, Snapshot};
 use crate::engine::{
-    AttemptState, End, Event, MergeFound, MergeResult, Next, Refresh, Run, StageResult, Status,
-    Work,
+    AttemptState, Cause, End, Event, MergeFound, MergeResult, Next, Refresh, Run, StageResult,
+    Status, Work,
 };
 use crate::evidence::Sources;
 use crate::fault;
@@ -32,11 +32,16 @@ use std::time::Duration;
 pub const RUN: &str = "PROCESSFILE_RUN";
 pub const ATTEMPT: &str = "PROCESSFILE_ATTEMPT";
 
+/// Tells a reviewer in which file it says what became of both sides, if the candidate resolves a conflict with the base.
+pub const RESOLUTION: &str = "PROCESSFILE_RESOLUTION";
+
 /// Keeps other processes from working on the same run (§12). It is given up when this program ends, however that happens,
 /// and when the last command of Git that this program started has ended as well. So whoever holds a run knows that nothing
 /// of an earlier owner is still at work on its files, except what a supervisor watches.
 #[derive(Clone)]
 pub struct Hold(Arc<File>);
+
+const RESOLVED: &str = "resolution.json";
 
 /// Returns `None` if another process works on the run.
 pub fn hold(home: &Path, run: &str) -> Result<Option<Hold>, Failure> {
@@ -574,7 +579,7 @@ impl Executor<'_> {
             summary: None,
             executions: Vec::new(),
             kept: BTreeMap::new(),
-            given_up: Vec::new(),
+            resolution: None,
             recovered: Vec::new(),
             merge: None,
         }
@@ -602,10 +607,14 @@ impl Executor<'_> {
             if self.standing()? == Standing::Cancelled {
                 return Ok((End::Interrupted, None));
             }
-            if let Err(e) = self.prepare(work, commit) {
+            if let Err(e) = self.prepare(work, commit, directory) {
                 return Ok(not_started(e));
             }
             fault::point("workspace-prepared");
+        }
+        // The workspace may be in use already, so this is not found out again.
+        if let Ok(resolution) = fs::read(directory.join(RESOLVED)) {
+            output.resolution = Some(serde_json::from_slice(&resolution)?);
         }
         let tree = self.workspace.clone.tree(commit)?;
         let mut returned = self.launch(work, directory, false, &mut output)?;
@@ -646,9 +655,27 @@ impl Executor<'_> {
         }
     }
 
+    /// The candidate that conflicted with the current base, if an implementer has resolved that.
+    fn conflicted(&self) -> Option<&str> {
+        let base = &self.run.process().base;
+        let mut requests = self.run.requests().iter().rev();
+        requests.find_map(|request| match &request.cause {
+            Cause::BaseConflict {
+                base: with,
+                candidate,
+                ..
+            } if with == base => Some(candidate.as_str()),
+            _ => None,
+        })
+    }
+
     /// Prepares the workspace of a stage.
-    fn prepare(&self, work: &Work, commit: &str) -> Result<(), Failure> {
+    fn prepare(&self, work: &Work, commit: &str, directory: &Path) -> Result<(), Failure> {
         if work.stage != Stage::Implement {
+            if let Some(earlier) = self.conflicted().filter(|_| work.stage == Stage::Review) {
+                let resolution = self.workspace.resolution(earlier, commit)?;
+                write_whole(&directory.join(RESOLVED), &resolution)?;
+            }
             return self.workspace.show(commit);
         }
         let last = self.run.candidate().map(|c| c.commit.as_str());
@@ -692,7 +719,14 @@ impl Executor<'_> {
             program: std::env::current_exe()?,
             arguments: runtime::mock_arguments(&script, &returned, &key, turn),
             directory: workspace.directory().into(),
-            environment: self.environment(work),
+            environment: self
+                .environment(work)
+                .into_iter()
+                .chain(output.resolution.iter().map(|_| {
+                    let file = directory.join(RESOLVED).to_string_lossy().into_owned();
+                    (RESOLUTION.into(), file)
+                }))
+                .collect(),
             seconds: role.timeout.seconds,
         };
         let execution = match self.execute(&place, &request)? {
@@ -758,12 +792,7 @@ impl Executor<'_> {
             }
         }
         Ok(match candidate {
-            Ok(candidate) => {
-                if let Some(last) = last {
-                    output.given_up = self.workspace.given_up(last, &candidate.commit)?;
-                }
-                Ok(Some(StageResult::Implement(candidate)))
-            }
+            Ok(candidate) => Ok(Some(StageResult::Implement(candidate))),
             Err(Refusal::Uncommitted(reason) | Refusal::Other(reason)) => {
                 Err(End::Incomplete(reason))
             }

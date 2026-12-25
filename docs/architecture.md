@@ -68,13 +68,15 @@ After a run, uncommitted files, staged content and unreferenced commits in `work
 
 ## 7. Review, tests and verdict
 
-**Test inventory.** The engine lists every added, modified, deleted or renamed file whose path matches `tests.paths` or content `tests.content`, before or after the change. The reviewer must assess each as sound, as replaced by a named check that passed, or as lost validation, a blocking *validation finding*. A replacement counts only while a check named for it passes on the current candidate.
+**Test inventory.** The engine lists every added, modified, deleted or renamed file whose path matches `tests.paths` or content `tests.content`, before or after the change. The reviewer must assess each as sound, as replaced by a named check that passed, or as lost validation, a blocking *validation finding*.
 
-**Scope.** The first review of a plan or new base, and any that a person requests, cover the whole change. Others cover the difference since the last reviewed candidate, and keep the assessments of unchanged items, but not lost replacements. If a repeated check loses one, only its item is reviewed again. Every review must answer, with evidence, each blocking finding still open, even after a replan.
+**Scope.** The first review of a plan or new base, and any that a person requests, cover the whole change. Others cover the difference since the last reviewed candidate, and keep the assessments of unchanged items. Every review must answer, with evidence, each blocking finding that is open or was settled without a fix, even after a replan.
 
 **Identity.** Once there are findings, a review says whether each one it raises is new, continues an earlier one, or was caused by the fix of one. The engine checks only that this is possible, never comparing meanings. A continued finding keeps its number, descriptions and at least its severity. If closed, it reopens, with a record of the candidate, the reason and where it stood.
 
 **Evidence** refers to a file and lines, commit, check result, attempt or artifact. The engine marks what it does not find for the examined candidate. An explanation alone supports nothing; the next participant judges whether evidence suffices.
+
+**Lasting evidence.** A replacement counts only while a check named for it passes on the current candidate, and a finding stays closed only while every check does whose success helped to close it. All other evidence only supports a judgment, and may change. Once such a check does not pass, or the process no longer has it, a focused review considers the item or finding again. Required checks stop the run before that.
 
 **Challenge.** Findings at or above `blocking_severity` go to a challenger in a separate session: confirmed, refuted, pre-existing, nonblocking or uncertain. A conclusion with evidence settles the finding; uncertainty or missing evidence makes it **disputed**. If a new base changes that severity, earlier findings can become blocking, but none stops being so. A review or challenge that omits an answer is incomplete, as is a review that raises a finding and calls it closed.
 
@@ -116,7 +118,7 @@ Approval is automatic only if **every** changed path matches `automatic_paths` a
 
 **Refreshes are lazy.** The engine reads the target only before the final checks, before approval and in the merge, so many base changes lead to one refresh. It takes the new snapshot from the target alone, and merges the target into the candidate (needs Git 2.38) without moving a branch, so an interrupted refresh is repeated. Then all but plan and implementation repeat, and these only if the plan is rejected. The run records what changed in the process, what became stale, and why. A refresh is accepted only if the target, read again once everything is prepared, is still at the commit that was prepared. Otherwise it is prepared again, and later movement counts as following it. If the target is back at the recorded base before a refresh is accepted, none is counted, and otherwise valid evidence and approval stay valid.
 
-**Conflicts** go to the implementer, as a merge begun in `work`, once the plan is accepted on the new base. The resolved candidate must descend from both the new base and the previous candidate. It may discard changes from either side, but these must be recorded and exposed for review, including partial changes within a file. Lost validation must be assessed. Conflict markers that it leaves in the conflicting files make it incomplete.
+**Conflicts** go to the implementer, as a merge begun in `work`, once the plan is accepted on the new base. The resolved candidate must descend from both the new base and the previous candidate. It may discard changes from either side. The reviewer is told both commits, what Git merged by itself, and in which files all or part of either side's change is missing, by counting lines. A loss alone neither blocks nor needs a person, but lost validation must be assessed. Conflict markers left in the conflicting files make it incomplete. Lines that the same file already had, even under an earlier name, are none, up to the number it had.
 
 **An unusable target** pauses the run unchanged, consuming no limit, until `resume` finds it usable: it no longer exists, its definition is invalid or names another target or an unavailable runtime, its history was rewritten, it uses unsupported repository features (§12), it moves during three preparations in a row, or it already has the whole change.
 
@@ -137,7 +139,7 @@ The database holds each run's state, snapshots, an append-only history of events
 
 **Artifacts** are JSON files with the complete result, its inputs, what was executed, and optional notes (feedback, checkable judgments, research) that never reach the engine. Every completed agent turn, check stage and merge must have one, and a failed attempt one without a result. Each is named by its digest and complete before a record refers to it. No decision depends on them; flaws are reported.
 
-**Provenance.** Decisions are stored with their evidence, outcome and reason, and events with their snapshot and the version of the engine's rules. Under other rules a run can only be inspected.
+**Provenance.** Decisions are stored with their evidence, outcome and reason, and events with their snapshot and the version of the engine's rules. Under other rules a run can only be inspected. A **defect** found after the merge is recorded with its run and merge commit, and changes nothing else.
 
 **Recovery.** Moves of branches are conditional and recorded first, so each can be finished, repeated or left to a person. A run is owned through a lock, which the engine's Git commands share, and an **epoch** that every acquisition raises. Older owners are refused. A person's decision names its purpose instead.
 
