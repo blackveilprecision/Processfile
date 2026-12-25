@@ -1,0 +1,18 @@
+# Experiments
+
+What the [design of the isolation](../docs/isolation-research.md) rests on. This is no product code, and `scripts/check.sh` does not run it. It needs Python 3, Git and the CLIs, on Linux also `bwrap`, and uses disposable home directories with dummy secrets. Run it again when a CLI or system changes.
+
+| | |
+|---|---|
+| `boundary.py` | The prototype of the boundary for macOS and Linux, used by all others |
+| `fake_model.py` | A local model for the real Claude Code and Codex: they work without a login and without cost |
+| `clis.py` | What both CLIs can do, load and pass on within the boundary, resumed, interrupted and simultaneous |
+| `files.sh` | What may be written and read |
+| `probe.sh` | How `doctor` can find missing permissions |
+| `processes.py` | That all processes of a run end, and no others |
+| `cache.py` | Two builds that share the service of a compiler cache |
+| `builds.sh` | Builds in four ecosystems |
+| `history.sh` | What workspaces cost in a repository with a long history |
+| `turns.py` | **Real turns, which use a subscription.** It starts nothing beyond the allowance given to it |
+
+Each takes a new directory for its files as the first argument, such as `python3 experiments/clis.py ~/.cache/experiments/clis`. Most of them empty it first, so name one that holds nothing else.

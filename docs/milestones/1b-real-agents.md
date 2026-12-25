@@ -14,9 +14,9 @@ Each is reviewed separately. No product code before the review of 1b.1, except t
 
 | Increment | Contents |
 |---|---|
-| **1b.1** Isolation research | a: existing tools. b: experiments without a model. c: a few real turns, once the owner has agreed to the usage. d: the design, its limits and the plan. [Results of a and b](../isolation-research.md) |
-| **1b.2** Trusted Local | The approved design: workspaces, commits by the engine, protection of what is not the agent's, the end of all processes, mandatory approval. Shown with the mock |
-| **1b.3** Adapters | Start, resume, structured output, research, usage and cost where reported, limits. An unrecognized failure pauses the run. `doctor` (CLI versions, login, capabilities). Fake CLIs that replay output |
+| **1b.1** Isolation research | a: existing tools. b: experiments without a model. c: a few real turns, once the owner has agreed to the usage. d: the design, its limits and the plan. [Results](../isolation-research.md) |
+| **1b.2** Trusted Local | The approved design: workspaces, commits by the engine, protection of what is not the agent's, the end of all processes, machine settings, mandatory approval. Shown with the mock |
+| **1b.3** Adapters | Start, resume, structured output, research, usage and cost where reported, limits. An unrecognized failure pauses the run. `doctor` (CLI versions, login, capabilities, missing permissions). Selected resources. Fake CLIs that replay output |
 | **1b.4** Prompts | Prompts and evidence for the six roles, with an optional request for feedback. A reviewer accounts for each reported loss (§11), alone or in groups, as intentional, equivalently preserved, defective or uncertain. The accounts are recorded and decide nothing. `init` never overwrites a file |
 | **1b.5** Recovery | Interrupted turns continue. `resume --wait` waits for a known reset time without holding the run. `test` runs manual checks, which are no evidence. Diagnostics |
 | **1b.6** Real task | Below |
@@ -25,7 +25,7 @@ Each is reviewed separately. No product code before the review of 1b.1, except t
 
 Find out by experiment, and record the versions:
 
-1. **Isolation.** The simplest way to keep agents and checks from changing the user's checkout, the engine's state and other runs, while ordinary builds, caches, logins and the network keep working. Never use unrestricted permissions; whether a CLI's own restrictions may be off within the engine's boundary is a [decision](../isolation-research.md#9-decisions-for-the-owner) for the owner.
+1. **Isolation.** The simplest way to keep agents and checks from changing the user's checkout, the engine's state and other runs, while ordinary builds, caches, logins and the network keep working. Never run without the engine's boundary; a CLI's own restrictions may be off only within it ([decisions](../isolation-research.md#9-decisions-for-the-owner)).
 2. Reviewers and arbiters can build examples and reproduce problems without changing the candidate.
 3. Both CLIs accept our schemas, including empty optional parts, and a resumed session accepts a new one.
 4. Which research tools each CLI has, whether they can be switched off, and what they send.
@@ -43,4 +43,4 @@ If this produces no dispute or no provisional decision, use a second task with a
 - A real arbiter resolves a dispute, and makes a provisional decision, without waiting for a person. Evidence, sources and uncertainty can be inspected.
 - An interrupted real agent turn is resumed without losing completed results, and no two roles ever share a session.
 - Usage, durations and reported costs, including those of feedback, are recorded.
-- All 1a scenarios pass on macOS and Linux.
+- All [1a scenarios](1a-mock-workflow.md) pass on macOS and Linux. The approved design changes two: a reviewer may edit files in `check` too (13), and uncommitted files become part of the candidate without a follow-up turn (14). In both, everything is still kept.
