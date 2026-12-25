@@ -18,7 +18,7 @@ After the review of 1b.2a, **two increments** (§4) come before the first real t
 
 ## 2. Requirements
 
-**#21, Trusted Local.** 1b.2a (clones, candidates, retention) and #26 are implemented and await review.
+**#21, Trusted Local.** 1b.2a (clones, candidates, retention) and #26 are approved.
 
 | Requirement | Class | Decision |
 |---|---|---|
@@ -107,7 +107,6 @@ After the review of 1b.2a, **two increments** (§4) come before the first real t
 
 | | Contents | Issue |
 |---|---|---|
-| **Review** | 1b.2a and #26, as pushed | #21, #26 |
 | **1b.2** | The rest of the As of #21, in one increment | #21 |
 | **1b.3** | Adapters and prompts together, ending with one complete run of the greeting example by real agents | #22, #23 |
 | **1b.4** | **The first real task**, started by hand, with a configuration written by hand | #27 |
@@ -119,6 +118,8 @@ The first real task can begin when 1b.3 is reviewed. Nothing else has to be read
 **What is recorded:** `inspect --json` already contains times, durations, attempts, findings, rulings, decisions, replans and feedback, and gets usage in 1b.3. Interventions outside of Processfile, workarounds, what was reused and whether the result satisfies the task are written down by hand in the issue. No other tool is built for it.
 
 ## 5. The first task
+
+**Decided** on 2026-12-25: `processfile report <run>`, on Linux. It only reads, and shows only what the engine and the adapters have recorded already. No dashboards, reports over several runs, new measurements, dependencies or reporting framework. Its acceptance criteria are in [#27](https://github.com/blackveilprecision/Processfile/issues/27). The rest of this section is how it was chosen.
 
 **Tried:** Processfile (Rust) and a TypeScript project build and test within the prototype of the boundary, on macOS and Linux, with the caches and compiler cache that are there. Processfile's unit and end-to-end tests passed. The tests of the other project start agents themselves and take longer than the 100 s we gave them; on Linux, five failed, and we did not examine why. It is not a candidate.
 

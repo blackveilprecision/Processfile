@@ -10,7 +10,7 @@ Include two small, low-risk changes, a bug fix, and a change to several componen
 
 ## Commands
 
-- **`processfile report [run]`**: outcome; time, waiting, attempts and cost per stage; replans, refreshes, findings, decisions, feedback and defects.
+- **`processfile report`**: 1b makes the report about one run ([#27](https://github.com/blackveilprecision/Processfile/issues/27)). Here it gets only what five changes show to be missing, such as a summary of several runs, feedback and defects.
 - **`processfile decisions`**: provisional decisions from all runs, finished ones included, ordered by consequence, confidence and reversibility. Routine ones are only counted. A person can agree, disagree, accept anyway, add context, set a preference, defer or supersede. A correction starts a new run.
 - **`processfile defect update|list`**: corrects and lists defects.
 
