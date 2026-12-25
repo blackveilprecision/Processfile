@@ -1,7 +1,8 @@
 //! Running Git, and reading the trusted process definition from the target branch (§3).
 //!
 //! Every command names its repository and its commits. None of them runs a hook, asks a question or follows a Git
-//! environment that the caller happens to have.
+//! environment that the caller happens to have. In the user's repository, the user's configuration counts. In those of the
+//! engine, nothing counts but what the engine has set there itself.
 
 use crate::config::{self, Config, Problem, Snapshot, Source, WorkingCopy};
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,8 +17,9 @@ pub type Failure = Box<dyn std::error::Error + Send + Sync>;
 
 /// These would redirect a command to another repository, index or configuration (`git rev-parse --local-env-vars`), or
 /// put another name on its commits than the configuration does.
-const REDIRECTIONS: [&str; 22] = [
+const REDIRECTIONS: [&str; 23] = [
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_ATTR_SOURCE",
     "GIT_COMMON_DIR",
     "GIT_CONFIG",
     "GIT_CONFIG_COUNT",
@@ -41,6 +43,23 @@ const REDIRECTIONS: [&str; 22] = [
     "GIT_COMMITTER_NAME",
 ];
 
+/// The commands of the engine that only read. They run no hook.
+const READING: [&str; 13] = [
+    "cat-file",
+    "check-ref-format",
+    "diff-files",
+    "diff-index",
+    "diff-tree",
+    "for-each-ref",
+    "ls-files",
+    "ls-tree",
+    "merge-base",
+    "merge-tree",
+    "rev-parse",
+    "show",
+    "show-ref",
+];
+
 pub fn without_redirections(command: &mut Command) -> &mut Command {
     for name in REDIRECTIONS {
         command.env_remove(name);
@@ -48,13 +67,27 @@ pub fn without_redirections(command: &mut Command) -> &mut Command {
     command
 }
 
+fn reads(command: &OsStr) -> bool {
+    READING.iter().any(|name| command == *name)
+}
+
 /// A repository or one of its worktrees.
 #[derive(Clone, Debug)]
 pub struct Git {
     directory: PathBuf,
+    owner: Owner,
     index: Option<PathBuf>,
     /// Every command inherits this file, which is locked. The lock is only gone when all of them have ended.
     lock: Option<Arc<File>>,
+}
+
+#[derive(Clone, Debug)]
+enum Owner {
+    /// Git finds the repository like for the user, and follows the user's configuration.
+    User,
+    /// This is the repository, whatever is in the directory. No other configuration, attributes or excludes are read than
+    /// those in it and in the examined files, so no agent, check or setting of the user has a part in the result.
+    Engine(PathBuf),
 }
 
 /// Gives up what it holds when it is dropped, or when this program ends.
@@ -94,9 +127,11 @@ impl Entry {
 }
 
 impl Git {
+    /// The user's.
     pub fn at(directory: impl Into<PathBuf>) -> Self {
         Git {
             directory: directory.into(),
+            owner: Owner::User,
             index: None,
             lock: None,
         }
@@ -110,12 +145,29 @@ impl Git {
         }
     }
 
-    /// Another repository or worktree, whose commands keep the same lock.
+    /// Another worktree of the user, whose commands keep the same lock.
     pub fn beside(&self, directory: impl Into<PathBuf>) -> Self {
         Git {
             directory: directory.into(),
             index: None,
-            lock: self.lock.clone(),
+            ..self.clone()
+        }
+    }
+
+    /// A repository of the engine without files, whose commands keep the same lock.
+    pub fn engine(&self, directory: impl Into<PathBuf>) -> Self {
+        let directory = directory.into();
+        Git {
+            owner: Owner::Engine(directory.clone()),
+            ..self.beside(directory)
+        }
+    }
+
+    /// The same repository of the engine, with the files in this directory. Whatever else is there says nothing about them.
+    pub fn on(&self, files: impl Into<PathBuf>) -> Self {
+        Git {
+            directory: files.into(),
+            ..self.clone()
         }
     }
 
@@ -131,7 +183,60 @@ impl Git {
         &self.directory
     }
 
-    fn command<S: AsRef<OsStr>>(&self, arguments: &[S]) -> Command {
+    fn command<S: AsRef<OsStr>>(&self, arguments: &[S]) -> Result<Command, Failure> {
+        let mut command = self.bare_command();
+        match &self.owner {
+            Owner::User if arguments.first().is_some_and(|name| reads(name.as_ref())) => {}
+            Owner::User => {
+                // Since Git 2.54, configured hooks do not need a directory. Each has to be switched off by its name, which
+                // may contain anything.
+                let mut hooks = self.bare_command();
+                hooks.args(["config", "-z", "--name-only", "--get-regexp", r"^hook\."]);
+                let hooks = hooks.output()?;
+                let hooks = match hooks.status.code() {
+                    Some(1) => String::new(),
+                    _ => text(successful(hooks)?)?,
+                };
+                let names = hooks.split_terminator('\0');
+                let names = names.filter_map(|key| Some(key.rsplit_once('.')?.0));
+                let names: BTreeSet<_> = names.filter(|name| *name != "hook").collect();
+                command.env("GIT_CONFIG_COUNT", names.len().to_string());
+                for (n, name) in names.iter().enumerate() {
+                    command.env(format!("GIT_CONFIG_KEY_{n}"), format!("{name}.enabled"));
+                    command.env(format!("GIT_CONFIG_VALUE_{n}"), "false");
+                }
+            }
+            Owner::Engine(repository) => {
+                command
+                    .env("GIT_DIR", repository)
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("GIT_ATTR_NOSYSTEM", "1");
+                if self.directory != *repository {
+                    command.env("GIT_WORK_TREE", &self.directory);
+                }
+                // A workspace, which can be made again after a power failure.
+                if repository.parent() == Some(&self.directory) {
+                    command.args(["-c", "core.fsync=none"]);
+                }
+                // Without a configuration, Git still looks for these two in the user's directory.
+                for setting in [
+                    "core.attributesFile=/dev/null",
+                    "core.excludesFile=/dev/null",
+                ] {
+                    command.args(["-c", setting]);
+                }
+            }
+        }
+        if let Some(index) = &self.index {
+            command.env("GIT_INDEX_FILE", index);
+        }
+        command.args(arguments);
+        Ok(command)
+    }
+
+    /// What all commands have in common.
+    fn bare_command(&self) -> Command {
         let mut command = Command::new("git");
         // None of these commands reads its input, unless it gets another one. The file is empty.
         let lock = self.lock.as_ref().and_then(|lock| lock.try_clone().ok());
@@ -159,16 +264,12 @@ impl Git {
         ] {
             command.args(["-c", setting]);
         }
-        if let Some(index) = &self.index {
-            command.env("GIT_INDEX_FILE", index);
-        }
-        command.args(arguments);
         command
     }
 
     /// The output, without the line end.
     pub fn run<S: AsRef<OsStr>>(&self, arguments: &[S]) -> Result<String, Failure> {
-        text(successful(self.command(arguments).output()?)?)
+        text(successful(self.command(arguments)?.output()?)?)
     }
 
     /// Runs a command that reads this and prints nothing. All of the input is there before it begins, so it never sees only
@@ -177,7 +278,7 @@ impl Git {
         let mut file = tempfile::tempfile()?;
         file.write_all(input.as_bytes())?;
         file.rewind()?;
-        let mut command = self.command(arguments);
+        let mut command = self.command(arguments)?;
         // The input takes the place of the lock, which the command must keep nevertheless.
         let lock = self
             .lock
@@ -193,7 +294,7 @@ impl Git {
 
     /// The answer of a command that says no with exit code 1.
     pub fn ask<S: AsRef<OsStr>>(&self, arguments: &[S]) -> Result<bool, Failure> {
-        let output = self.command(arguments).output()?;
+        let output = self.command(arguments)?.output()?;
         if output.status.code() == Some(1) {
             return Ok(false);
         }
@@ -208,7 +309,7 @@ impl Git {
             // shortcut: before 2.43, Git does not know it, ends with 129, and the first answer counts; go without that as
             // soon as a newer Git is required.
             let exists = ["show-ref", "--exists", reference];
-            let output = self.command(&exists).output()?;
+            let output = self.command(&exists)?.output()?;
             if let Some(0 | 2 | 129) = output.status.code() {
                 return Ok(None);
             }
@@ -231,7 +332,7 @@ impl Git {
     /// result exists: it is a transaction of Git that is prepared and never committed.
     pub fn hold_head(&self, commit: &str) -> Result<Hold, Failure> {
         let mut child = self
-            .command(&["update-ref", "--stdin"])
+            .command(&["update-ref", "--stdin"])?
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -311,7 +412,7 @@ impl Git {
     ) -> Result<(String, Option<BTreeSet<String>>), Failure> {
         let mut arguments = vec!["merge-tree", "--write-tree", "-z", "--name-only"];
         arguments.extend(["--no-messages", ours, theirs]);
-        let mut output = self.command(&arguments).output()?;
+        let mut output = self.command(&arguments)?.output()?;
         // It ends the same way if it cannot read a commit, but then names no tree. Not every conflict belongs to a file.
         let conflicts = output.status.code() == Some(1) && !output.stdout.is_empty();
         if !conflicts {
@@ -339,7 +440,7 @@ impl Git {
     }
 
     pub fn blob(&self, object: &str) -> Result<Vec<u8>, Failure> {
-        let output = self.command(&["cat-file", "blob", object]).output()?;
+        let output = self.command(&["cat-file", "blob", object])?.output()?;
         Ok(successful(output)?.stdout)
     }
 
@@ -350,7 +451,7 @@ impl Git {
             writeln!(input, "{object}")?;
         }
         input.rewind()?;
-        let mut command = self.command(&["cat-file", "--batch"]);
+        let mut command = self.command(&["cat-file", "--batch"])?;
         let output = successful(command.stdin(input).output()?)?.stdout;
         let mut rest = output.as_slice();
         let mut contents = Vec::new();
@@ -367,7 +468,7 @@ impl Git {
         Ok(contents)
     }
 
-    /// Copies one commit from another repository, and keeps it under this reference.
+    /// Copies one commit, or another object, from another repository, and keeps it under this reference.
     pub fn fetch(&self, from: &Path, commit: &str, reference: &str) -> Result<(), Failure> {
         let mut arguments: Vec<&OsStr> = [
             "fetch",
@@ -376,6 +477,9 @@ impl Git {
             "--no-prune",
             "--no-recurse-submodules",
             "--no-write-fetch-head",
+            // The user can have allowed Git to use a repository of somebody else, which the engine does not read. Whoever
+            // names it here has used it already.
+            "--upload-pack=git -c safe.directory=* upload-pack",
             "--end-of-options",
         ]
         .map(OsStr::new)
@@ -507,7 +611,7 @@ fn resolve(source: &dyn config::Source) -> Result<(Snapshot, Config), Vec<Proble
 fn check_branch(git: &Git, name: &str) -> Result<(), Vec<Problem>> {
     let output = git
         .command(&["check-ref-format", "--branch", name])
-        .output();
+        .and_then(|mut command| Ok(command.output()?));
     let output = output.map_err(|e| problem("target", format!("Git cannot be started: {e}")))?;
     if output.status.success() && output.stdout.strip_suffix(b"\n") == Some(name.as_bytes()) {
         Ok(())

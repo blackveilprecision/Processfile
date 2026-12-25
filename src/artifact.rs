@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The version of the format below. Raise it with every change that older files or programs would not understand.
-pub const VERSION: u32 = 7;
+pub const VERSION: u32 = 8;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -42,15 +42,47 @@ pub struct Output {
     pub summary: Option<String>,
     /// The processes that ran: the agent, or one for each check.
     pub executions: Vec<Execution>,
-    /// Files that were left behind and belong to no candidate, each as a commit in the engine's clone. The name says which
-    /// attempt and execution left them.
+    /// Files that were left behind and belong to no candidate, and commits of an implementer, each as a commit in the
+    /// engine's clone. The name says which attempt and execution left them.
     pub kept: BTreeMap<String, String>,
+    /// How the candidate compares with what its implementer says.
+    pub files: Option<Files>,
+    pub timings: Timings,
     /// What a reviewer was told about a candidate that resolves a conflict with the base.
     pub resolution: Option<Resolution>,
     /// What had to be done because an earlier process was cut off.
     pub recovered: Vec<String>,
     /// What a merge did.
     pub merge: Option<Merge>,
+}
+
+/// Which files an implementer has changed. The engine makes the candidate from all files that Git does not ignore, so that
+/// nothing is forgotten, and this shows what may not have been intended.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Files {
+    /// What the implementer says it has changed. `None` if it does not say.
+    pub listed: Option<BTreeSet<String>>,
+    /// In the candidate, but not in that list.
+    pub unexpected: BTreeSet<String>,
+    /// In that list, but as before, or not there at all.
+    pub unchanged: BTreeSet<String>,
+    /// Git would ignore these, but the implementer has listed or staged them, so they are in the candidate.
+    pub included: BTreeSet<String>,
+    /// Not in the candidate, because Git ignores them. A directory stands for everything in it.
+    pub ignored: BTreeSet<String>,
+    /// How many more of those there are.
+    pub omitted: u32,
+}
+
+/// How long the engine itself took, in milliseconds. `None` if an earlier process has done it, or if there was nothing to do.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Timings {
+    /// Preparing workspaces, including what was done since the last attempt.
+    pub workspace: Option<u64>,
+    /// Making the candidate from the files.
+    pub candidate: Option<u64>,
 }
 
 /// What became of both sides when an implementer resolved a conflict.

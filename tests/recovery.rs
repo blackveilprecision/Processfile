@@ -420,7 +420,7 @@ fn owner_that_was_replaced_cannot_do_anything_any_more() {
 fn run_stays_occupied_until_the_last_git_command_of_its_owner_has_ended() {
     let project = counted(AUTOMATIC);
     let old = project.main();
-    let engine = with_slow_git(&project, "worktree add");
+    let engine = with_slow_git(&project, "checkout --quiet --detach");
     kill(engine);
     let run = project.latest().unwrap();
     let result = project.cli(&["resume", &run]);
@@ -460,9 +460,8 @@ fn cancelling_stops_what_is_running() {
         assert_eq!(execution["ending"], "Cancelled");
         assert_eq!(project.main(), old);
         // Its commit is not lost.
-        let branch = format!("processfile/{run}");
-        let subject = project.clone(&["log", "-1", "--format=%s", &branch]);
-        assert_eq!(subject, "Greet everyone");
+        let subjects = project.clone(&["log", "--all", "--format=%s"]);
+        assert!(subjects.contains("Greet everyone"), "{subjects}");
     }
 }
 
@@ -533,33 +532,6 @@ fn files_that_were_kept_before_a_crash_are_still_reported() {
     assert_eq!(project.clone(&["show", &file]), "mine");
     assert_launched_once(&project);
     assert_merged_once(&project, &old);
-}
-
-#[test]
-fn follow_up_that_ends_without_the_engine_counts() {
-    let project = waiting(|script| {
-        let (implement, rest) = script.split_once("    - commit: Greet everyone\n").unwrap();
-        let ends = "    - return: { summary: Forgot something. }\nimplement_follow_up:\n  - ";
-        let rest = rest.replace(
-            "- return: { summary",
-            "- return: { flags: [Security], summary",
-        );
-        counted(&format!(
-            "{implement}{ends}- commit: Greet everyone\n{rest}"
-        ))
-    });
-    let (engine, run) = until_waiting(&project);
-    kill(engine);
-    let_go(&project);
-    // What it warned of is only in its own answer.
-    let result = project.cli(&["resume", &run]);
-    assert_eq!(result.code, 11, "{}", result.text);
-    let end = &ends(&project, &run, 3)[0];
-    let executions = &end["content"]["Output"]["executions"];
-    assert_eq!(executions[1]["name"], "implementer-follow-up");
-    let reason = project.status(&run)["reason"].to_string();
-    assert!(reason.contains("flagged Security"), "{reason}");
-    assert_launched_once(&project);
 }
 
 #[test]
@@ -655,7 +627,7 @@ fn usage_limit_pauses_the_run_until_somebody_resumes_it() {
     }
 }
 
-// Logs and worktrees
+// Logs and workspaces
 
 #[test]
 fn long_log_is_shortened_and_the_check_still_counts() {
@@ -690,7 +662,7 @@ fn long_log_is_shortened_and_the_check_still_counts() {
 }
 
 #[test]
-fn worktrees_are_removed_without_losing_anything() {
+fn workspaces_are_removed_without_losing_anything() {
     let script = AUTOMATIC.replace(
         "    - commit: Greet everyone\n",
         "    - commit: First thoughts\n    \
@@ -722,7 +694,6 @@ fn worktrees_are_removed_without_losing_anything() {
         }
         let files = format!("refs/processfile/{run}/kept/final-files:open.txt");
         assert_eq!(project.clone(&["show", &files]), "not committed");
-        assert_eq!(project.clone(&["worktree", "list"]).lines().count(), 1);
         // Logs and records are what explains the run later.
         assert!(
             attempts(&project, &run)
@@ -735,7 +706,7 @@ fn worktrees_are_removed_without_losing_anything() {
     }
 }
 
-/// Cancels a run whose implementer has done this in its worktree, and returns the project and the run.
+/// Cancels a run whose implementer has done this in its workspace, and returns the project and the run.
 fn cancelled_after(work: &str, point: Option<&str>) -> (Project, String) {
     // Quoted for YAML.
     let work = format!("{:?}", format!("set -e\n{work}"));
@@ -772,7 +743,7 @@ type Staged<'a> = (
 );
 
 #[test]
-fn staged_content_is_kept_when_the_worktree_is_removed() {
+fn staged_content_is_kept_when_the_workspace_is_removed() {
     let cases: [Staged; 10] = [
         ("true", &[], &[]),
         // Only staged: on disk it is as committed again.
@@ -902,9 +873,9 @@ fn staged_content_is_kept_when_the_worktree_is_removed() {
 }
 
 #[test]
-fn worktree_that_cannot_be_examined_is_not_removed() {
+fn workspace_that_cannot_be_examined_is_not_removed() {
     // What is damaged, and how it is repaired. Git itself does not complain about either of the logs.
-    let own = "own=$(git rev-parse --git-dir); clone=$(git rev-parse --git-common-dir)";
+    let own = "own=$(git rev-parse --git-dir)";
     let cases = [
         (
             "cp \"$own/index\" \"$own/saved\"; echo broken > \"$own/index\"",
@@ -915,13 +886,13 @@ fn worktree_that_cannot_be_examined_is_not_removed() {
             "mv \"$own/saved\" \"$own/logs/HEAD\"",
         ),
         (
-            "chmod 0 \"$clone/logs/$(git symbolic-ref HEAD)\"",
-            "chmod 600 \"$clone/logs/$(git symbolic-ref HEAD)\"",
+            "chmod 0 \"$own/logs/$(git symbolic-ref HEAD)\"",
+            "chmod 600 \"$own/logs/$(git symbolic-ref HEAD)\"",
         ),
         // A commit that only the log knows. It is there, but cannot be read.
         (
             "git commit --quiet --allow-empty -m Lost; id=$(git rev-parse HEAD); git reset --quiet --soft HEAD~1\n\
-             file=\"$clone/objects/$(echo $id | cut -c 1-2)/$(echo $id | cut -c 3-)\"\n\
+             file=\"$own/objects/$(echo $id | cut -c 1-2)/$(echo $id | cut -c 3-)\"\n\
              echo \"$file\" > \"$own/which\"; cp \"$file\" \"$own/saved\"; chmod u+w \"$file\"; echo broken > \"$file\"",
             "cat \"$own/saved\" > \"$(cat \"$own/which\")\"",
         ),
@@ -943,7 +914,7 @@ fn worktree_that_cannot_be_examined_is_not_removed() {
         assert!(status.unwrap().success());
         let result = project.cli(&["resume", &run]);
         assert!(
-            result.text.contains("removed the worktrees"),
+            result.text.contains("removed the workspaces"),
             "{damage}: {}",
             result.text
         );
@@ -952,7 +923,7 @@ fn worktree_that_cannot_be_examined_is_not_removed() {
 }
 
 #[test]
-fn worktree_that_cannot_be_removed_does_not_change_the_result() {
+fn workspace_that_cannot_be_removed_does_not_change_the_result() {
     let project = counted(AUTOMATIC);
     let old = project.main();
     // Ignored, so that the candidate is complete, and impossible to delete.
@@ -1423,7 +1394,7 @@ fn cancelled_merge_is_not_carried_out_later() {
 
 // Every point
 
-/// An implementer that forgets to commit at first, and a finding that only the arbiter can settle. Every turn can be
+/// An implementer that commits nothing, and a finding that only the arbiter can settle. Every turn can be
 /// repeated.
 fn eventful() -> Project {
     let evidence = "[{ File: { path: greet.sh, lines: [1, 1] } }]";
@@ -1438,10 +1409,6 @@ fn eventful() -> Project {
             "write: { path: messages/greeting.txt, content: \"Hello, everyone\\n\" }\n    \
              - return: { summary: Done. }"
                 .into(),
-        ),
-        (
-            "implement_follow_up",
-            "commit: Greet everyone\n    - return: { summary: Now it is. }".into(),
         ),
         (
             "review",

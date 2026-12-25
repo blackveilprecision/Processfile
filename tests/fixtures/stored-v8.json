@@ -9,6 +9,7 @@
         "base": "base",
         "candidate": null,
         "executions": [],
+        "files": null,
         "flags": [],
         "kept": {},
         "merge": null,
@@ -50,6 +51,10 @@
         },
         "snapshot": "211e9f59f655e6ce78b9e75225538d5510efa108689ba2c0a1a640bee34e9215",
         "summary": null,
+        "timings": {
+          "candidate": null,
+          "workspace": null
+        },
         "work": {
           "answers": 0,
           "attempt": 1,
@@ -62,17 +67,17 @@
       }
     },
     "run": "run",
-    "version": 7
+    "version": 8
   },
   "events": [
     {
       "Created": {
         "process": {
           "approval_policy": "034300a6ea73c3b4c45121756187a9e617203394db57c892dd925ac1fcaef1bd",
-          "arbiter": "46724688da2e101acf9ed63e1ae163666adb4563d430ae21dc79d87a49da81b8",
+          "arbiter": "9490d9e6c361059b73ca0864df1b5f4fcd74e138997ee6d787758fc1ba1e3bf5",
           "base": "base",
           "blocking_severity": "High",
-          "challenger": "5919ae8f70f1b9b44ac5d2b7faa002304d97a78562163c459181eb629001289b",
+          "challenger": "f8a552204de2dd8cb0a678b80fdd7ecb81017344ed25a8e46e9c38d8a5f471f3",
           "checks": {
             "advice": {
               "definition": "82c444141b391b2266408c28208001da08cb3d78c4bd4389148e3c2a681f34a5",
@@ -107,11 +112,11 @@
             "stage_attempts": 40,
             "validation_repairs": 3
           },
-          "plan_checker": "f0d4dfb654f65c6c2c20c78745c8411075fa795082ada158caff73d8aba45263",
-          "reviewer": "6681e75b2190097e2eee1aaee1333f899baee70e3fa4cd06fed0ac31ab1675df",
+          "plan_checker": "14a49f2c1e91727b2958aaa30bc0708a41b59d2909337c12e041d6861d4b4622",
+          "reviewer": "cd71cd27902d8607b4f4777f719e14712025fcd227227d0f530e791e6eb1d430",
           "snapshot": "211e9f59f655e6ce78b9e75225538d5510efa108689ba2c0a1a640bee34e9215"
         },
-        "task": "f4e9bf72cb8c032fa48323323711422652077860e02062f35e069495518c7c37"
+        "task": "5bb0b8625254a2792d46323b83398a73a67b68491166a221e4a9269805edeccc"
       }
     },
     {
@@ -151,7 +156,7 @@
           "attempt": 2,
           "inputs": {
             "Base": "751bbc009e4ccaff946a3bc62bf453a7b95af64a0e55530e8f1f4d031fa41822",
-            "Definition": "f0d4dfb654f65c6c2c20c78745c8411075fa795082ada158caff73d8aba45263",
+            "Definition": "14a49f2c1e91727b2958aaa30bc0708a41b59d2909337c12e041d6861d4b4622",
             "Plan": "4fb952c4c303e9678c3b5d7ae723741e6041c69324667c8c2946cf6a13dfc4da"
           },
           "since": null,
@@ -352,7 +357,7 @@
           "inputs": {
             "Base": "751bbc009e4ccaff946a3bc62bf453a7b95af64a0e55530e8f1f4d031fa41822",
             "Candidate": "30f8f0a6b4deceb1de82efd9197694c7da4939f1a0329770a846f156f92a7b91",
-            "Definition": "6681e75b2190097e2eee1aaee1333f899baee70e3fa4cd06fed0ac31ab1675df",
+            "Definition": "cd71cd27902d8607b4f4777f719e14712025fcd227227d0f530e791e6eb1d430",
             "Inventory": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
             "Plan": "4fb952c4c303e9678c3b5d7ae723741e6041c69324667c8c2946cf6a13dfc4da"
           },
@@ -397,7 +402,7 @@
           "inputs": {
             "BlockingSeverity": "b77127463c51fa947e389f9b2c4f0534780371005882d7a5914b6b5b2129a429",
             "Candidate": "30f8f0a6b4deceb1de82efd9197694c7da4939f1a0329770a846f156f92a7b91",
-            "Definition": "5919ae8f70f1b9b44ac5d2b7faa002304d97a78562163c459181eb629001289b",
+            "Definition": "f8a552204de2dd8cb0a678b80fdd7ecb81017344ed25a8e46e9c38d8a5f471f3",
             "Findings": "0cc2dc6a2aa340ad9aa4217e975faf392d33addccd641811e34a9e25e390fbe5"
           },
           "since": null,
@@ -441,7 +446,7 @@
           "inputs": {
             "Answers": "45914bd809af8be5e2b5dd7b9a0af721ce1f89de1c32b19cdd0ea93283a348ee",
             "Candidate": "30f8f0a6b4deceb1de82efd9197694c7da4939f1a0329770a846f156f92a7b91",
-            "Definition": "46724688da2e101acf9ed63e1ae163666adb4563d430ae21dc79d87a49da81b8",
+            "Definition": "9490d9e6c361059b73ca0864df1b5f4fcd74e138997ee6d787758fc1ba1e3bf5",
             "Findings": "0cc2dc6a2aa340ad9aa4217e975faf392d33addccd641811e34a9e25e390fbe5"
           },
           "since": null,
@@ -537,10 +542,10 @@
           },
           "process": {
             "approval_policy": "034300a6ea73c3b4c45121756187a9e617203394db57c892dd925ac1fcaef1bd",
-            "arbiter": "46724688da2e101acf9ed63e1ae163666adb4563d430ae21dc79d87a49da81b8",
+            "arbiter": "9490d9e6c361059b73ca0864df1b5f4fcd74e138997ee6d787758fc1ba1e3bf5",
             "base": "base 2",
             "blocking_severity": "High",
-            "challenger": "5919ae8f70f1b9b44ac5d2b7faa002304d97a78562163c459181eb629001289b",
+            "challenger": "f8a552204de2dd8cb0a678b80fdd7ecb81017344ed25a8e46e9c38d8a5f471f3",
             "checks": {
               "advice": {
                 "definition": "82c444141b391b2266408c28208001da08cb3d78c4bd4389148e3c2a681f34a5",
@@ -575,8 +580,8 @@
               "stage_attempts": 40,
               "validation_repairs": 3
             },
-            "plan_checker": "f0d4dfb654f65c6c2c20c78745c8411075fa795082ada158caff73d8aba45263",
-            "reviewer": "6681e75b2190097e2eee1aaee1333f899baee70e3fa4cd06fed0ac31ab1675df",
+            "plan_checker": "14a49f2c1e91727b2958aaa30bc0708a41b59d2909337c12e041d6861d4b4622",
+            "reviewer": "cd71cd27902d8607b4f4777f719e14712025fcd227227d0f530e791e6eb1d430",
             "snapshot": "211e9f59f655e6ce78b9e75225538d5510efa108689ba2c0a1a640bee34e9215"
           }
         }
@@ -589,7 +594,7 @@
           "attempt": 11,
           "inputs": {
             "Base": "dfe8a6b4c0eb35c5f1dd161653cf9a6b3461011f75a786bf50ce925dc9fe2b47",
-            "Definition": "f0d4dfb654f65c6c2c20c78745c8411075fa795082ada158caff73d8aba45263",
+            "Definition": "14a49f2c1e91727b2958aaa30bc0708a41b59d2909337c12e041d6861d4b4622",
             "Plan": "4fb952c4c303e9678c3b5d7ae723741e6041c69324667c8c2946cf6a13dfc4da"
           },
           "since": null,
@@ -679,7 +684,7 @@
           "inputs": {
             "Base": "dfe8a6b4c0eb35c5f1dd161653cf9a6b3461011f75a786bf50ce925dc9fe2b47",
             "Candidate": "5a25593c4212636bdaf0edf53e18b0f263543928a486c7b27832578e90bfadaa",
-            "Definition": "6681e75b2190097e2eee1aaee1333f899baee70e3fa4cd06fed0ac31ab1675df",
+            "Definition": "cd71cd27902d8607b4f4777f719e14712025fcd227227d0f530e791e6eb1d430",
             "Inventory": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
             "Plan": "4fb952c4c303e9678c3b5d7ae723741e6041c69324667c8c2946cf6a13dfc4da"
           },
@@ -902,7 +907,7 @@
         "attempt": 2,
         "inputs": {
           "Base": "751bbc009e4ccaff946a3bc62bf453a7b95af64a0e55530e8f1f4d031fa41822",
-          "Definition": "f0d4dfb654f65c6c2c20c78745c8411075fa795082ada158caff73d8aba45263",
+          "Definition": "14a49f2c1e91727b2958aaa30bc0708a41b59d2909337c12e041d6861d4b4622",
           "Plan": "4fb952c4c303e9678c3b5d7ae723741e6041c69324667c8c2946cf6a13dfc4da"
         },
         "result": {
@@ -994,7 +999,7 @@
         "inputs": {
           "Base": "751bbc009e4ccaff946a3bc62bf453a7b95af64a0e55530e8f1f4d031fa41822",
           "Candidate": "30f8f0a6b4deceb1de82efd9197694c7da4939f1a0329770a846f156f92a7b91",
-          "Definition": "6681e75b2190097e2eee1aaee1333f899baee70e3fa4cd06fed0ac31ab1675df",
+          "Definition": "cd71cd27902d8607b4f4777f719e14712025fcd227227d0f530e791e6eb1d430",
           "Inventory": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
           "Plan": "4fb952c4c303e9678c3b5d7ae723741e6041c69324667c8c2946cf6a13dfc4da"
         },
@@ -1024,7 +1029,7 @@
         "inputs": {
           "BlockingSeverity": "b77127463c51fa947e389f9b2c4f0534780371005882d7a5914b6b5b2129a429",
           "Candidate": "30f8f0a6b4deceb1de82efd9197694c7da4939f1a0329770a846f156f92a7b91",
-          "Definition": "5919ae8f70f1b9b44ac5d2b7faa002304d97a78562163c459181eb629001289b",
+          "Definition": "f8a552204de2dd8cb0a678b80fdd7ecb81017344ed25a8e46e9c38d8a5f471f3",
           "Findings": "0cc2dc6a2aa340ad9aa4217e975faf392d33addccd641811e34a9e25e390fbe5"
         },
         "result": {
@@ -1053,7 +1058,7 @@
         "inputs": {
           "Answers": "45914bd809af8be5e2b5dd7b9a0af721ce1f89de1c32b19cdd0ea93283a348ee",
           "Candidate": "30f8f0a6b4deceb1de82efd9197694c7da4939f1a0329770a846f156f92a7b91",
-          "Definition": "46724688da2e101acf9ed63e1ae163666adb4563d430ae21dc79d87a49da81b8",
+          "Definition": "9490d9e6c361059b73ca0864df1b5f4fcd74e138997ee6d787758fc1ba1e3bf5",
           "Findings": "0cc2dc6a2aa340ad9aa4217e975faf392d33addccd641811e34a9e25e390fbe5"
         },
         "result": {
@@ -1107,7 +1112,7 @@
         "attempt": 11,
         "inputs": {
           "Base": "dfe8a6b4c0eb35c5f1dd161653cf9a6b3461011f75a786bf50ce925dc9fe2b47",
-          "Definition": "f0d4dfb654f65c6c2c20c78745c8411075fa795082ada158caff73d8aba45263",
+          "Definition": "14a49f2c1e91727b2958aaa30bc0708a41b59d2909337c12e041d6861d4b4622",
           "Plan": "4fb952c4c303e9678c3b5d7ae723741e6041c69324667c8c2946cf6a13dfc4da"
         },
         "result": {
@@ -1152,7 +1157,7 @@
         "inputs": {
           "Base": "dfe8a6b4c0eb35c5f1dd161653cf9a6b3461011f75a786bf50ce925dc9fe2b47",
           "Candidate": "5a25593c4212636bdaf0edf53e18b0f263543928a486c7b27832578e90bfadaa",
-          "Definition": "6681e75b2190097e2eee1aaee1333f899baee70e3fa4cd06fed0ac31ab1675df",
+          "Definition": "cd71cd27902d8607b4f4777f719e14712025fcd227227d0f530e791e6eb1d430",
           "Inventory": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
           "Plan": "4fb952c4c303e9678c3b5d7ae723741e6041c69324667c8c2946cf6a13dfc4da"
         },
@@ -1285,10 +1290,10 @@
     "issued": 16,
     "process": {
       "approval_policy": "034300a6ea73c3b4c45121756187a9e617203394db57c892dd925ac1fcaef1bd",
-      "arbiter": "46724688da2e101acf9ed63e1ae163666adb4563d430ae21dc79d87a49da81b8",
+      "arbiter": "9490d9e6c361059b73ca0864df1b5f4fcd74e138997ee6d787758fc1ba1e3bf5",
       "base": "base 2",
       "blocking_severity": "High",
-      "challenger": "5919ae8f70f1b9b44ac5d2b7faa002304d97a78562163c459181eb629001289b",
+      "challenger": "f8a552204de2dd8cb0a678b80fdd7ecb81017344ed25a8e46e9c38d8a5f471f3",
       "checks": {
         "advice": {
           "definition": "82c444141b391b2266408c28208001da08cb3d78c4bd4389148e3c2a681f34a5",
@@ -1323,8 +1328,8 @@
         "stage_attempts": 40,
         "validation_repairs": 3
       },
-      "plan_checker": "f0d4dfb654f65c6c2c20c78745c8411075fa795082ada158caff73d8aba45263",
-      "reviewer": "6681e75b2190097e2eee1aaee1333f899baee70e3fa4cd06fed0ac31ab1675df",
+      "plan_checker": "14a49f2c1e91727b2958aaa30bc0708a41b59d2909337c12e041d6861d4b4622",
+      "reviewer": "cd71cd27902d8607b4f4777f719e14712025fcd227227d0f530e791e6eb1d430",
       "snapshot": "211e9f59f655e6ce78b9e75225538d5510efa108689ba2c0a1a640bee34e9215"
     },
     "replanned_for": null,

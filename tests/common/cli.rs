@@ -296,14 +296,15 @@ pub fn recover(project: &Project, run: &str, points: &[String], code: i32) {
     panic!("{}", project.cli(&["inspect", run]).text);
 }
 
-/// A `PATH` with which this happens before a `git` command with these arguments. `$real` is the usual `git`.
+/// A `PATH` with which this happens before a `git` command with these arguments. `$real` is the usual `git`, and
+/// `user` is the same as the user calls it, without any repository that the engine has named.
 pub fn own_git(project: &Project, arguments: &str, before: &str) -> String {
     let find = Command::new("sh").args(["-c", "command -v git"]).output();
     let git = String::from_utf8(find.unwrap().stdout).unwrap();
     let place = project.path("../bin");
     fs::create_dir(&place).unwrap();
     let own = format!(
-        "#!/bin/sh\nreal='{}'\ncase \"$*\" in *'{arguments}'*)\n{before};;\nesac\nexec \"$real\" \"$@\"\n",
+        "#!/bin/sh\nreal='{}'\nuser() {{ (unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE; \"$real\" \"$@\"); }}\ncase \"$*\" in *'{arguments}'*)\n{before};;\nesac\nexec \"$real\" \"$@\"\n",
         git.trim()
     );
     fs::write(place.join("git"), own).unwrap();

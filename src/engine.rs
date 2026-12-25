@@ -31,7 +31,7 @@ pub enum Input {
 
 /// The version of the decision rules. Raise it with every change that could make recorded events lead to other decisions,
 /// so that a run is only replayed by the rules that it was decided by.
-pub const RULES: u32 = 8;
+pub const RULES: u32 = 9;
 
 pub type Inputs = BTreeMap<Input, Digest>;
 

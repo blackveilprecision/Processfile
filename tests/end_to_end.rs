@@ -427,6 +427,36 @@ fn checks_only_find_what_successful_ones_left_behind() {
 }
 
 #[test]
+fn build_output_of_earlier_work_never_helps_a_check() {
+    // Something was built somewhere else, and by the implementer.
+    let script = AUTOMATIC.replace(
+        "    - commit: Greet everyone\n",
+        "    - commit: Greet everyone\n    - run: mkdir -p build && echo old > build/program\n",
+    );
+    let project = Project::new(&script);
+    let elsewhere = project.path("../elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    fs::write(elsewhere.join("program"), "old").unwrap();
+    let builds = "test ! -e \"${CARGO_TARGET_DIR:-build}/program\" && mkdir -p build && \
+                  echo new > \"${CARGO_TARGET_DIR:-build}/program\" && \
+                  test -z \"${CARGO_BUILD_TARGET_DIR+x}$SWIFTPM_BUILD_DIR\" && test \"$KEPT\" = kept";
+    project.write("test.sh", builds);
+    project.write(".gitignore", "build/\n");
+    project.commit("Builds");
+    let place = elsewhere.to_str().unwrap();
+    let environment = [
+        ("CARGO_TARGET_DIR", place),
+        ("CARGO_BUILD_TARGET_DIR", place),
+        ("SWIFTPM_BUILD_DIR", place),
+        ("KEPT", "kept"),
+    ];
+    let result = project.cli_with(&["run", "--input", "../task.md"], &environment);
+    assert_eq!(result.code, 0, "{}", result.text);
+    let built = fs::read_to_string(elsewhere.join("program")).unwrap();
+    assert_eq!(built, "old");
+}
+
+#[test]
 fn nothing_is_examined_in_a_workspace_that_cannot_be_restored() {
     // A directory from which nothing can be deleted.
     let locked = "test -e \"$PROCESSFILE_HOME/again\" || \
@@ -478,12 +508,17 @@ fn commits_do_not_take_their_names_from_the_environment() {
     let format = "--format=%s: %an <%ae>, %cn <%ce>, %ad";
     let log = project.git(&["log", "--date=format:%Y", format, "-3", "--topo-order"]);
     let ours = "Processfile <processfile@localhost>";
-    assert_eq!(log.matches(&format!("{ours}, {ours}")).count(), 2, "{log}");
-    // An author that was named on purpose stays.
+    let greets = "The greeting now addresses everyone.";
     assert!(
-        log.contains(&format!("Patch: Ada <ada@localhost>, {ours}")),
+        log.contains(&format!("Merge: {greets}: {ours}, {ours}")),
         "{log}"
     );
+    // An author that was named on purpose stays, although the engine has made the commit.
+    assert!(
+        log.contains(&format!("\n{greets}: Ada <ada@localhost>, {ours}")),
+        "{log}"
+    );
+    assert_eq!(log.matches(ours).count(), 3, "{log}");
     assert!(!log.contains("2001"), "{log}");
 }
 
@@ -537,8 +572,8 @@ fn incomplete_turns_are_not_accepted() {
             "changes nothing compared with the base",
         ),
         (
-            implement("    - commit: Greet everyone\n", ""),
-            "not everything was committed",
+            implement("- commit: Greet everyone", "- run: git init --quiet inner"),
+            "'inner/' does not have a commit checked out",
         ),
     ] {
         let project = Project::new(&script);
@@ -688,7 +723,7 @@ fn unsupported_projects_are_refused_before_anything_starts() {
     project.commit("LFS");
     let result = project.cli(&["run", "--input", "../task.md"]);
     assert_eq!(result.code, 2);
-    assert!(result.text.contains("Git LFS"), "{}", result.text);
+    assert!(result.text.contains("names `lfs`"), "{}", result.text);
     project.git(&["rm", "--quiet", ".gitattributes"]);
     let link = format!("160000,{},module", project.main());
     project.git(&["update-index", "--add", "--cacheinfo", &link]);

@@ -97,6 +97,13 @@ fn assert_merged(project: &Project, run: &str, target: &str) -> String {
     candidate.into()
 }
 
+/// What was in a workspace and is in no candidate.
+fn kept(project: &Project, run: &str) -> Vec<String> {
+    let place = format!("refs/processfile/{run}/kept/");
+    let kept = project.clone(&["for-each-ref", "--format=%(refname)", &place]);
+    kept.lines().map(|name| name.replace(&place, "")).collect()
+}
+
 const FIRST: [&str; 5] = ["Plan", "CheckPlan", "Implement", "Test", "Review"];
 const AGAIN: [&str; 5] = ["CheckPlan", "Test", "Review", "PreMerge", "Merge"];
 
@@ -125,7 +132,7 @@ fn moved_target_repeats_checks_and_review_and_keeps_the_implementation() {
         parents.ends_with(&format!("{target} Processfile")),
         "{parents}"
     );
-    assert_eq!(subject, "Greet everyone");
+    assert_eq!(subject, "Done.");
 
     let refreshes = refreshes(&project, &run);
     assert_eq!(refreshes.len(), 1);
@@ -180,10 +187,7 @@ fn plan_that_the_new_base_contradicts_is_made_again() {
     assert_eq!(completed(&project, &run), [&FIRST[..], &again].concat());
     // The implementer went on from the refreshed candidate.
     assert_eq!(project.read("messages/greeting.txt"), "Hello, world\n");
-    assert_eq!(
-        project.clone(&["for-each-ref", &format!("refs/processfile/{run}/kept")]),
-        ""
-    );
+    assert_eq!(kept(&project, &run), ["3-commits", "9-commits"]);
 }
 
 #[test]
@@ -345,30 +349,50 @@ fn conflict_is_resolved_by_the_implementer_of_the_new_base() {
 
 #[test]
 fn resolution_cannot_drop_anything_silently() {
-    // Taking over the base, going on without it, and starting anew are all refused. The next attempt finds the conflict again.
-    let base = "$(git rev-parse MERGE_HEAD)";
-    let anew = format!(
-        "run: git reset --quiet --hard {base} && echo 2 > messages/more.txt\n    - commit: Anew\n    \
-         - return: {{ summary: Easier. }}"
-    );
-    let without = "run: git merge --abort && echo 2 > messages/more.txt\n    - commit: Without\n    \
-         - return: { summary: Easier. }";
-    let project = conflicting(&[&anew, without, RESOLVE], &[PASS, ASSESSED]);
+    let lost = |side: &str, path: &str, added: u32, removed: u32| json!({ "side": side, "path": path, "whole": true, "added": added, "removed": removed });
+    // Starting anew from the base, or going on without it, is a merge of both nevertheless, and what is missing is named.
+    let anew = |side: &str| {
+        format!("run: git reset --quiet --hard {side}\n    - return: {{ summary: Easier. }}")
+    };
+    let without = "run: echo 2 > messages/more.txt; echo 'Hello, you all' > messages/greeting.txt; \
+         git rm --quiet tests/more.sh\n    - return: { summary: Anew. }";
+    let without = then("run: git reset --quiet --hard HEAD^2", without);
+    let project = conflicting(&[&anew("HEAD^2"), &without], &[PASS, PASS, ASSESSED]);
     let run = project.run(0);
     let text = project.cli(&["inspect", &run]).text;
-    assert!(text.contains("does not contain the earlier one"), "{text}");
-    assert!(text.contains("does not contain the base"), "{text}");
-    // What they did can still be looked at.
-    let kept = project.clone(&["log", "--all", "--format=%s"]);
-    assert!(kept.contains("Anew") && kept.contains("Without"), "{kept}");
+    assert!(
+        text.contains("changes nothing compared with the base"),
+        "{text}"
+    );
+    assert!(text.contains("resolves a conflict between"), "{text}");
+    let project = conflicting(&[&anew("HEAD^1")], &[PASS, ASSESSED]);
+    let run = project.run(11);
+    let inspected = project.inspect(&run);
+    let told = resolutions(&inspected).pop().unwrap();
+    let told: Vec<_> = told["lost"].as_array().unwrap().iter().collect();
+    let of_target = |loss: &&Value| loss["side"] == "Target" && loss["whole"] == true;
+    assert!(told.iter().all(of_target), "{told:?}");
+    let paths: Vec<_> = told
+        .iter()
+        .map(|loss| loss["path"].as_str().unwrap())
+        .collect();
+    let expected = [
+        ".processfile/mock.yaml",
+        "messages/greeting.txt",
+        "other.txt",
+    ];
+    assert_eq!(paths, expected);
+    // The target is in the candidate, so nobody can take that for a base that was not merged.
+    let candidate = project.status(&run)["candidate"].clone();
+    let merged = ["merge-base", candidate.as_str().unwrap(), &project.main()];
+    assert_eq!(project.clone(&merged), project.main());
 
     // It may decide against its own changes, but that is recorded, and what a test covered has to be assessed.
-    let drop = "run: git checkout --quiet --theirs messages/greeting.txt && git rm --quiet --force tests/more.sh\n    \
+    let drop = "run: git checkout --quiet HEAD^2 -- messages/greeting.txt && git rm --quiet --force tests/more.sh\n    \
          - commit: Resolve\n    - return: { summary: Mostly theirs. }";
     let project = conflicting(&[drop], &[PASS, PASS, ASSESSED]);
     let run = project.run(0);
     let inspected = project.inspect(&run);
-    let lost = |side: &str, path: &str, added: u32, removed: u32| json!({ "side": side, "path": path, "whole": true, "added": added, "removed": removed });
     let expected = json!([
         lost("Candidate", "messages/greeting.txt", 1, 0),
         lost("Candidate", "tests/more.sh", 1, 0),
@@ -437,7 +461,8 @@ fn reviewer_is_told_what_a_resolution_loses_within_a_file() {
         let candidate = project.status(&run)["candidate"].clone();
         let commits = [&told["merged"], &candidate].map(|commit| commit.as_str().unwrap());
         let decided = project.clone(&["diff", commits[0], commits[1]]);
-        assert!(decided.contains("-<<<<<<< HEAD"), "{decided}");
+        let ours = format!("-<<<<<<< {}", told["candidate"].as_str().unwrap());
+        assert!(decided.contains(&ours), "{decided}");
         let part = |side: &str, added: u32| json!({ "side": side, "path": "greet.sh", "whole": added == 2, "added": added, "removed": added - 1 });
         let expected = [part("Candidate", ours_lost), part("Target", theirs_lost)];
         assert_eq!(told["lost"], json!(expected));
@@ -701,7 +726,7 @@ fn without_target(gone: Gone, refreshes: u32) -> (Project, String, String) {
                 project.commit("Other")
             };
             let delete = |_: &str| {
-                let git = "\"$real\"";
+                let git = "user";
                 let delete = DELETE.replace("git ", &format!("{git} "));
                 ("commit-tree".into(), delete)
             };
@@ -831,12 +856,13 @@ fn target_that_cannot_be_read_is_not_taken_for_a_deleted_one() {
 // Conflict markers
 
 #[test]
-fn conflict_that_is_only_staged_is_not_resolved() {
-    let staged = "run: git add --all\n    - commit: Resolve\n    - return: { summary: Staged. }";
+fn conflict_that_is_left_in_the_files_is_not_resolved() {
+    let staged =
+        "run: echo half > messages/half.txt; git add --all\n    - return: { summary: Staged. }";
     let project = conflicting(&[staged, RESOLVE], &[PASS, ASSESSED]);
     let run = project.run(0);
     let target = project.git(&["rev-parse", "main^1"]);
-    let candidate = assert_merged(&project, &run, &target);
+    assert_merged(&project, &run, &target);
     assert_eq!(project.read("messages/greeting.txt"), "Hello, all of you\n");
     let inspected = project.inspect(&run);
     let failures = inspected["run"]["failures"].as_object().unwrap();
@@ -846,8 +872,7 @@ fn conflict_that_is_only_staged_is_not_resolved() {
                  messages/greeting.txt:5";
     assert!(failure.contains(lines), "{failure}");
     // The next attempt went on from there, so nothing is lost.
-    let subjects = project.git(&["log", "--format=%s", &format!("{target}..{candidate}")]);
-    assert_eq!(subjects.matches("Resolve").count(), 2, "{subjects}");
+    assert_eq!(project.read("messages/half.txt"), "half\n");
 
     // If nobody resolves it, the run pauses with the reason, and can be continued.
     let more = "run: echo 1 > \"messages/$PROCESSFILE_ATTEMPT.txt\"; git add --all\n    \
@@ -949,10 +974,11 @@ fn assert_as_expected(project: &Project, run: &str, way: Way, expected: &[String
         &refreshed
     };
     assert_eq!(names("refreshed-*"), refreshed);
-    assert_eq!(
-        names("kept"),
-        "",
-        "there was nothing that only a worktree had"
+    // There was nothing that only a workspace had, except the implementer's own commits.
+    let kept = kept(project, run);
+    assert!(
+        kept.iter().all(|name| name.ends_with("-commits")),
+        "{kept:?}"
     );
     let store = Store::open(&project.home()).unwrap();
     assert_eq!(store.inspect_artifacts().unwrap().flawed, []);
@@ -1012,8 +1038,8 @@ fn killed_at_every_point(way: Way) {
         "refresh-recorded",
     ];
     points.extend(match way {
-        Way::Conflicts => ["work-kept", "work-moved"],
-        _ => ["refresh-committed", "refresh-kept"],
+        Way::Conflicts => &["work-kept", "work-made", "work-moved"][..],
+        _ => &["refresh-committed", "refresh-kept"],
     });
     for point in points {
         assert!(
@@ -1130,12 +1156,7 @@ fn target_that_is_back_before_the_refresh_is_recorded_changes_nothing() {
                 project.write(file, content);
                 project.commit("Moved")
             },
-            |base| {
-                (
-                    before.into(),
-                    format!("\"$real\" reset --quiet --hard {base}"),
-                )
-            },
+            |base| (before.into(), format!("user reset --quiet --hard {base}")),
             0,
         );
         assert_merged(&project, &run, &base);
@@ -1159,9 +1180,9 @@ fn target_that_moves_on_before_the_refresh_is_recorded_is_prepared_again() {
         let more = |base: &str| {
             let back = match contained {
                 true => "true".into(),
-                false => format!("\"$real\" reset --quiet --hard {base}"),
+                false => format!("user reset --quiet --hard {base}"),
             };
-            let git = "\"$real\"";
+            let git = "user";
             let commit = format!("{git} add --all && {git} commit --quiet -m More");
             let before = "update-ref refs/processfile/".into();
             (before, format!("{back}; echo 2 > more.txt; {commit}"))
@@ -1188,7 +1209,7 @@ fn target_that_moves_during_every_preparation_pauses_the_run() {
     project.write("other.txt", "1\n");
     project.commit("Other");
     let how = format!(
-        "\"$real\" -C '{}' commit --quiet --allow-empty -m Again",
+        "user -C '{}' commit --quiet --allow-empty -m Again",
         project.path("").display()
     );
     let path = own_git(&project, "commit-tree", &how);
@@ -1221,10 +1242,10 @@ fn target_that_is_back_after_the_last_read_was_refreshed_before() {
     let marks = marks.display();
     // The first time that the target is read after everything is prepared, it moves as soon as Git has answered.
     let how = format!(
-        "case \"$*\" in\n*'update-ref refs/processfile/'*) touch '{marks}/prepared';;\n\
+        "case \"$*\" in\n*'update-ref refs/processfile/'*/refreshed-*) touch '{marks}/prepared';;\n\
          *'rev-parse --verify'*'refs/heads/main^{{commit}}')\n\
          if [ -e '{marks}/prepared' ] && [ ! -e '{marks}/moved' ]; then\n\
-         touch '{marks}/moved'; \"$real\" \"$@\"; \"$real\" -C '{}' reset --quiet --hard {base}; exit\nfi;;\nesac",
+         touch '{marks}/moved'; \"$real\" \"$@\"; user -C '{}' reset --quiet --hard {base}; exit\nfi;;\nesac",
         project.path("").display()
     );
     let path = own_git(&project, "", &how);
@@ -1255,9 +1276,8 @@ fn resolution_that_was_cut_off_is_continued() {
             true => format!("{resolve}\n    - commit: Resolve\n    - {wait}"),
             false => format!("{resolve}\n    - {wait}"),
         };
-        // The next one finds what the first has done, and only commits what is left.
+        // The next one finds what the first has done, and has nothing left to do.
         let second = "run: grep -q 'all of you' messages/greeting.txt && test -e messages/note.txt && test -e other.txt\n    \
-             - run: git add --all && { test ! -e \"$(git rev-parse --git-path MERGE_HEAD)\" || git commit --quiet -m Resolve; }\n    \
              - return: { summary: Resolved. }";
         let moved = format!(
             "[ -e other.txt ] || {{ echo 'Hello, you' > messages/greeting.txt; echo 1 > other.txt; {COMMIT} Other; }}"

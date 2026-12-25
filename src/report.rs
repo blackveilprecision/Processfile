@@ -1,6 +1,8 @@
 //! What `status` and `inspect` show.
 
-use processfile::artifact::{Body, Checkout, Ending, Log, Output, Research, Resolution, Side};
+use processfile::artifact::{
+    Body, Checkout, Ending, Files, Log, Output, Research, Resolution, Side,
+};
 use processfile::engine::{
     Action, End, Event, Next, PauseReason, Refresh, Run, StageResult, Status, Subject,
     TrackedFinding, Wait,
@@ -398,7 +400,7 @@ pub fn inspect(store: &Store, home: &Path, id: &str, as_json: bool) -> Result<()
         println!("    merged by run {id} as {}", defect.merge_commit);
     }
     if let Ok(cleaned) = fs::read(executor::run_directory(home, id).join("cleaned.json")) {
-        println!("\nWorktrees");
+        println!("\nWorkspaces");
         println!("  removed after the run");
         let kept: BTreeMap<String, String> = serde_json::from_slice(&cleaned)?;
         for (name, commit) in kept {
@@ -544,8 +546,23 @@ fn show_output(output: &Output, clone: &str) {
             output.candidate.as_deref().unwrap_or("HEAD"),
         );
     }
+    if let Some(files) = &output.files {
+        show_files(files);
+    }
     for (name, commit) in &output.kept {
-        println!("        files that {name} left behind are kept in commit {commit}");
+        match name.ends_with("-commits") {
+            true => println!("        the implementer's own commits are kept, up to {commit}"),
+            false => println!("        what {name} left behind is kept in commit {commit}"),
+        }
+    }
+    let timings = &output.timings;
+    for (what, milliseconds) in [
+        ("preparing the workspace", timings.workspace),
+        ("making the candidate", timings.candidate),
+    ] {
+        if let Some(milliseconds) = milliseconds {
+            println!("        {what} took {milliseconds} ms");
+        }
     }
     for Research {
         question,
@@ -565,6 +582,32 @@ fn show_output(output: &Output, clone: &str) {
             "        feedback: {}: {}",
             feedback.category, feedback.observation
         );
+    }
+}
+
+/// Where the files of a candidate are not what its implementer says about them.
+fn show_files(files: &Files) {
+    if files.listed.is_none() {
+        println!("        the implementer does not say which files it has changed");
+    }
+    for (what, paths) in [
+        (
+            "changed, but not in the implementer's list",
+            &files.unexpected,
+        ),
+        (
+            "in the implementer's list, but not changed",
+            &files.unchanged,
+        ),
+        ("included, although Git ignores it", &files.included),
+        ("not included, because Git ignores it", &files.ignored),
+    ] {
+        for path in paths {
+            println!("        {what}: {path}");
+        }
+    }
+    if files.omitted > 0 {
+        println!("        and {} more that Git ignores", files.omitted);
     }
 }
 

@@ -32,6 +32,9 @@ struct Returned {
     /// What an implementer says about its work.
     #[serde(default)]
     summary: Option<String>,
+    /// The files that it says it has changed.
+    #[serde(default)]
+    files: Option<Vec<String>>,
     #[serde(default)]
     model: Option<String>,
 }
@@ -41,6 +44,7 @@ pub struct Answer {
     pub model: Option<String>,
     pub result: Option<StageResult>,
     pub summary: Option<String>,
+    pub files: Option<Vec<String>>,
 }
 
 /// The runtime refused to work because the account has no usage left.
@@ -128,7 +132,9 @@ fn is_time(text: &str) -> bool {
 fn check_answer(returned: Returned, stage: Stage) -> Result<Answer, String> {
     let expected = match (&returned.result, &returned.summary) {
         (None, Some(summary)) => stage == Stage::Implement && !summary.trim().is_empty(),
-        (Some(result), None) => stage != Stage::Implement && result.stage() == stage,
+        (Some(result), None) => {
+            stage != Stage::Implement && result.stage() == stage && returned.files.is_none()
+        }
         _ => false,
     };
     if !expected {
@@ -138,6 +144,7 @@ fn check_answer(returned: Returned, stage: Stage) -> Result<Answer, String> {
         model: returned.model,
         result: returned.result,
         summary: returned.summary,
+        files: returned.files,
     })
 }
 
@@ -198,8 +205,7 @@ pub fn mock_script<'a>(snapshot: &'a Snapshot, script: Option<&str>) -> &'a str 
     script.map_or("", |path| snapshot.file(path))
 }
 
-/// For each stage, the actions of its first turn, its second, and so on. `implement_follow_up` has those for the same turn
-/// of an implementer that did not commit everything.
+/// For each stage, the actions of its first turn, its second, and so on.
 type Script = BTreeMap<String, Vec<Vec<Action>>>;
 
 #[derive(Debug, Deserialize)]
@@ -210,7 +216,7 @@ enum Action {
         content: String,
     },
     Delete(String),
-    /// Commits everything with this message.
+    /// Commits everything with this message, in the repository of the workspace. No candidate depends on that.
     Commit(String),
     /// Runs this in a shell, which must succeed and can write to `$OUTPUT` what it hands in.
     Run(String),

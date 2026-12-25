@@ -457,67 +457,80 @@ fn failed_advisory_check_is_recorded_and_does_not_block() {
 }
 
 #[test]
-fn uncommitted_files_get_one_follow_up() {
-    let forgotten = |name: &str| {
-        let mut actions = write(&[("messages/greeting.txt", GOOD), (name, "x\n")]);
-        actions.push(json!({ "run": "git add messages/greeting.txt && git commit -qm Partly" }));
-        actions.push(json!({ "return": { "summary": "Done.", "flags": ["Security"] } }));
-        Value::Array(actions)
-    };
-    let commit = json!([{ "commit": "The rest" }, { "return": { "summary": "All of it." } }]);
-    let still = json!([{ "return": { "summary": "It is fine." } }]);
-    // It helps.
+fn uncommitted_files_are_a_part_of_the_candidate() {
+    let mut implement = write(&[("messages/greeting.txt", GOOD), ("messages/new.txt", "x\n")]);
+    implement.push(json!({ "run": "git add messages/greeting.txt && git commit -qm Partly" }));
+    let listed = ["messages/greeting.txt", "messages/old.txt"];
+    implement.push(json!({ "return": { "summary": "Done.", "files": listed } }));
+    // The reviewer is told what the implementer has not said.
+    let told = "cp \"$PROCESSFILE_FILES\" \"$PROCESSFILE_HOME/../told\"";
+    let mut examine = pass();
+    examine
+        .as_array_mut()
+        .unwrap()
+        .insert(0, json!({ "run": told }));
     let script = Script::new()
-        .then("implement", &[forgotten("messages/new.txt")])
-        .then("implement_follow_up", std::slice::from_ref(&commit))
-        .then("review", &[pass()]);
+        .then("implement", &[Value::Array(implement)])
+        .then("review", &[examine]);
     let project = script.project();
-    let run = project.run(11);
-    assert_stages(
-        &project,
-        &run,
-        "Plan CheckPlan Implement Test Review PreMerge",
-    );
-    let output = &outputs(&project, &run, "Implement")[0];
-    assert_eq!(output["executions"].as_array().unwrap().len(), 2);
-    assert_eq!(output["summary"], "All of it.");
-    // What the first turn flagged still counts.
-    assert!(reason(&project, &run).contains("flagged Security"));
-    project.decide(&run, "approve", 0);
-    assert_eq!(project.read("messages/new.txt"), "x\n");
-
-    // It does not help. Nothing is lost, and the next attempt can commit it.
-    let script = Script::new()
-        .then("implement", &[forgotten("messages/new.txt"), commit])
-        .then("implement_follow_up", &[still])
-        .then("review", &[pass()]);
-    let project = script.project();
-    let run = project.run(11);
-    assert!(reason(&project, &run).contains("flagged Security"));
-    project.decide(&run, "approve", 0);
-    let expected = "Plan CheckPlan Implement! Implement Test Review PreMerge Merge";
+    let run = project.run(0);
+    let expected = "Plan CheckPlan Implement Test Review PreMerge Merge";
     assert_stages(&project, &run, expected);
-    let failure = failures(&project, &run);
-    assert!(failure.contains("messages/new.txt"), "{failure}");
     assert_eq!(project.read("messages/new.txt"), "x\n");
+    let output = &outputs(&project, &run, "Implement")[0];
+    assert_eq!(output["executions"].as_array().unwrap().len(), 1);
+    let expected = json!({
+        "listed": listed,
+        "unexpected": ["messages/new.txt"],
+        "unchanged": ["messages/old.txt"],
+        "included": [],
+        "ignored": [],
+        "omitted": 0,
+    });
+    assert_eq!(output["files"], expected);
+    let told: Value = serde_json::from_str(&project.read("../told")).unwrap();
+    assert_eq!(told, expected);
+    // How long the engine took is recorded for every stage that has a workspace.
+    assert!(output["timings"]["candidate"].is_u64(), "{output}");
+    for stage in ["Plan", "Implement", "Test", "Review", "PreMerge"] {
+        let timings = &outputs(&project, &run, stage)[0]["timings"];
+        assert!(
+            timings["workspace"].as_u64() > Some(0),
+            "{stage}: {timings}"
+        );
+    }
+    let text = project.cli(&["inspect", &run]).text;
+    for line in [
+        "changed, but not in the implementer's list: messages/new.txt",
+        "in the implementer's list, but not changed: messages/old.txt",
+        "the implementer's own commits are kept, up to ",
+        "making the candidate took ",
+    ] {
+        assert!(text.contains(line), "{line}: {text}");
+    }
 }
 
 #[test]
 fn implementer_that_left_the_branch_does_not_lose_anything() {
-    let away = json!([
-        { "run": "git checkout -q --detach && echo lost > messages/lost.txt" },
-        { "commit": "Elsewhere" },
-        { "return": { "summary": "Done." } },
-    ]);
+    let mut away = vec![json!({ "run": "git checkout -q --detach" })];
+    away.extend(write(&[("messages/greeting.txt", GOOD)]));
+    away.push(json!({ "commit": "Elsewhere" }));
+    away.push(json!({ "run": "git checkout -q -" }));
+    away.extend(write(&[("messages/other.txt", "other\n")]));
+    away.push(json!({ "return": { "summary": "Done." } }));
+    // Whoever says nothing about the files has not listed them, and that is what the reviewer gets to know.
     let script = Script::new()
-        .then("implement", &[away, greet(GOOD)])
+        .then("implement", &[Value::Array(away)])
         .then("review", &[pass()]);
     let project = script.project();
     let run = project.run(0);
-    let kept = outputs(&project, &run, "Implement")[1]["kept"]["4-work"].clone();
-    let file = format!("{}:messages/lost.txt", kept.as_str().unwrap());
-    assert_eq!(project.clone(&["show", &file]), "lost");
-    assert!(!project.path("messages/lost.txt").exists());
+    // Its files are as it left them.
+    assert_eq!(project.read("messages/other.txt"), "other\n");
+    assert_ne!(project.read("messages/greeting.txt"), GOOD);
+    let output = &outputs(&project, &run, "Implement")[0];
+    assert!(output["files"]["listed"].is_null(), "{output}");
+    let subjects = project.clone(&["log", "--all", "--format=%s"]);
+    assert!(subjects.contains("Elsewhere"), "{subjects}");
 }
 
 // Reviews
@@ -1399,17 +1412,17 @@ fn authorization_flag_survives_the_attempt_that_raised_it() {
     let unknown = complete.replacen('{', "{\"flags\":[\"Risky\"],", 1);
     let cases = [
         ("review", and(flagged(pass()), json!({ "exit": 3 })), true),
-        ("review", and(flagged(pass()), write.clone()), true),
+        ("review", and(flagged(pass()), write), true),
         ("review", wrong, true),
         (
             "implement",
             and(flagged(greet("Hello, you\n")), json!({ "exit": 3 })),
             true,
         ),
-        // Files that were not committed, and a follow-up that says nothing.
+        // Nothing was done.
         (
             "implement",
-            and(flagged(greet("Hello, you\n")), write),
+            flagged(json!([{ "return": { "summary": "It is fine." } }])),
             true,
         ),
         // Nothing that could be read.
@@ -1426,7 +1439,6 @@ fn authorization_flag_survives_the_attempt_that_raised_it() {
         };
         let script = Script::new()
             .then("implement", &[greet(GOOD)])
-            .then("implement_follow_up", &[text("")])
             .then("review", &[pass()])
             .then(stage, &[turn, good]);
         let project = script.project();

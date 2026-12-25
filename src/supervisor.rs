@@ -302,12 +302,29 @@ pub fn supervise(directory: &Path) -> Result<(), Failure> {
     write_whole(&directory.join("exit.json"), &exit)
 }
 
+/// These would have a build put its output somewhere else than into the workspace. There, a check could find what was built
+/// from something else, and two runs would share it.
+const OUTPUT_DIRECTORIES: [&str; 8] = [
+    "CARGO_BUILD_BUILD_DIR",
+    "CARGO_BUILD_TARGET_DIR",
+    "CARGO_TARGET_DIR",
+    "CABAL_BUILDDIR",
+    "DUNE_BUILD_DIR",
+    "MIX_BUILD_PATH",
+    "MIX_BUILD_ROOT",
+    "SWIFTPM_BUILD_DIR",
+];
+
 type Logs = [(Arc<Mutex<Capture>>, mpsc::Receiver<()>); 2];
 
 /// Starts the command. It does not begin before it is recorded which process group it has, so no crash can leave a command
 /// behind that nobody can find.
 fn launch(directory: &Path, request: &Request, mut claim: File) -> Result<(Child, Logs), Failure> {
-    let mut child = without_redirections(&mut Command::new(std::env::current_exe()?))
+    let mut command = Command::new(std::env::current_exe()?);
+    for name in OUTPUT_DIRECTORIES {
+        command.env_remove(name);
+    }
+    let mut child = without_redirections(&mut command)
         .arg(LAUNCH)
         .arg(directory)
         .current_dir(&request.directory)

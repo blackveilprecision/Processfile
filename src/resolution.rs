@@ -37,15 +37,13 @@ struct Changed {
 type Counts = HashMap<Vec<u8>, i64>;
 
 impl<'a> Conflict<'a> {
-    /// `check` has the candidate checked out, whose attributes say how files are merged.
+    /// `merged` is what `Git::merge_trees` says about the two.
     pub fn of(
         clone: &'a Git,
-        check: &Git,
+        (merged, paths): (String, Option<BTreeSet<String>>),
         candidate: &'a str,
         base: &'a str,
     ) -> Result<Self, Failure> {
-        // With this name, the markers are the same as in the workspace of the implementer.
-        let (merged, paths) = check.merge_trees("HEAD", base)?;
         let origin = clone.run(&["merge-base", candidate, base])?;
         Ok(Conflict {
             clone,
@@ -74,10 +72,14 @@ impl<'a> Conflict<'a> {
 
     // Conflict markers
 
-    /// Where a commit that resolves the conflict still has the markers of Git in the files that conflicted. Git does not
-    /// mind if they are committed.
+    /// Where a commit or a tree that resolves the conflict still has the markers of Git in the files that conflicted. Git
+    /// does not mind if they are committed.
     pub fn markers(&self, commit: &str) -> Result<Vec<String>, Failure> {
-        let moved = self.clone.renames(&self.merged, commit)?;
+        // In a small file, the markers alone can hide that it is the same one, but not from both sides.
+        let mut moved = Vec::new();
+        for tree in [&self.merged, self.sides[0], self.sides[1]] {
+            moved.push(self.clone.renames(tree, commit)?);
+        }
         let mut left = Vec::new();
         for path in &self.paths {
             let merged = self.content(self.file(&self.merged, path)?.as_ref())?;
@@ -92,7 +94,10 @@ impl<'a> Conflict<'a> {
                 continue;
             }
             let before = path;
-            let path = moved.get(path).unwrap_or(path);
+            let path = moved
+                .iter()
+                .find_map(|moved| moved.get(path))
+                .unwrap_or(path);
             let content = self.content(self.file(commit, path)?.as_ref())?;
             let content: Vec<_> = lines(&content).collect();
             let found = content.iter().enumerate();
@@ -174,10 +179,20 @@ impl<'a> Conflict<'a> {
         let mut touched = self.paths.clone();
         let decided = self.clone.changes(&self.merged, commit)?;
         touched.extend(decided.into_iter().map(|change| change.path));
-        let moved = [
+        let mut moved = [
             self.clone.renames(self.sides[0], commit)?,
             self.clone.renames(self.sides[1], commit)?,
         ];
+        // A file that was there before the implementer began did not take the place of another one, however similar it is.
+        for renames in &mut moved {
+            let mut new = BTreeMap::new();
+            for (from, to) in std::mem::take(renames) {
+                if self.clone.entry(&self.merged, &to)?.is_none() {
+                    new.insert(from, to);
+                }
+            }
+            *renames = new;
+        }
         let mut lost = Vec::new();
         for (n, side) in [Side::Candidate, Side::Target].into_iter().enumerate() {
             let (tree, other) = (self.sides[n], self.sides[1 - n]);

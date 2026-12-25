@@ -246,6 +246,8 @@ fn output(before: &Run, work: &Work, result: Option<StageResult>, sent: u32) -> 
         summary: None,
         executions: Vec::new(),
         kept: BTreeMap::new(),
+        files: None,
+        timings: Default::default(),
         resolution: None,
         recovered: Vec::new(),
         merge: None,

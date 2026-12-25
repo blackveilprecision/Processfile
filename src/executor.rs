@@ -4,7 +4,7 @@
 //! whatever was launched is waited for and collected instead of launched a second time, and the workspace is only prepared
 //! for something that was not launched yet. So nothing here may depend on what only this process remembers.
 
-use crate::artifact::{Agent, Ending, Execution, Output};
+use crate::artifact::{Agent, Body, Ending, Execution, Files, Output, Timings};
 use crate::config::{Config, Role, RunOn, Snapshot};
 use crate::engine::{
     AttemptState, Cause, End, Event, MergeFound, MergeResult, Next, Refresh, Run, StageResult,
@@ -18,7 +18,7 @@ use crate::model::{CheckStatus, Digest, Process, Stage};
 use crate::runtime;
 use crate::store::{self, Delivery, Entry, Store};
 use crate::supervisor::{self, Occupied, Outcome, Progress, Standing, write_whole};
-use crate::workspace::{self, Combined, Refusal, Workspace, clone_directory};
+use crate::workspace::{self, Claim, Combined, Workspace, clone_directory};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -26,7 +26,7 @@ use std::fs::{self, File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Tells every process that a run started which run and attempt it belongs to.
 pub const RUN: &str = "PROCESSFILE_RUN";
@@ -35,6 +35,9 @@ pub const ATTEMPT: &str = "PROCESSFILE_ATTEMPT";
 /// Tells a reviewer in which file it says what became of both sides, if the candidate resolves a conflict with the base.
 pub const RESOLUTION: &str = "PROCESSFILE_RESOLUTION";
 
+/// Tells a reviewer in which file it says how the changed files compare with what the implementer says about them.
+pub const FILES: &str = "PROCESSFILE_FILES";
+
 /// Keeps other processes from working on the same run (§12). It is given up when this program ends, however that happens,
 /// and when the last command of Git that this program started has ended as well. So whoever holds a run knows that nothing
 /// of an earlier owner is still at work on its files, except what a supervisor watches.
@@ -42,6 +45,7 @@ pub const RESOLUTION: &str = "PROCESSFILE_RESOLUTION";
 pub struct Hold(Arc<File>);
 
 const RESOLVED: &str = "resolution.json";
+const COMPARED: &str = "files.json";
 
 /// Returns `None` if another process works on the run.
 pub fn hold(home: &Path, run: &str) -> Result<Option<Hold>, Failure> {
@@ -145,6 +149,16 @@ struct Executor<'a> {
     sequence: u32,
     /// What had to be done for the current attempt because an earlier process was cut off.
     recovered: RefCell<Vec<String>>,
+    /// Since the last attempt that was recorded.
+    timings: RefCell<Timings>,
+}
+
+/// Adds how long this takes.
+fn timed<T>(timing: &mut Option<u64>, act: impl FnOnce() -> T) -> T {
+    let begun = Instant::now();
+    let result = act();
+    *timing.get_or_insert_default() += begun.elapsed().as_millis() as u64;
+    result
 }
 
 /// What came of one check, recorded as soon as it is known. The workspace that shows it is used for the next check.
@@ -176,8 +190,9 @@ pub fn work(
     let snapshot = store.snapshot(&state.process().snapshot)?;
     let config = snapshot.config()?;
     let workspace = workspace(home, &user, run, &state.process().base);
+    let mut timings = Timings::default();
     if !ended {
-        workspace.prepare(&user)?;
+        timed(&mut timings.workspace, || workspace.prepare(&user))?;
     }
     let mut executor = Executor {
         store,
@@ -191,6 +206,7 @@ pub fn work(
         ignored,
         sequence,
         recovered: RefCell::default(),
+        timings: timings.into(),
     };
     match executor.drive(report) {
         Ok(()) => {}
@@ -395,7 +411,10 @@ impl Executor<'_> {
         let Definition {
             snapshot, config, ..
         } = definition;
-        let outcome = match workspace.refresh(&self.user, &candidate.commit, earlier)? {
+        let refreshed = timed(&mut self.timings.borrow_mut().workspace, || {
+            workspace.refresh(&self.user, &candidate.commit, earlier)
+        });
+        let outcome = match refreshed? {
             Ok(Combined::Merged(commit)) => {
                 let described = workspace.describe(commit, &snapshot, &config)?;
                 described.map(Refresh::Merged)
@@ -405,9 +424,7 @@ impl Executor<'_> {
         };
         let outcome = match outcome {
             Ok(outcome) => outcome,
-            Err(Refusal::Uncommitted(reason) | Refusal::Other(reason)) => {
-                return Ok(Prepared::Unusable(reason));
-            }
+            Err(reason) => return Ok(Prepared::Unusable(reason)),
         };
         report(&match &outcome {
             Refresh::Merged(candidate) => format!("candidate {}", candidate.commit),
@@ -428,13 +445,13 @@ impl Executor<'_> {
         match self.workspace.clean_up() {
             Ok(None) => {}
             Ok(Some(kept)) => {
-                report("removed the worktrees");
+                report("removed the workspaces");
                 for (name, commit) in kept {
                     report(&format!("kept {name} as commit {commit}"));
                 }
             }
             Err(e) => report(&format!(
-                "the worktrees were NOT removed, and `resume` tries again: {e}"
+                "the workspaces were NOT removed, and `resume` tries again: {e}"
             )),
         }
     }
@@ -514,6 +531,7 @@ impl Executor<'_> {
         let (end, output) = self.carry_out(work, &directory)?;
         // What is kept was written down in the clone at once, so it includes what an earlier process found.
         let (kept, recovered) = (self.workspace.kept(work.attempt)?, self.recovered.take());
+        let timings = self.timings.take();
         if output.is_none() && kept.is_empty() && recovered.is_empty() {
             return Ok((end, None));
         }
@@ -523,6 +541,7 @@ impl Executor<'_> {
             Some(Output {
                 kept,
                 recovered,
+                timings,
                 ..output
             }),
         ))
@@ -579,6 +598,8 @@ impl Executor<'_> {
             summary: None,
             executions: Vec::new(),
             kept: BTreeMap::new(),
+            files: None,
+            timings: Timings::default(),
             resolution: None,
             recovered: Vec::new(),
             merge: None,
@@ -607,7 +628,10 @@ impl Executor<'_> {
             if self.standing()? == Standing::Cancelled {
                 return Ok((End::Interrupted, None));
             }
-            if let Err(e) = self.prepare(work, commit, directory) {
+            let prepared = timed(&mut self.timings.borrow_mut().workspace, || {
+                self.prepare(work, commit, directory)
+            });
+            if let Err(e) = prepared {
                 return Ok(not_started(e));
             }
             fault::point("workspace-prepared");
@@ -617,12 +641,15 @@ impl Executor<'_> {
             output.resolution = Some(serde_json::from_slice(&resolution)?);
         }
         let tree = self.workspace.clone.tree(commit)?;
-        let mut returned = self.launch(work, directory, false, &mut output)?;
-        if work.stage == Stage::Implement {
-            if returned.is_ok() {
-                returned = self.candidate(work, directory, &mut output)?;
+        let returned = self.launch(work, directory, &mut output)?;
+        let mut returned = match returned {
+            Ok(answer) if work.stage == Stage::Implement => {
+                self.candidate(work, answer, &mut output)
             }
-        } else {
+            Ok(answer) => Ok(answer.result),
+            Err(end) => Err(end),
+        };
+        if work.stage != Stage::Implement {
             // Whatever became of the turn, the next one would remove these files.
             let disturbed = self.disturbed(work, commit, &tree, &output);
             if let (Some(reason), Ok(_)) = (disturbed, &returned) {
@@ -676,6 +703,11 @@ impl Executor<'_> {
                 let resolution = self.workspace.resolution(earlier, commit)?;
                 write_whole(&directory.join(RESOLVED), &resolution)?;
             }
+            if work.stage == Stage::Review
+                && let Some(files) = self.files()?
+            {
+                write_whole(&directory.join(COMPARED), &files)?;
+            }
             return self.workspace.show(commit);
         }
         let last = self.run.candidate().map(|c| c.commit.as_str());
@@ -685,48 +717,52 @@ impl Executor<'_> {
             .repair_work(last.unwrap_or(commit), &name, recovered)
     }
 
-    /// Runs the agent once, and adds whatever it returned to the output. The inner error says how the attempt ends if the
-    /// turn was not complete.
+    /// What is known about the files of the latest candidate that an implementer has made.
+    fn files(&self) -> Result<Option<Files>, Failure> {
+        let history = self.store.history(self.run.id())?;
+        for artifact in history.iter().rev().filter_map(|r| r.artifact.as_ref()) {
+            if let Body::Output(output) = self.store.artifact(artifact)?.body
+                && output.files.is_some()
+            {
+                return Ok(output.files);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Runs the agent, and adds whatever it returned to the output. The inner error says how the attempt ends if the turn was
+    /// not complete.
     fn launch(
         &self,
         work: &Work,
         directory: &Path,
-        follow_up: bool,
         output: &mut Output,
-    ) -> Result<Result<Option<StageResult>, End>, Failure> {
+    ) -> Result<Result<runtime::Answer, End>, Failure> {
         let (name, role) = self.role(work.stage);
         let kind = &self.config.runtimes[&role.runtime];
-        let (suffix, key) = match follow_up {
-            true => ("-follow-up", "_follow_up"),
-            false => ("", ""),
-        };
-        let file = |name: &str| directory.join(format!("{name}{suffix}"));
-        let place = file(name);
-        let (script, returned) = (file("script.yaml"), file("output.json"));
+        let place = directory.join(name);
+        let (script, returned) = (directory.join("script.yaml"), directory.join("output.json"));
         if !place.exists() {
             let content = runtime::mock_script(&self.snapshot, kind.script.as_deref());
             fs::write(&script, content)?;
         }
-        let key = format!("{}{key}", work.stage.name());
         let turn = self.turn(work.stage)?;
         let workspace = match work.stage {
             Stage::Implement => &self.workspace.work,
             _ => &self.workspace.check,
         };
+        // What a reviewer is told besides.
+        let told = [(RESOLUTION, RESOLVED), (FILES, COMPARED)];
+        let told = told.map(|(name, file)| (name, directory.join(file)));
+        let told = told.iter().filter(|(_, file)| file.exists());
+        let told = told.map(|(name, file)| (name.to_string(), file.to_string_lossy().into()));
         let request = supervisor::Request {
-            name: format!("{name}{suffix}"),
+            name: name.into(),
             shown: role.runtime.clone(),
             program: std::env::current_exe()?,
-            arguments: runtime::mock_arguments(&script, &returned, &key, turn),
-            directory: workspace.directory().into(),
-            environment: self
-                .environment(work)
-                .into_iter()
-                .chain(output.resolution.iter().map(|_| {
-                    let file = directory.join(RESOLVED).to_string_lossy().into_owned();
-                    (RESOLUTION.into(), file)
-                }))
-                .collect(),
+            arguments: runtime::mock_arguments(&script, &returned, &work.stage.name(), turn),
+            directory: workspace.clone(),
+            environment: self.environment(work).into_iter().chain(told).collect(),
             seconds: role.timeout.seconds,
         };
         let execution = match self.execute(&place, &request)? {
@@ -744,15 +780,14 @@ impl Executor<'_> {
         output.notes.add(notes, self.config.limits.feedback);
         let failure = failure(&execution);
         output.executions.push(execution);
-        let agent = output.agent.get_or_insert_with(|| Agent {
+        output.agent = Some(Agent {
             runtime: role.runtime.clone(),
-            model: None,
+            model: answer.as_ref().ok().and_then(|answer| answer.model.clone()),
         });
-        let answer = answer.map(|answer| {
-            agent.model = answer.model;
-            output.summary = answer.summary;
-            answer.result
-        });
+        output.summary = answer
+            .as_ref()
+            .ok()
+            .and_then(|answer| answer.summary.clone());
         Ok(match (failure, limit) {
             (Some(End::Interrupted), _) => Err(End::Interrupted),
             (_, Some(runtime::UsageLimit { resets_at })) => Err(End::UsageLimited { resets_at }),
@@ -761,42 +796,28 @@ impl Executor<'_> {
         })
     }
 
-    /// What the implementer committed. If it forgot something, it is asked once to finish.
+    /// Makes the candidate from what the implementer left in the workspace.
     fn candidate(
         &self,
         work: &Work,
-        directory: &Path,
+        answer: runtime::Answer,
         output: &mut Output,
-    ) -> Result<Result<Option<StageResult>, End>, Failure> {
+    ) -> Result<Option<StageResult>, End> {
+        let claim = Claim {
+            attempt: work.attempt,
+            summary: answer.summary.as_deref().unwrap_or_default(),
+            files: answer.files.as_deref(),
+        };
         let last = self.run.candidate().map(|c| c.commit.as_str());
-        let examine = || {
-            let candidate = self.workspace.candidate(last, &self.snapshot, &self.config);
-            candidate.unwrap_or_else(|e| Err(Refusal::Other(e.to_string())))
-        };
-        let (name, _) = self.role(work.stage);
-        let mut candidate = if directory.join(format!("{name}-follow-up")).exists() {
-            // It was asked already, and may have changed everything since.
-            let reason = "not everything was committed at first";
-            Err(Refusal::Uncommitted(reason.into()))
-        } else {
-            examine()
-        };
-        if let Err(Refusal::Uncommitted(first)) = &candidate {
-            match self.launch(work, directory, true, output)? {
-                Ok(_) => candidate = examine(),
-                Err(End::Incomplete(reason) | End::FailedToStart(reason)) => {
-                    let reason = format!("{first}, and the follow-up did not help: {reason}");
-                    return Ok(Err(End::Incomplete(reason)));
-                }
-                Err(end) => return Ok(Err(end)),
-            }
-        }
-        Ok(match candidate {
-            Ok(candidate) => Ok(Some(StageResult::Implement(candidate))),
-            Err(Refusal::Uncommitted(reason) | Refusal::Other(reason)) => {
-                Err(End::Incomplete(reason))
-            }
-        })
+        let made = timed(&mut self.timings.borrow_mut().candidate, || {
+            let (snapshot, config) = (&self.snapshot, &self.config);
+            self.workspace.candidate(last, claim, snapshot, config)
+        });
+        let (candidate, files) = made
+            .unwrap_or_else(|e| Err(e.to_string()))
+            .map_err(End::Incomplete)?;
+        output.files = Some(files);
+        Ok(Some(StageResult::Implement(candidate)))
     }
 
     /// Whether an artifact belongs to this run and can be read.
@@ -835,6 +856,16 @@ impl Executor<'_> {
 
     // Checks
 
+    fn show(&self, commit: &str) -> Result<(), Failure> {
+        let timing = &mut self.timings.borrow_mut().workspace;
+        timed(timing, || self.workspace.show(commit))
+    }
+
+    fn fill(&self, present: &str, tree: &str) -> Result<(), Failure> {
+        let timing = &mut self.timings.borrow_mut().workspace;
+        timed(timing, || self.workspace.fill(present, tree))
+    }
+
     fn checks(&self, work: &Work, trigger: RunOn, directory: &Path) -> Result<Attempted, Failure> {
         let commit = self.commit(work.stage);
         let checks = self.config.checks.iter();
@@ -846,7 +877,7 @@ impl Executor<'_> {
             if self.standing()? == Standing::Cancelled {
                 return Ok((End::Interrupted, None));
             }
-            if let Err(e) = self.workspace.show(commit) {
+            if let Err(e) = self.show(commit) {
                 return Ok(not_started(e));
             }
             fault::point("workspace-prepared");
@@ -854,32 +885,37 @@ impl Executor<'_> {
         let (mut results, mut output) = (BTreeMap::new(), self.output(work));
         // The check that may have left something behind, and why nothing can be examined after it.
         let (mut suspect, mut unusable) = (None::<&String>, None::<String>);
+        // Which tree is in the workspace, apart from what Git ignores.
+        let original = self.workspace.clone.tree(commit)?;
+        let mut present = original.clone();
         for (name, check) in checks {
             let place = directory.join(name);
             let record = place.join("judged.json");
+            let trusted = self.workspace.overlaid(commit, &check.trusted_files);
             if let Ok(judged) = fs::read(&record) {
                 // The workspace has been used for something else since, but everything about this check is known.
                 let Judged { status, execution } = serde_json::from_slice(&judged)?;
                 output.executions.extend(execution);
                 suspect = (status != CheckStatus::Passed).then_some(name);
+                present = trusted?;
                 results.insert(name.clone(), status);
                 continue;
             }
-            let trusted = self.workspace.overlaid(commit, &check.trusted_files);
             if !launched(name) {
-                if let Some(suspect) = suspect.take().filter(|_| unusable.is_none())
-                    && let Err(e) = self.workspace.show(commit)
-                {
-                    unusable = Some(format!(
-                        "not run, because the workspace could not be restored after `{suspect}`: {e}"
-                    ));
+                if let Some(suspect) = suspect.take().filter(|_| unusable.is_none()) {
+                    present = original.clone();
+                    if let Err(e) = self.show(commit) {
+                        unusable = Some(format!(
+                            "not run, because the workspace could not be restored after `{suspect}`: {e}"
+                        ));
+                    }
                 }
                 if let Some(reason) = &unusable {
                     results.insert(name.clone(), CheckStatus::NoResult(reason.clone()));
                     continue;
                 }
                 let filled = match &trusted {
-                    Ok(tree) => self.workspace.fill(tree).map_err(|e| e.to_string()),
+                    Ok(tree) => self.fill(&present, tree).map_err(|e| e.to_string()),
                     Err(e) => Err(e.to_string()),
                 };
                 match filled {
@@ -895,7 +931,7 @@ impl Executor<'_> {
                 shown: check.command.clone(),
                 program: "sh".into(),
                 arguments: vec!["-c".into(), check.command.clone()],
-                directory: self.workspace.check.directory().into(),
+                directory: self.workspace.check.clone(),
                 environment: self.environment(work),
                 seconds: check.timeout.seconds,
             };
@@ -910,7 +946,8 @@ impl Executor<'_> {
                     let status = check_status(&execution);
                     output.executions.push(execution.clone());
                     // A check that changes what it examines has examined something else.
-                    let disturbed = self.disturbed(work, commit, &trusted?, &output);
+                    present = trusted?;
+                    let disturbed = self.disturbed(work, commit, &present, &output);
                     if interrupted {
                         return Ok((End::Interrupted, Some(output)));
                     }
