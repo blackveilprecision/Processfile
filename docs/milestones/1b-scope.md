@@ -1,0 +1,138 @@
+# Scope of milestone 1b, reconciled
+
+2026-12-25. The scope of [1b](1b-real-agents.md) is frozen, and the first real task comes before completeness. This document says what became of every requirement that was still open in the issues #9, #10, #19 and #21 to #26, and what we use instead of building it. It replaces the sequence, and the parts of the design named here, in the [isolation research](../isolation-research.md).
+
+**Classes.** **A** before the first real task. **B** before 1b is complete. **C** 1c, after experience. **D** later milestone. **E** dropped, or replaced by something simpler.
+
+## 1. Result
+
+| | |
+|---|---|
+| **Stays essential** | Clones as workspaces, candidates by the engine, a boundary around agents and checks, a person approves every real merge, one new session per attempt, checks and evidence as in 1a |
+| **Simpler** | Copying of Git packs → `git fetch`. Marked processes and an `unsafe` module on macOS → the process tree from `ps`. Four kinds of failure → "usage limit" and "anything else". `init` → an example to copy. `doctor` → a check when a run starts |
+| **Later** | Continuing a cut-off turn in its session (B). Accounts of lost changes, manual checks, waiting for a reset, selected resources, finding missing permissions by trying (C) |
+| **Dropped** | Four ecosystems as an acceptance criterion, a service per compiler cache, waiting for an empty namespace, published schemas with a comparison test, planted resources tested for every CLI version |
+| **New dependency** | One: `schemars` |
+
+After the review of 1b.2a, **two increments** (§4) come before the first real task. Before, there were five.
+
+## 2. Requirements
+
+**#21, Trusted Local.** 1b.2a (clones, candidates, retention) and #26 are implemented and await review.
+
+| Requirement | Class | Decision |
+|---|---|---|
+| Boundary around agents and checks; without it nothing starts | A | The rules of the prototype, about 100 lines |
+| Keys, other runs and state hidden; variables that look like secrets not passed on; a CLI's login only for that CLI | A | As in the prototype |
+| No agent writes to the login keychain of macOS | A | The boundary refuses it already |
+| Reviewers may write in `check` | A | In 1a, a change there makes the attempt incomplete. Real reviewers build reproductions |
+| More places to write, set on the machine | A | One list in one file. One of our own CLIs needs it |
+| Every real merge needs a person | A | |
+| Processes ended after a normal end, timeout and cancellation | A | Linux: the kernel, through `bwrap`. macOS: all descendants that `ps` shows, not only the command's group, because Claude Code starts its commands in groups of their own |
+| No process is stopped if the start of the computer cannot be identified | A | A small correction: the run pauses |
+| Build output stays in the workspace | A | Set Cargo's build directory instead of only removing the variable: on our machine, a configuration file moves it |
+| Regression tests of the boundary | A | About ten situations that matter, not all 60 |
+| Aliases of the shell hidden from agents | A | In the prototype. One cost a real turn two minutes |
+| All scenarios of 1a with the boundary | B | Before the first task, the existing tests pass, and the end-to-end tests run within it |
+| Copying the packs of the target's history | E | §3. The guarantee stays: the whole history, nothing of another run |
+| Marked processes, `unsafe` module, identity against other sandboxes, waiting for an empty namespace | E | A process on macOS that detaches itself unseen can survive, within the boundary. If that happens in practice, 1c reconsiders it |
+| Builds in four ecosystems | E | Only what our projects use. Two of them passed (§5) |
+| A service per compiler cache | E | Only sccache needed it, and we use another one, which worked |
+| Settings for hidden places and variables to keep | C | |
+
+**#22, adapters**
+
+| Requirement | Class | Decision |
+|---|---|---|
+| Both CLIs through the path of the mock; prompt not in arguments; result read completely | A | |
+| Schemas from the types that read the answers | A | `schemars`. Generated at run time, so there is nothing to compare |
+| Every attempt is a new session, which is recorded | A | Then no two roles can share one |
+| A usage limit pauses at once. Any other failure that is not understood pauses too, and says where its output is | A | |
+| `model`, version, usage, duration and the CLI's estimate of cost recorded; unknown is never zero | A | |
+| Hooks, servers, skills, instructions and memories of the user off; research tools explicitly on or off | A | The switches found in 1b.1, tested once with the CLI versions in use |
+| Login: the stored one, or the token of `claude setup-token`. No key that is paid for by use | A | Before the first turn, each CLI's own status command says which login is used. If it is paid for by use, nothing starts. This also covers that `claude -p` is announced to ignore the subscription by default one day |
+| Fake CLIs | A | Small scripts: success, malformed output, limit, unknown error. Others when one was seen |
+| One real turn of each CLI is read correctly | A | As a part of a complete run of the small example |
+| Kinds of failure told apart, starts and turns counted separately | B | Those that occurred |
+| Selected resources in the machine settings | C | The prompt can contain text already |
+| `doctor`, and finding refused places by trying | C | What it would check is checked when a run starts. The message of a refused tool names the place |
+| Planted resources for every CLI version; schemas published | E | `experiments/clis.py` does the first by hand |
+
+**#23, prompts**
+
+| Requirement | Class | Decision |
+|---|---|---|
+| Instruction by the engine, prompt of the project, files with evidence, all stored | A | |
+| Material marked as such; the role comes first; nothing published unless the task says so | A | |
+| Lost validation, and what an experiment proves, defined in the prompts | A | Both were real mistakes. The engine marks a cited check that does not exist already |
+| Six prompts to copy, in `examples/` | A | |
+| All six roles in one run with fake CLIs | A | |
+| Reproductions kept for the next participant | A | They are kept already. The next one is told where |
+| A test that compares what a stage is given with what is demanded | B | |
+| The reviewer accounts for every reported loss | C | The losses are shown to the reviewer already |
+| `init` | C | |
+| One real turn of each role | E | The first task and the acceptance show it |
+
+**#24, interruption**
+
+| Requirement | Class | Decision |
+|---|---|---|
+| After an interruption, a new attempt continues from the files | A | Exists since 1a |
+| An interrupted turn continues in its session | B | Both CLIs can. An exit criterion |
+| Whether a crash uses up a retry | B | |
+| Diagnostics: CLI version, kind of failure | B | |
+| `resume --wait` | C | The reset time is shown, and `resume` works afterwards |
+| `test` for manual checks | C | |
+
+**#25** stays (B), except its first task, which is now an issue of its own ([#27](https://github.com/blackveilprecision/Processfile/issues/27), A). **#19** and the points in **#10** are C, and block nothing.
+
+## 3. Existing tools
+
+| Area | Decision | Why |
+|---|---|---|
+| **Workspaces** | `git init` and `git fetch`, instead of our copying of packs | Measured in four of our repositories, up to 2,000 commits and 55 MB: at most 0.9 s for a complete history, usually 0.05 s. Git transfers exactly this history, so the second repository for packs goes away. It took minutes with 353,000 commits: a reason to look again when such a project is used, first at `git clone --no-hardlinks` (0.08 s for the 55 MB) |
+| **Other Git work** | The `git` program, as now | `gix` 0.91 and `git2` 0.22 are maintained, but we would replace tested code. Transactions of references, `merge-tree` and conditional updates come from Git already |
+| **Boundary** | `sandbox-exec` and `bwrap` | [Compared in 1b.1](../isolation-research.md#3-existing-tools). The CLIs' own sandboxes do not cover checks, and differ |
+| **Processes** | Standard library, `ps`, `bwrap` | `process-wrap` 11.1 handles groups, which we have, and does not find what leaves them |
+| **Runtimes** | `claude -p` and `codex exec` with their JSON output and schemas | The official SDKs are for Python and TypeScript, need that language, and start the same programs. Neither page lists one for Rust. Unofficial crates follow single CLI versions, and we read about five kinds of events |
+| **Schemas** | `schemars` 1.2 | Maintained, MIT. `serde` keeps deciding whether an answer is valid, so `jsonschema` is not needed |
+| **Login, retries within a turn, limits** | The CLIs | They do all three, and report it |
+| **Storage, locks, migrations, diagnostics, times** | What exists | SQLite, locks of the standard library, `tempfile`. Events have times, and executions durations. Only usage is missing |
+| **Tests** | What exists | `cargo nextest` needed 169 s for all 302 tests on Linux, of which one test alone took 112 s. So the tool saves little. Dividing the few tests that kill the program at every point would (C). `cargo-mutants` can be used by hand. `insta` and `proptest` would replace tests that work |
+| **Our other projects** | Lessons, no code | Work Distributor's adapters show the arguments and events of both CLIs. Its code is TypeScript. Our collection of reusable functions has nothing for this |
+
+**Not built, therefore:** management of Git packs, an `unsafe` module and its tests, handling of compiler caches, a trial of permissions, `doctor`, `init`, settings for resources, a framework for fake CLIs, a scheduler for limits.
+
+## 4. Path to the first real task
+
+| | Contents | Issue |
+|---|---|---|
+| **Review** | 1b.2a and #26, as pushed | #21, #26 |
+| **1b.2** | The rest of the As of #21, in one increment | #21 |
+| **1b.3** | Adapters and prompts together, ending with one complete run of the greeting example by real agents | #22, #23 |
+| **1b.4** | **The first real task**, started by hand, with a configuration written by hand | #27 |
+| **1b.5** | What it showed, then the Bs | #24 |
+| **1b.6** | Acceptance by an agent that did not build Processfile, on another task | #25 |
+
+The first real task can begin when 1b.3 is reviewed. Nothing else has to be ready.
+
+**What is recorded:** `inspect --json` already contains times, durations, attempts, findings, rulings, decisions, replans and feedback, and gets usage in 1b.3. Interventions outside of Processfile, workarounds, what was reused and whether the result satisfies the task are written down by hand in the issue. No other tool is built for it.
+
+## 5. The first task
+
+**Tried:** Processfile (Rust) and a TypeScript project build and test within the prototype of the boundary, on macOS and Linux, with the caches and compiler cache that are there. Processfile's unit and end-to-end tests passed. The tests of the other project start agents themselves and take longer than the 100 s we gave them; on Linux, five failed, and we did not examine why. It is not a candidate.
+
+| Candidate | For | Against |
+|---|---|---|
+| **`processfile report <run>`**: time, waiting, attempts, usage, findings and decisions of one run, from what is stored (recommended) | We need it for 1b.5. Only reads, so an error costs little. It can be tried on the very run that made it. Public | Processfile works on itself. The program that runs is a copy built before |
+| The tree that `inspect` compares with is kept (#19) | Small, with clear criteria and a real risk of regression | Little use now |
+| A small correction in a project that the owner uses every day | The most honest evidence | The owner has to choose it. Its details stay private |
+
+The first task runs on Linux if it is about Processfile: on macOS, no boundary can be started within another, so its own tests of the boundary would fail there.
+
+## 6. Known costs of this reduction
+
+- On macOS, a process that detaches itself unseen, or outlives a killed supervisor in a group of its own, is not found. It cannot write outside of the boundary, but could disturb a later stage of the same run. Checks are compared with the commit before and after, so a lasting change does not go unnoticed.
+- A tool that needs an unusual place to write fails until the place is added by hand.
+- An interrupted turn costs its usage again until 1b.5.
+- Only the CLI versions in use are tested.

@@ -2,6 +2,8 @@
 
 The result of 1b.1 ([#20](https://github.com/blackveilprecision/Processfile/issues/20)), 2026-12-25. The research and the experiments without a model were reviewed independently and approved, and the design was accepted in principle. Since then, the decisions (§9), further experiments and real turns (§6) have changed it. Another model reviewed that version, and its 16 findings are corrected here. The corrected version ([1957a3b](https://github.com/blackveilprecision/Processfile/commit/1957a3b)) was reviewed independently and approved, and the small corrections that this review asked for are made. The [architecture](architecture.md) contains the design.
 
+**Reduced since.** On 2026-12-25 the scope of 1b was frozen, and [reconciled](milestones/1b-scope.md). Of the design in §7, marked processes on macOS, copied packs, the trial of missing permissions, `doctor`, selected resources and a service per compiler cache are not built in 1b. The sequence in §10 no longer applies. The rest stays as it was found.
+
 Marks: **[E]** observed in our experiments, **[D]** documentation, **[S]** read in source code, **[A]** assumption. Unless it says "real turn", the real CLIs ran against a local fake model that asked for prepared tool calls, with dummy keys and disposable home directories. The experiments that are worth repeating are in [`experiments`](../experiments/README.md), and sanitized outputs in #20.
 
 Versions: macOS 26.6.2 with Git 2.55.0, Claude Code 2.1.358 and Codex 0.179.0; Fedora 45 (Linux 7.3) with Git 2.56.1, bubblewrap 0.13.1, Claude Code 2.1.352 and Codex 0.179.0. Documentation and source as of the same day.

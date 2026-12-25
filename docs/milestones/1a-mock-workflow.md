@@ -10,7 +10,7 @@ Take a task from description to local merge with a deterministic mock runtime, a
 
 The full obligation loop with every stage of §1, trusted snapshots, isolated worktrees, bounded remediation and replanning, base refresh, recovery, and basic recording of decisions and defects.
 
-**Excluded:** real agents and real research; multiple machines, queues and parallel stages; a configurable stage graph; result reuse; GitHub, submodules, Git LFS and Windows. **Later:** `init`, `resume --wait` and manual checks (1b); reports, decision feedback and defect correction (1c); selective review after base movement (Milestone 3).
+**Excluded:** real agents and real research; multiple machines, queues and parallel stages; a configurable stage graph; result reuse; GitHub, submodules, Git LFS and Windows. **Later:** `init`, `resume --wait`, manual checks, reports, decision feedback and defect correction (1c); selective review after base movement (Milestone 3).
 
 ## User-visible outcome
 

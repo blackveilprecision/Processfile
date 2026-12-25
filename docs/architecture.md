@@ -21,7 +21,7 @@ A run is an ordered list of **obligations**. Each needs **evidence**: a recorded
 
 Inputs are compared by content digest, without run, attempt or time, so an unchanged plan keeps the implementation, and a changed review outdates what is based on it. A rejection, or a person repeating a valid stage, adds a numbered **request** that names its cause and supersedes older evidence.
 
-A stage's **definition** is the digest of its role, prompt, runtime, selected resources (§5) and output schema. New planner and implementer definitions apply from the next turn and discard nothing.
+A stage's **definition** is the digest of its role, prompt, runtime and output schema. New planner and implementer definitions apply from the next turn and discard nothing.
 
 ## 2. Components
 
@@ -31,7 +31,7 @@ One Rust executable, no daemon. `engine` and `policy` make every decision, witho
 
 `Processfile.yaml` sets the format `version`, the `target` branch, named `runtimes` (`type: codex` or `claude-code`), the `runtime` and `prompt` of all `roles` (`planner`, `plan_checker`, `implementer`, `reviewer`, `challenger`, `arbiter`), and the `checks`, each with its `command`, `run_on` (§9) and whether it is `required`. Optional are `research`, `tests`, `review`, `approval`, `limits` (§4) and every `timeout` ([example](../examples/rust-project/Processfile.yaml)).
 
-**Machine settings** belong to the user, never to the repository: more places to write or hide (§6), variables to keep, and resources (§5).
+**Machine settings** belong to the user, never to the repository: more places to write (§6).
 
 Unknown or repeated settings are errors. Without `allow_no_required_checks`, at least one check must be required. Limits go to 100 (`stage_attempts` 1000), timeouts to 24h (default 30m). `blocking_severity` is `high` by default, and `feedback`, the feedback items kept per attempt, 3.
 
@@ -56,9 +56,9 @@ A run is **`running`** while a process holds it and works. A technical interrupt
 
 ## 5. Runtimes and supervision
 
-The CLIs are used as installed, with their login, which reaches no other process, record or log. An agent never writes to the login keychain of macOS. The engine switches off what they load by themselves: hooks, MCP servers, skills, memories, personal instructions and shell settings. Without a switch, the prompt gives the role precedence. Machine settings can select such **resources**, which each attempt records with model and CLI version. It also records, as far as the CLI shows it, whether a model worked, whether its turn was completed, and usage. A reported cost is an estimate, not an expense.
+The CLIs are used as installed, with their login, which reaches no other process, record or log. An agent never writes to the login keychain of macOS. The engine switches off what they load by themselves: hooks, MCP servers, skills, memories, personal instructions and shell settings. Without a switch, the prompt gives the role precedence. Every attempt is a new session, unless it continues an interrupted turn of the same run, stage and role. The attempt records session, model, CLI version and, as far as the CLI shows it, usage. A reported cost is an estimate, not an expense. A login that is paid for by use is refused. A failure of the CLI that the engine does not understand pauses the run at once.
 
-Each agent and check gets a **supervisor** process that outlives the engine. It holds a lock, records how to recognize the command's processes before that begins, enforces timeout and cancellation, ends what is left, even detached, and writes the exit record once nothing is. Processes are recognized by their PID namespace on Linux, and a random mark in the boundary's rules (§6) on macOS. Only what certainly belongs to the command is signalled.
+Each agent and check gets a **supervisor** process that outlives the engine. It holds a lock, records how to recognize the command's process group before that begins, enforces timeout and cancellation, ends what is left, and writes the exit record once nothing is known to be. On Linux, the kernel ends every process of the boundary (§6), also when the supervisor is killed. On macOS, the supervisor ends all descendants it has seen, in any group. Only what certainly belongs to the command is signalled.
 
 After an engine restart, an exit record means "collect the result", a held lock "wait", and neither "interrupted". Survivors are then ended. While any may be left, the run pauses, its workspace untouched, unless a person disowns them. Only then does a new attempt continue from what is in `work`. A command whose end nobody saw has no result. Logs keep their beginning and end; the cut never affects a result.
 
@@ -72,7 +72,7 @@ The engine has its own bare clone. Every workspace is a separate repository, for
 
 Reviewers, challengers and arbiters may write in `check`, to reproduce problems. Any other change of `HEAD` or a non-ignored file there makes the stage incomplete, and leaves a check without a result. All such changes are kept as evidence, and reach neither candidate nor other stages.
 
-**Boundary.** Agents and checks run within rules of the operating system (`sandbox-exec`, `bwrap`). Without them, nothing starts. They can write only in their workspace, temporary directories, caches and packages of common tools, and, for agents, their CLI's files and login. Known settings among these, and programs on the `PATH`, are protected. Other runs, the engine's state, known places of keys, and variables that look like secrets are hidden, except a CLI's own login. Variables that move build output, or share a compiler cache's service between runs, are replaced. All else is readable, the network open.
+**Boundary.** Agents and checks run within rules of the operating system (`sandbox-exec`, `bwrap`). Without them, nothing starts. They can write only in their workspace, temporary directories, caches and packages of common tools, and, for agents, their CLI's files and login. Known settings among these, and programs on the `PATH`, are protected. Other runs, the engine's state, known places of keys, and variables that look like secrets are hidden, except a CLI's own login. Known variables and settings that move build output are overridden. All else is readable, the network open.
 
 After a run, what only `work` has (uncommitted files, staged content, stashes, commits) is kept in the engine's clone, and both workspaces removed. If that fails, everything stays. Logs and records always do.
 
@@ -154,4 +154,4 @@ The database holds each run's state, snapshots, append-only history of events an
 
 **Recovery.** Branch moves are conditional and recorded first, so each can be finished, repeated or left to a person. A run is owned through a lock, which the engine's Git commands share, and an **epoch** that every acquisition raises. Older owners are refused. A person's decision names its purpose instead.
 
-**Limitations.** The boundary prevents accidents, not tampering, and has [known gaps](isolation-research.md#8-limitations). Only instructions keep agents from using logins, as for `git push`. Edits saved during a checkout update can be lost. Unusual test layouts go unnoticed. Submodules, named filters (such as LFS) and nested repositories outside ignored output are refused.
+**Limitations.** The boundary prevents accidents, not tampering, and has [known gaps](isolation-research.md#8-limitations). On macOS, a process that detaches unseen, or outlives a killed supervisor in another group, can survive, still within the boundary. Only instructions keep agents from using logins, as for `git push`. Edits saved during a checkout update can be lost. Unusual test layouts go unnoticed. Submodules, named filters (such as LFS) and nested repositories outside ignored output are refused.

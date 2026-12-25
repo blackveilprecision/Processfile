@@ -2,40 +2,36 @@
 
 ## Objective
 
-Run the 1a workflow with Claude Code and Codex on a real task in an existing repository, and show that the merged software does what was asked. Design changes go into the [architecture](../architecture.md) first.
+Take a useful, real task through the complete workflow with Claude Code and Codex. A person supplies the task, leaves, decides when asked, approves the result and uses the merged software. We want to learn whether that improves the outcome, saves time and is worth its cost.
 
-**Human approval is required for every merge.** The engine enforces this for real runtimes, before the first one can run. Agents still settle disputes, and work goes on without a person wherever policy allows it.
+**The scope is frozen.** What it contains, what was simplified, deferred or dropped, and which existing tools are used, is in the [reconciliation](1b-scope.md). Design changes go into the [architecture](../architecture.md) first.
 
-**Trusted Local** is the only execution profile: the developer's own machine, trusted repositories, and the tools, logins, caches and network that are there. It protects against accidents: lost work, runs that disturb each other, misleading results, a process that is changed by those it governs, runaway processes, disclosed secrets. Hostile repositories, several users and arbitrary untrusted work are out of scope. Every protection says who enforces it, and what it does not guarantee.
+**Human approval is required for every merge.** The engine enforces this before the first real runtime can run. Agents still settle disputes, and work goes on without a person wherever policy allows it.
+
+**Trusted Local** is the only execution profile: the developer's own machine, trusted repositories, and the tools, logins, caches and network that are there. It protects against accidents: lost work, runs that disturb each other, misleading results, a process that is changed by those it governs, disclosed secrets. Hostile repositories, several users and arbitrary untrusted work are out of scope. If a rare situation cannot be handled reliably, the run pauses and says why.
 
 ## Increments
 
-Each is reviewed separately. No product code before the review of 1b.1, except the severity of defects.
-
 | Increment | Contents |
 |---|---|
-| **1b.1** Isolation research | a: existing tools. b: experiments without a model. c: a few real turns, once the owner has agreed to the usage. d: the design, its limits and the plan. [Results](../isolation-research.md) |
-| **1b.2** Trusted Local | The approved design, shown with the mock. a: clones, commits by the engine, retention. b: the boundary, machine settings, the end of all processes, compiler caches. c: mandatory approval, all scenarios again |
-| **1b.3** Adapters | Start, resume, structured output, research, usage and cost where reported, limits. An unrecognized failure pauses the run. `doctor` (CLI versions, login, capabilities, missing permissions). Selected resources. Fake CLIs that replay output |
-| **1b.4** Prompts | Prompts and evidence for the six roles, with an optional request for feedback. A reviewer accounts for each reported loss (§11), alone or in groups, as intentional, equivalently preserved, defective or uncertain. The accounts are recorded and decide nothing. `init` never overwrites a file |
-| **1b.5** Recovery | Interrupted turns continue. `resume --wait` waits for a known reset time without holding the run. `test` runs manual checks, which are no evidence. Diagnostics |
-| **1b.6** Real task | Below |
+| **1b.1** Isolation research | Done. [Results](../isolation-research.md) |
+| **1b.2** Trusted Local | Clones, candidates by the engine, retention (1b.2a). Then in one step: the boundary, the end of processes, mandatory approval |
+| **1b.3** Real agents | Both adapters, answers by schema, new sessions, usage, limits. Prompts and evidence for the six roles. Fake CLIs for the essential paths. One complete run of the small example by real agents |
+| **1b.4** First real task | Below. Started and configured by hand |
+| **1b.5** Corrections | What the task showed. Interrupted turns continue in their session. Failures and diagnostics that were needed. All scenarios within the boundary |
+| **1b.6** Acceptance | Below |
 
-## Verify first
+Nothing that is not listed for 1b.2 or 1b.3 delays the first task.
 
-Find out by experiment, and record the versions:
+## The first real task
 
-1. **Isolation.** The simplest way to keep agents and checks from changing the user's checkout, the engine's state and other runs, while ordinary builds, caches, logins and the network keep working. Never run without the engine's boundary; a CLI's own restrictions may be off only within it ([decisions](../isolation-research.md#9-decisions-for-the-owner)).
-2. Reviewers and arbiters can build examples and reproduce problems without changing the candidate.
-3. Both CLIs accept our schemas, including empty optional parts, and a resumed session accepts a new one.
-4. Which research tools each CLI has, whether they can be switched off, and what they send.
-5. How a real usage limit appears, if one occurs.
+Small and useful, in an existing repository. Before the run, the owner agrees to the task, the acceptance criteria and the usage. Both CLIs take part. Afterwards, each criterion is checked by using the merged software.
 
-## The real task
+Record every intervention, problem and workaround, what was difficult, expensive or unnecessary, mistakes that a deterministic check could catch, and the [measurements](1b-scope.md#4-path-to-the-first-real-task). A run that fails is a result, too.
 
-Choose a small, useful change with some risk of regression, and write acceptance criteria before the run. An agent that did not build Processfile operates it, using only the user documentation. A person approves the merge. Then check each criterion by using the merged software.
+## Acceptance
 
-If this produces no dispute or no provisional decision, use a second task with a prepared, ambiguous finding. Record which disputes were natural and which prepared.
+Another task, with some risk of regression. An agent that did not build Processfile operates it, using only the user documentation. If no dispute or no provisional decision occurs, use a further task with a prepared, ambiguous finding. Record which disputes were natural and which prepared.
 
 ## Exit criteria
 

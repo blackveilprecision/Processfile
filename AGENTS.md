@@ -23,13 +23,32 @@ An open milestone issue has exactly one status label: `planned`, `in-progress`, 
 - Set `awaiting-review`, and update the current status in the roadmap.
 
 **After an independent review**
-- Record each finding with its severity, if one was given, and its resolution.
-- If corrections are required, set `changes-requested`. Add the corrective commits and regression tests, then set `awaiting-review` again.
+- Record each finding with its severity, when it must be resolved, and its resolution.
+- If corrections are required before the next step, set `changes-requested`. Add the corrective commits and regression tests, then set `awaiting-review` again. Other findings are recorded where they are due, and neither block the increment nor need another review of it.
 - Close the issue only when its acceptance criteria are met and the required review is done. Then remove the status label, tick the issue in the roadmap, which GitHub does not do itself, and name the next milestone there.
 
 Until the review is done, never use a commit message that closes the issue, such as "fixes" or "closes" with its number. Write "part of" and the number instead.
 
 If GitHub is unavailable, keep working and update the issues later.
+
+## Reviewing
+
+A review covers the changes and what depends on them. An area that was approved is not reviewed again because unrelated code changed.
+
+Every finding has a **severity** (critical, high, medium, low) and, separately, says **when it must be resolved**: at once, before the first real task, before the milestone is complete, before v0.1, or deferred. It names a concrete scenario, whether that was observed or is theoretical, the consequence, how likely it is if known, the smallest reasonable correction, and whether deferring it prevents the next useful experiment.
+
+At once: demonstrated loss of the user's work, wrong or unauthorized merges, skipped validation, wrong evidence that is accepted, and whatever prevents ordinary operation or makes the planned experiment worthless. Rare pauses that can be resolved, optional compatibility and speed are normally deferred.
+
+## Adding to the scope
+
+The scope of 1b is [frozen](docs/milestones/1b-scope.md). A new requirement needs an answer to each of these, in its issue:
+1. Which observed problem requires it?
+2. Does it prevent a real task from beginning to end?
+3. What happens if it waits until after five real changes?
+4. Can an existing tool do it?
+5. What can be removed or simplified in exchange?
+
+Related ideas that wait are collected in the issue of their milestone, not in one issue each.
 
 ## Maintaining the documentation
 

@@ -14,6 +14,15 @@ Include two small, low-risk changes, a bug fix, and a change to several componen
 - **`processfile decisions`**: provisional decisions from all runs, finished ones included, ordered by consequence, confidence and reversibility. Routine ones are only counted. A person can agree, disagree, accept anyway, add context, set a preference, defer or supersede. A correction starts a new run.
 - **`processfile defect update|list`**: corrects and lists defects.
 
+## Deferred to this milestone
+
+Each is built only if real runs show that it is needed. The [reconciliation of 1b](1b-scope.md) says why it could wait.
+
+- **Convenience:** `init`, `doctor`, `resume --wait`, `test` for manual checks, missing permissions found by trying, selected resources, settings for hidden places and for variables to keep.
+- **Review:** the reviewer accounts for every loss that a resolved conflict reports.
+- **Robustness:** detached processes on macOS that nobody finds.
+- **Speed:** large histories, build caches, dividing the slowest tests.
+
 ## Questions to answer
 
 **Do autonomous decisions work?** For each one, record whether the person agreed and, separately, whether it proved correct. List every human wait and whether it was necessary, and what arbitration and research cost.
