@@ -130,9 +130,32 @@ The first real task can begin when 1b.3 is reviewed. Nothing else has to be read
 
 The first task runs on Linux if it is about Processfile: on macOS, no boundary can be started within another, so its own tests of the boundary would fail there.
 
+### Using the task brief and report
+
+Before implementation, write the owner's agreed criteria in the task brief as observable outcomes. Where useful, include an ordinary example, an edge or failure case and behavior to preserve. For example, if the owner chooses the report and wants attempt counts, one successful attempt counts as one, a failed attempt followed by success counts as two, and the existing `inspect` history stays unchanged. Use only examples implied by the chosen task.
+
+Keep the original wording as the reference for planning, implementation, review and any arbitration. If a plan, test or ruling narrows a criterion, flag the difference in the existing review or decision record. Keep any agreed clarification alongside the original.
+
+After the approved merge, the operator uses the merged software to check each criterion against the original expectation. For the report example, count attempts in the stored history independently of the new report. Record actual results and gaps in [#27's report](https://github.com/blackveilprecision/Processfile/issues/27#first-task-report). If no merge occurred, mark merged behavior unverified. This guidance adds no stage or gate.
+
 ## 6. Known costs of this reduction
 
 - On macOS, a process that detaches itself unseen, or outlives a killed supervisor in a group of its own, is not found. It cannot write outside of the boundary, but could disturb a later stage of the same run. Checks are compared with the commit before and after, so a lasting change does not go unnoticed.
 - A tool that needs an unusual place to write fails until the place is added by hand.
 - An interrupted turn costs its usage again until 1b.5.
 - Only the CLI versions in use are tested.
+
+## After 1b — considerations only
+
+These are questions for later, outside the frozen scope. The possible milestone indicates where an experiment might fit if the observations warrant it. None is scheduled or required.
+
+| Problem and idea | What exists | When to investigate | Smallest experiment and tools | Possible fit |
+|---|---|---|---|---|
+| Visible examples can encourage narrow fixes. Try independently authored, withheld tests. | Owner criteria and post-merge use | Checks pass but an agreed case fails | Derive two cases from one original brief before reading the patch. Keep them outside the working copy until replay with the project's test runner. | 1c |
+| Tests may miss plausible regressions. Try targeted mutation testing. | Project checks and review of changed tests | A small logic error survives a green suite | Run `cargo-mutants` locally on one changed Rust function. Inspect meaningful survivors and elapsed time. | 3 |
+| Review may omit a defect. Try an independent review. | Challenge examines reported findings | Acceptance or a later defect exposes an omission | Review one archived Git diff against its brief without the findings, then compare with the stored review for additional confirmed defects. | 5 |
+| Author or incumbent labels may sway arbitration. Try blind arbitration. | Separate arbiter and recorded rulings | Decisions repeatedly favor one side despite contrary observations | Replay one archived dispute with neutral labels and the same evidence. Compare the reasoning and outcome with the original ruling and observed behavior. | 5 |
+| Repeated judgments consume turns. Try a deterministic check. | Feedback and suggested checks in artifacts | The same factual question recurs with consistent answers | Replay one proposed rule on positive and negative cases from `inspect --json` with a short local script. Count wrong calls. | 1c |
+| Dependency changes can leave stale evidence or cause unnecessary reruns. | Input digests, evidence invalidation and full validation | Repeated checks dominate time or a dependent change was missed | Use `git diff` and existing dependency metadata to predict which results go stale on past changes. Compare with full runs and record misses. | 3 |
+| A cheap review may miss costly defects. Compare effectiveness with cost. | Findings, rulings, defects, durations and usage | Stages are expensive or defects escape | For a few runs, pair confirmed catches and escapes with stage time and reported usage using `inspect --json` and acceptance notes. Leave unknowns explicit. | 1c |
+| Test scheduling may slow feedback. Revisit `cargo-nextest`. | Cargo tests and the timing trial in §3 | Measurements show time spread across runnable tests instead of one dominant test | Time the same suite with `cargo test` and `cargo nextest run` on the same machine and revision with comparable caches. Check equivalent coverage. | 3 |
