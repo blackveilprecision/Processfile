@@ -221,10 +221,12 @@ fn survivors_of_a_lost_supervisor_are_stopped_and_their_commit_is_continued() {
 }
 
 /// An implementer that starts a process in its own group just before it ends, long after its supervisor was killed. The
-/// process writes into the workspace once `go` exists. Returns the project, the first commit and the run.
+/// process writes into the workspace once `go` exists, or ends with the project. Returns the project, the first commit and
+/// the run.
 fn left_behind() -> (Project, String, String) {
     let late = "touch \"$PROCESSFILE_HOME/../waits\"; sleep 4\n\
-         (until [ -e \"$PROCESSFILE_HOME/../go\" ]; do sleep 0.05; done; echo late > late.txt) &";
+         (while [ -d \"$PROCESSFILE_HOME\" ] && [ ! -e \"$PROCESSFILE_HOME/../go\" ]; do sleep 0.05; done; \
+         echo late > late.txt) &";
     let first = format!("implement:\n  - - run: {late:?}\n    - exit: 1\n");
     let project = counted(&AUTOMATIC.replace("implement:\n", &first));
     let old = project.main();
