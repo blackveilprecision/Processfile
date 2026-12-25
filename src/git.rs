@@ -200,10 +200,27 @@ impl Git {
         successful(output).map(|_| true)
     }
 
-    /// The commit that a full reference points to, or `None` if there is no such reference.
+    /// The commit that a full reference points to, or `None` if there is no such reference. One that is damaged or cannot be
+    /// read is a failure.
     pub fn commit(&self, reference: &str) -> Result<Option<String>, Failure> {
         if !self.ask(&["show-ref", "--verify", "--quiet", reference])? {
-            return Ok(None);
+            // That is also what it says if it cannot read the reference. Only this tells the difference, by ending with 2.
+            // shortcut: before 2.43, Git does not know it, ends with 129, and the first answer counts; go without that as
+            // soon as a newer Git is required.
+            let exists = ["show-ref", "--exists", reference];
+            let output = self.command(&exists).output()?;
+            if let Some(0 | 2 | 129) = output.status.code() {
+                return Ok(None);
+            }
+            // Nor can it look for `a/b` if there is an `a`, but then there is no `a/b`.
+            let mut shorter = reference;
+            while let Some((parent, _)) = shorter.rsplit_once('/') {
+                if self.ask(&["show-ref", "--verify", "--quiet", parent])? {
+                    return Ok(None);
+                }
+                shorter = parent;
+            }
+            return successful(output).map(|_| None);
         }
         let commit = format!("{reference}^{{commit}}");
         self.run(&["rev-parse", "--verify", "--end-of-options", &commit])

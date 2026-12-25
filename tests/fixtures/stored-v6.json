@@ -1274,7 +1274,8 @@
         "raised_in": "commit 1",
         "reopened": [],
         "restated": [],
-        "seen_in": "commit 3"
+        "seen_in": "commit 3",
+        "serious": true
       }
     },
     "flags": [],
@@ -1366,6 +1367,7 @@
       "answers": 0,
       "base": "base 2",
       "commit": "commit 3",
+      "gone": [],
       "inventory": {},
       "plan": "4fb952c4c303e9678c3b5d7ae723741e6041c69324667c8c2946cf6a13dfc4da",
       "replacements": {}

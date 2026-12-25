@@ -261,10 +261,17 @@ impl Executor<'_> {
                 },
                 Next::ReadTarget { evidence } => {
                     let reference = branch(&self.config.target);
-                    let now = self.user.commit(&reference)?;
-                    let now = now.ok_or("the target branch no longer exists")?;
-                    let moved = now != self.run.process().base;
-                    self.observe(Event::TargetRead { evidence, moved })?;
+                    let event = match self.user.commit(&reference)? {
+                        Some(now) => {
+                            let moved = now != self.run.process().base;
+                            Event::TargetRead { evidence, moved }
+                        }
+                        None => {
+                            let problem = Some(self.no_target());
+                            Event::NotRefreshed { evidence, problem }
+                        }
+                    };
+                    self.observe(event)?;
                 }
                 Next::CheckMerge { .. } => self.check_merge(report)?,
                 Next::Refresh { evidence } => self.refresh(evidence, report)?,
@@ -303,6 +310,10 @@ impl Executor<'_> {
                     let problem = None;
                     self.observe(Event::NotRefreshed { evidence, problem })?;
                 }
+                Prepared::Unusable(_) if tip.is_none() => {
+                    let problem = Some(self.no_target());
+                    self.observe(Event::NotRefreshed { evidence, problem })?;
+                }
                 Prepared::Unusable(reason) => self.cannot_refresh(evidence, &reason)?,
                 Prepared::Refreshed {
                     process,
@@ -325,6 +336,19 @@ impl Executor<'_> {
         // Nothing would ever end this, or be recorded about it, if it went on like that.
         let reason = format!("it moved {PREPARATIONS} times while that was prepared");
         self.cannot_refresh(evidence, &reason)
+    }
+
+    /// A merge finds that the target has moved even then, but that is no reason for a refresh.
+    fn target_is_gone(&self) -> bool {
+        matches!(self.user.commit(&branch(&self.config.target)), Ok(None))
+    }
+
+    /// No other branch takes its place, whatever is checked out now.
+    fn no_target(&self) -> String {
+        format!(
+            "the target branch `{}` does not exist any more. `resume` looks for it again",
+            self.config.target
+        )
     }
 
     fn cannot_refresh(&mut self, evidence: Digest, reason: &str) -> Result<(), Failure> {
@@ -921,6 +945,8 @@ impl Executor<'_> {
                 (MergeFound::Merged(new), Some(output))
             }
             merge::Outcome::Blocked(_) => (MergeFound::NotMerged, None),
+            // The next attempt to merge finds that out as well, and says so.
+            merge::Outcome::TargetMoved if self.target_is_gone() => (MergeFound::NotMerged, None),
             merge::Outcome::TargetMoved => (MergeFound::TargetMoved, None),
             merge::Outcome::Unknown => (MergeFound::Unknown, None),
         };
@@ -938,7 +964,12 @@ impl Executor<'_> {
             Ok(merge::Outcome::Merged(merge)) => {
                 (MergeResult::Merged(merge.new.clone()), Some(merge))
             }
-            Ok(merge::Outcome::TargetMoved) => (MergeResult::TargetMoved, None),
+            Ok(merge::Outcome::TargetMoved) => {
+                if self.target_is_gone() {
+                    return Ok((End::Blocked(self.no_target()), None));
+                }
+                (MergeResult::TargetMoved, None)
+            }
             Ok(merge::Outcome::Unknown) => (MergeResult::Unknown, None),
             Ok(merge::Outcome::Blocked(reason)) => return Ok((End::Blocked(reason), None)),
             // It only fails as long as the branch was not touched.

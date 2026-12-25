@@ -43,7 +43,12 @@ impl Random {
         };
         let extra = self.one_in(3);
         let reviewer = format!("Review {}.", self.below(2));
-        Snapshot::resolve(&files(&limits, extra, &reviewer)).unwrap()
+        let mut files = files(&limits, extra, &reviewer);
+        let blocking = self.pick(&["low", "medium", "high", "high"]);
+        let review = format!("review: {{ blocking_severity: {blocking} }}\n");
+        let definition = files.0.get_mut("Processfile.yaml").unwrap();
+        definition.extend(review.into_bytes());
+        Snapshot::resolve(&files).unwrap()
     }
 
     fn answer(&mut self) -> Answer {
@@ -159,6 +164,7 @@ impl Random {
                     };
                     let finding = Finding {
                         kind,
+                        severity: self.pick(&[Severity::Low, Severity::Medium, Severity::High]),
                         ..finding(&format!("f{n}"))
                     };
                     // Mostly an earlier one, and sometimes one that does not exist.
@@ -288,6 +294,12 @@ struct World {
     reviewed: BTreeSet<(String, String)>,
     /// What the last complete review that says something about an item says, and about which change.
     assessed: BTreeMap<String, (Digest, Assessment)>,
+    /// What was lost with an earlier base, or is replaced since, even if it came back.
+    gone: BTreeSet<String>,
+    /// What it says replaces an item that is not changed any more.
+    replaced: BTreeMap<String, Assessment>,
+    /// The findings that a challenger had to look at, at some time.
+    serious: BTreeSet<FindingId>,
     approved: BTreeSet<Digest>,
     /// The base that is in the candidate.
     contains: String,
@@ -310,6 +322,9 @@ impl World {
             results: BTreeMap::new(),
             reviewed: BTreeSet::new(),
             assessed: BTreeMap::new(),
+            gone: BTreeSet::new(),
+            replaced: BTreeMap::new(),
+            serious: BTreeSet::new(),
             approved: BTreeSet::new(),
             contains: String::new(),
             seen: Default::default(),
@@ -321,7 +336,10 @@ impl World {
         let inventory = &self.candidate.as_ref().unwrap().inventory;
         let (base, items) = &self.seen;
         let mut gone = items.iter().filter(|item| !inventory.contains_key(*item));
-        *base != self.process.base && gone.any(|item| !review.assessments.contains_key(item))
+        let moved = *base != self.process.base;
+        gone.any(|item| {
+            (moved || self.gone.contains(item)) && !review.assessments.contains_key(item)
+        })
     }
 
     fn merging(&self) -> bool {
@@ -381,6 +399,37 @@ impl World {
         })
     }
 
+    /// The same for something that disappeared with an earlier base. After another move of the base, it always has to be said
+    /// again.
+    fn overlooks_what_replaces_the_gone(&self, review: &Review) -> bool {
+        let inventory = &self.candidate.as_ref().unwrap().inventory;
+        self.replaced.iter().any(|(item, assessment)| {
+            !inventory.contains_key(item)
+                && !review.assessments.contains_key(item)
+                && (self.seen.0 != self.process.base || !self.still_holds(assessment))
+        })
+    }
+
+    /// A finding is only minor as long as it always was below the blocking severity.
+    fn weigh(&mut self, run: &Run) {
+        for (id, tracked) in run.findings() {
+            match tracked.disposition {
+                Disposition::Minor => {
+                    assert!(!self.serious.contains(id), "{id:?} was released");
+                    assert!(
+                        tracked.severity() < self.process.blocking_severity,
+                        "{id:?}"
+                    );
+                    assert_eq!(tracked.kind(), FindingKind::Ordinary);
+                }
+                Disposition::Fixed => {}
+                _ => {
+                    self.serious.insert(*id);
+                }
+            }
+        }
+    }
+
     fn may_start(&self, work: &Work) {
         assert!(self.flight.is_none(), "two attempts at once");
         assert!(!self.unclear, "{:?} before the merge is clear", work.stage);
@@ -409,6 +458,10 @@ impl World {
             let (assessed, assessment) = &self.assessed[item];
             assert_eq!(assessed, change, "another change was assessed");
             assert!(self.still_holds(assessment), "no replacement passes");
+        }
+        for (item, assessment) in &self.replaced {
+            let holds = self.still_holds(assessment);
+            assert!(holds, "nothing replaces {item}, which disappeared");
         }
         if let Some(needed) = self.needs_approval() {
             assert!(self.approved.contains(&needed), "not approved");
@@ -523,15 +576,25 @@ impl World {
                 let version = (self.commit(), self.process.base.clone());
                 self.reviewed.insert(version);
                 let inventory = &self.candidate.as_ref().unwrap().inventory;
+                if self.seen.0 != self.process.base {
+                    let seen = self.seen.1.iter();
+                    let gone = seen.filter(|item| !inventory.contains_key(*item));
+                    self.gone.extend(gone.cloned());
+                }
                 self.seen = (
                     self.process.base.clone(),
                     inventory.keys().cloned().collect(),
                 );
+                self.replaced
+                    .retain(|item, _| !inventory.contains_key(item));
                 for (item, assessment) in &review.assessments {
-                    let inventory = &self.candidate.as_ref().unwrap().inventory;
                     if let Some(change) = inventory.get(item) {
                         let assessed = (change.clone(), assessment.clone());
                         self.assessed.insert(item.clone(), assessed);
+                    } else if matches!(assessment, Assessment::Equivalent(_)) {
+                        self.replaced.insert(item.clone(), assessment.clone());
+                    } else {
+                        self.replaced.remove(item);
                     }
                 }
             }
@@ -638,7 +701,27 @@ impl Walk {
                 assert!(!counts, "a change that disappeared was overlooked");
                 self.count("disappeared change");
             }
+            if let Some(review) = review
+                && !superseded
+                && self.world.overlooks_what_replaces_the_gone(review)
+            {
+                assert!(
+                    !counts,
+                    "what replaces something that is gone was overlooked"
+                );
+                self.count("replacement of what is gone lost");
+            }
             self.world.follow(&event, counts);
+            self.world.weigh(&self.run);
+            let minor = |run: &Run| {
+                let findings = run.findings().values();
+                findings
+                    .filter(|t| t.disposition == Disposition::Minor)
+                    .count()
+            };
+            if matches!(event, Event::Refreshed { .. }) && minor(&self.run) < minor(&before) {
+                self.count("weighed again");
+            }
             self.follow_review(&before, &event, counts);
             if let Event::Finished { flags, .. } = &event
                 && failed
@@ -884,6 +967,11 @@ impl Walk {
                 };
                 Event::MergeChecked { attempt, found }
             }
+            Next::ReadTarget { evidence } if self.random.one_in(12) => {
+                self.count("missing target");
+                let problem = Some("it is gone".into());
+                Event::NotRefreshed { evidence, problem }
+            }
             Next::ReadTarget { evidence } => Event::TargetRead {
                 evidence,
                 moved: self.world.target != self.world.process.base,
@@ -995,7 +1083,7 @@ fn random_runs_never_break_the_rules() {
             .map(|n| {
                 scope.spawn(move || {
                     let mut total = Tally::new();
-                    for seed in (n..4000).step_by(THREADS as usize) {
+                    for seed in (n..6000).step_by(THREADS as usize) {
                         let (walk, process) = Walk::new(seed);
                         let walk = std::panic::AssertUnwindSafe(|| walk.walk(process));
                         let tally = std::panic::catch_unwind(walk)
@@ -1031,12 +1119,14 @@ fn random_runs_never_break_the_rules() {
         "limit",
         "misrouted",
         "missing information",
+        "missing target",
         "never issued",
         "outdated decision",
         "paused",
         "plan deadlock",
         "raised and confirmed as closed",
         "replacement lost",
+        "replacement of what is gone lost",
         "request during work",
         "restated",
         "retried",
@@ -1050,6 +1140,7 @@ fn random_runs_never_break_the_rules() {
         "unclear merge happened",
         "unknown outcome",
         "unusable target",
+        "weighed again",
         "wrong reference",
         "wrong stage",
     ] {

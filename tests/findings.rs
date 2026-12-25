@@ -831,7 +831,7 @@ fn refresh(sim: &mut Sim, candidate: StageResult) {
     };
     sim.until_refresh();
     let process = Process {
-        base: "new base".into(),
+        base: format!("new {}", sim.run.process().base),
         ..sim.run.process().clone()
     };
     sim.apply(Event::Refreshed {
@@ -1043,4 +1043,421 @@ fn review_cannot_raise_a_finding_and_leave_it_closed() {
             }
         }
     }
+}
+
+/// Continues on a new base with this blocking severity.
+fn refresh_with(sim: &mut Sim, blocking_severity: Severity, outcome: Refresh) {
+    if !matches!(sim.run.next(), Next::Refresh { .. }) {
+        sim.until_refresh();
+    }
+    let base = format!(
+        "base with {blocking_severity:?}, {}",
+        sim.run.evidence().len()
+    );
+    let process = Process {
+        base,
+        blocking_severity,
+        ..sim.run.process().clone()
+    };
+    sim.apply(Event::Refreshed {
+        evidence: sim.run.evidence_id(),
+        process: Box::new(process),
+        outcome,
+    })
+    .unwrap();
+}
+
+fn medium() -> Finding {
+    Finding {
+        severity: Severity::Medium,
+        ..finding("f")
+    }
+}
+
+fn fixed() -> Vec<(u32, Recheck)> {
+    let evidence = evidence();
+    vec![(1, Recheck::Fixed { evidence })]
+}
+
+#[test]
+fn minor_finding_is_weighed_again_when_the_target_becomes_stricter() {
+    for (blocking, conflict) in [
+        (Severity::Medium, false),
+        (Severity::Low, false),
+        (Severity::Medium, true),
+        (Severity::High, false),
+        (Severity::High, true),
+    ] {
+        let mut sim = Sim::new();
+        sim.returns(Review, review(vec![medium()], vec![]));
+        sim.until(PreMerge);
+        assert_eq!(sim.disposition(1), Disposition::Minor);
+        let before = sim.run.findings()[&FindingId(1)].clone();
+        let outcome = match conflict {
+            true => Refresh::Conflicts(["file".into()].into()),
+            false => Refresh::Merged(candidate("two")),
+        };
+        refresh_with(&mut sim, blocking, outcome);
+        let work = sim.until(Review);
+        sim.returns(Review, review(vec![], vec![]));
+        sim.step();
+        let tracked = sim.run.findings()[&FindingId(1)].clone();
+        assert_eq!(
+            (&tracked.finding, &tracked.raised_in, &tracked.seen_in),
+            (&before.finding, &before.raised_in, &before.seen_in)
+        );
+        if blocking == Severity::High {
+            assert!(sim.run.failures().is_empty(), "nothing has changed");
+            assert_eq!(tracked, before);
+            sim.drive();
+            assert_eq!(sim.run.status(), &Status::Completed);
+            continue;
+        }
+        // Saying nothing about it is no longer possible, and it says why.
+        let failure = &sim.run.failures()[&work.attempt];
+        assert!(failure.contains("was not answered"), "{failure}");
+        assert_eq!(tracked.disposition, Disposition::Open);
+        assert_eq!(tracked.reopened.len(), 1);
+        assert_eq!(tracked.reopened[0].disposition, Disposition::Minor);
+        // It is treated like any other finding that serious.
+        sim.returns(Review, review(vec![], vec![(1, holds())]));
+        sim.returns(Challenge, challenge(vec![(1, Conclusion::Confirmed)]));
+        sim.until(Implement);
+        assert_eq!(sim.disposition(1), Disposition::Blocking { replan: false });
+        sim.drive();
+        assert_eq!(sim.disposition(1), Disposition::Fixed);
+        assert_eq!(sim.run.status(), &Status::Completed);
+    }
+}
+
+#[test]
+fn more_permissive_target_releases_no_finding_that_counted() {
+    // It was confirmed and fixed, or settled, when it was above the threshold.
+    for conclusion in [Conclusion::Confirmed, Conclusion::Nonblocking] {
+        let mut process = process("base");
+        process.limits.refreshes = 3;
+        let mut sim = Sim::with(process);
+        sim.returns(Review, review(vec![medium()], vec![]));
+        sim.until(PreMerge);
+        refresh_with(
+            &mut sim,
+            Severity::Medium,
+            Refresh::Merged(candidate("two")),
+        );
+        sim.returns(Review, review(vec![], vec![(1, holds())]));
+        sim.returns(Challenge, challenge(vec![(1, conclusion)]));
+        sim.until_refresh();
+        assert!(sim.disposition(1) != Disposition::Minor);
+        refresh_with(
+            &mut sim,
+            Severity::High,
+            Refresh::Merged(candidate("three")),
+        );
+        let standing = sim.disposition(1);
+        assert!(standing == Disposition::Fixed || standing.settled());
+        // It is back, so somebody has to look at it, although a new one like this would be minor now.
+        let reopened = vec![(
+            1,
+            Recheck::Reopened {
+                evidence: evidence(),
+            },
+        )];
+        sim.returns(
+            Review,
+            review_of(vec![(finding_like("g"), Relation::New)], reopened),
+        );
+        sim.returns(Challenge, challenge(vec![(1, Conclusion::Confirmed)]));
+        sim.until(Challenge);
+        assert_eq!(sim.disposition(1), Disposition::Open);
+        assert_eq!(sim.disposition(2), Disposition::Minor);
+        sim.until(Implement);
+        sim.returns(Review, review(vec![], fixed()));
+        sim.until_refresh();
+        assert_eq!(sim.disposition(1), Disposition::Fixed);
+        // Then the target is stricter than ever. Only the one that was minor all the time has to be answered.
+        refresh_with(&mut sim, Severity::Low, Refresh::Merged(candidate("six")));
+        assert_eq!(sim.disposition(1), Disposition::Fixed);
+        assert_eq!(sim.disposition(2), Disposition::Open);
+    }
+}
+
+fn finding_like(summary: &str) -> Finding {
+    Finding {
+        summary: summary.into(),
+        ..medium()
+    }
+}
+
+/// A run whose changed test has disappeared with a new base, after a review that says that these checks replace it.
+fn replaced_and_gone(named: &[&str]) -> Sim {
+    let mut sim = advised();
+    sim.returns(Implement, with_inventory("one", "v1"));
+    sim.returns(Test, StageResult::Test(results(&EARLY, &[])));
+    sim.until(Review);
+    let StageResult::Review(mut sound) = review(vec![], vec![]) else {
+        unreachable!()
+    };
+    let item = "Cargo.toml".to_string();
+    sound.assessments.insert(item, Assessment::Sound);
+    sim.returns(Review, StageResult::Review(sound));
+    sim.step();
+    refresh(&mut sim, needing_approval("two"));
+    sim.returns(Test, StageResult::Test(results(&EARLY, &[])));
+    sim.returns(PreMerge, StageResult::PreMerge(results(&LATE, &[])));
+    sim.until(Review);
+    let replaced = replaced_by(&sim, named, vec![]);
+    sim.returns(Review, replaced);
+    sim.drive();
+    assert!(sim.run.failures().is_empty());
+    assert!(matches!(sim.wait(), Wait::Approval(_)));
+    sim
+}
+
+fn needing_approval(commit: &str) -> StageResult {
+    let mut candidate = candidate(commit);
+    candidate.path_reasons.insert(PathReason::Unclassified);
+    StageResult::Implement(candidate)
+}
+
+#[test]
+fn replacement_of_a_test_that_disappeared_has_to_pass_on_the_same_candidate() {
+    use CheckStatus::*;
+    let none = || Some(NoResult("no device".into()));
+    let cases: Vec<(&[&str], Changes, bool)> = vec![
+        (&["first"], vec![], true),
+        (&["first"], vec![("second", Some(Failed))], true),
+        (&["first"], vec![("first", Some(Failed))], false),
+        (&["first"], vec![("first", none())], false),
+        (&["first"], vec![("first", None)], false),
+        (&["first", "second"], vec![("first", Some(Failed))], true),
+        (
+            &["first", "second"],
+            vec![("first", Some(Failed)), ("second", none())],
+            false,
+        ),
+    ];
+    for (named, changed, holds) in cases {
+        let mut sim = replaced_and_gone(named);
+        let seen = sim.run.decision_point();
+        let again = StageResult::Test(results(&EARLY, &changed));
+        sim.returns(Test, again);
+        sim.decide(Action::Repeat(Test, "flaky?".into())).unwrap();
+        if holds {
+            assert_eq!(sim.drive(), [Test], "{named:?} {changed:?}");
+            continue;
+        }
+        // The review is only about that item, and has to say something else about it.
+        let work = sim.until(Review);
+        assert_eq!(work.since.as_deref(), Some("two"));
+        let request = sim.run.requests().last().unwrap();
+        assert_eq!(
+            request.cause,
+            Cause::ReplacementLost(vec!["Cargo.toml".into()])
+        );
+        let same = replaced_by_any(&sim, named, vec![]);
+        let other = replaced_by(&sim, &["unit"], vec![]);
+        sim.returns(Review, review(vec![], vec![]))
+            .returns(Review, same)
+            .returns(Review, other);
+        sim.trace.clear();
+        assert_eq!(sim.drive(), [Review; 3], "{named:?} {changed:?}");
+        assert_eq!(sim.run.failures().len(), 2);
+        let approve = Event::Decided {
+            at: seen,
+            action: Action::Approve,
+        };
+        assert_eq!(sim.apply(approve), Err(Refused::Stale));
+    }
+}
+
+#[test]
+fn replacement_of_a_test_that_disappeared_has_to_pass_on_later_candidates() {
+    use CheckStatus::*;
+    let fix = |sim: &mut Sim, result: StageResult, status: CheckStatus| {
+        sim.returns(Implement, result);
+        let tested = results(&EARLY, &[("first", Some(status))]);
+        sim.returns(Test, StageResult::Test(tested));
+        sim.returns(PreMerge, StageResult::PreMerge(results(&LATE, &[])));
+        sim.decide(Action::Fix("rename it".into())).unwrap();
+        sim.until(Review);
+    };
+    let failures = |sim: &Sim| sim.run.failures().len();
+
+    // It passes on the next candidate, where nobody mentions it, and fails on the one after that.
+    let mut sim = replaced_and_gone(&["first"]);
+    fix(&mut sim, needing_approval("three"), Passed);
+    sim.drive();
+    assert_eq!(failures(&sim), 0);
+    fix(&mut sim, needing_approval("four"), Failed);
+    sim.step();
+    assert_eq!(failures(&sim), 1);
+    // Whoever says that nothing is missing any more ends it.
+    let StageResult::Review(mut unnecessary) = review(vec![], vec![]) else {
+        unreachable!()
+    };
+    let item = "Cargo.toml".to_string();
+    unnecessary.assessments.insert(item, Assessment::Sound);
+    sim.returns(Review, StageResult::Review(unnecessary));
+    sim.drive();
+    fix(&mut sim, needing_approval("five"), Failed);
+    sim.drive();
+    assert_eq!(failures(&sim), 1);
+
+    // So does the test itself, once it is back, whatever becomes of the check.
+    let mut sim = replaced_and_gone(&["first"]);
+    let StageResult::Implement(mut back) = with_inventory("three", "v1") else {
+        unreachable!()
+    };
+    back.path_reasons.insert(PathReason::Unclassified);
+    fix(&mut sim, StageResult::Implement(back.clone()), Failed);
+    let StageResult::Review(mut sound) = review(vec![], vec![]) else {
+        unreachable!()
+    };
+    let item = "Cargo.toml".to_string();
+    sound.assessments.insert(item, Assessment::Sound);
+    sim.returns(Review, StageResult::Review(sound));
+    sim.drive();
+    assert_eq!(failures(&sim), 0);
+    back.commit = "four".into();
+    fix(&mut sim, StageResult::Implement(back), Failed);
+    sim.drive();
+    assert_eq!(failures(&sim), 0);
+
+    // A plan or a base that is new needs a full review, and that includes what is not there any more.
+    let mut sim = replaced_and_gone(&["first"]);
+    sim.decide(Action::Approve).unwrap();
+    sim.returns(Merge, StageResult::Merge(MergeResult::TargetMoved));
+    refresh(&mut sim, needing_approval("three"));
+    // The merge found it, so nobody else has read it.
+    sim.moves.clear();
+    sim.returns(Test, StageResult::Test(results(&EARLY, &[])));
+    sim.returns(PreMerge, StageResult::PreMerge(results(&LATE, &[])));
+    sim.until(Review);
+    sim.step();
+    assert_eq!(failures(&sim), 1, "forgotten with the next base");
+    let named = replaced_by(&sim, &["first"], vec![]);
+    sim.returns(Review, named);
+    sim.drive();
+    let again = results(&EARLY, &[("first", Some(Failed))]);
+    sim.returns(Test, StageResult::Test(again));
+    sim.decide(Action::Repeat(Test, "flaky?".into())).unwrap();
+    assert_eq!(sim.until(Review).since.as_deref(), Some("three"));
+}
+
+/// What a loss was replaced by has to be said for a test that has disappeared too, because it can cease to be true.
+#[test]
+fn loss_of_a_test_that_disappeared_is_not_fixed_without_saying_how() {
+    let mut sim = Sim::new();
+    sim.returns(Implement, with_inventory("one", "v1"));
+    sim.until(Review);
+    let answer = replaced_by(&sim, &["unit"], vec![]);
+    sim.returns(Review, answer);
+    sim.step();
+    refresh(&mut sim, candidate_result("two"));
+    sim.returns(Review, lost_validation(vec![]));
+    sim.returns(Challenge, challenge(vec![(1, Conclusion::Confirmed)]));
+    sim.returns(Review, review(vec![], fixed()));
+    sim.until(Implement);
+    sim.step();
+    let work = sim.until(Review);
+    sim.step();
+    let failure = &sim.run.failures()[&work.attempt];
+    assert!(failure.contains("not assessed again"), "{failure}");
+    let answer = replaced_by(&sim, &["unit"], fixed());
+    sim.returns(Review, answer);
+    sim.step();
+    assert_eq!(sim.disposition(1), Disposition::Fixed);
+}
+
+/// Whoever takes a change back on the same base brings back what was there before.
+#[test]
+fn change_that_is_taken_back_depends_on_nothing_any_more() {
+    use CheckStatus::*;
+    let mut sim = advised();
+    sim.returns(Implement, with_inventory("one", "v1"));
+    sim.returns(Test, StageResult::Test(results(&EARLY, &[])));
+    sim.until(Review);
+    let named = replaced_by(&sim, &["first"], vec![]);
+    sim.returns(Review, named);
+    sim.returns(PreMerge, StageResult::PreMerge(checks("lint", Failed)));
+    sim.returns(Implement, candidate_result("two"));
+    let failed = results(&EARLY, &[("first", Some(Failed))]);
+    sim.returns(Test, StageResult::Test(failed));
+    sim.drive();
+    assert!(sim.run.failures().is_empty());
+    assert_eq!(sim.run.requests().len(), 1);
+    assert_eq!(sim.run.status(), &Status::Completed);
+
+    // Nor does anybody have to explain why nothing is lost then.
+    let mut sim = Sim::new();
+    sim.returns(Implement, with_inventory("one", "v1"));
+    sim.returns(Review, lost_validation(vec![]));
+    sim.returns(Challenge, challenge(vec![(1, Conclusion::Confirmed)]));
+    sim.returns(Implement, candidate_result("two"));
+    sim.drive();
+    assert!(sim.run.failures().is_empty());
+    assert_eq!(sim.disposition(1), Disposition::Fixed);
+}
+
+/// Without the test, the candidate is as the base is now, which has lost it. So this takes nothing back.
+#[test]
+fn test_that_disappeared_can_come_back_and_disappear_again() {
+    use CheckStatus::*;
+    let with = |assessment: Assessment| {
+        let StageResult::Review(mut review) = review(vec![], vec![]) else {
+            unreachable!()
+        };
+        review.assessments.insert("Cargo.toml".into(), assessment);
+        StageResult::Review(review)
+    };
+    for sound in [true, false] {
+        let mut sim = replaced_and_gone(&["first"]);
+        let next = |sim: &mut Sim, candidate: Candidate, status: CheckStatus| {
+            sim.returns(Implement, StageResult::Implement(candidate));
+            let tested = results(&EARLY, &[("first", Some(status))]);
+            sim.returns(Test, StageResult::Test(tested));
+            sim.returns(PreMerge, StageResult::PreMerge(results(&LATE, &[])));
+            sim.decide(Action::Fix("another way".into())).unwrap();
+            sim.until(Review)
+        };
+        let StageResult::Implement(mut back) = with_inventory("three", "v1") else {
+            unreachable!()
+        };
+        back.path_reasons.insert(PathReason::Unclassified);
+        next(&mut sim, back, Passed);
+        let answer = match sound {
+            true => with(Assessment::Sound),
+            false => replaced_by(&sim, &["first"], vec![]),
+        };
+        sim.returns(Review, answer);
+        sim.drive();
+        assert!(sim.run.failures().is_empty());
+        let StageResult::Implement(gone) = needing_approval("four") else {
+            unreachable!()
+        };
+        let work = next(&mut sim, gone, Failed);
+        sim.step();
+        let failure = &sim.run.failures()[&work.attempt];
+        assert!(failure.contains("was not assessed"), "{failure}");
+        // Whoever says that nothing is missing ends it for good.
+        sim.returns(Review, with(Assessment::Sound));
+        sim.drive();
+        assert_eq!(sim.run.failures().len(), 1);
+    }
+}
+
+/// However late a review finds that a change was taken back, it does not have to explain that.
+#[test]
+fn loss_that_was_taken_back_earlier_needs_no_explanation() {
+    let mut sim = Sim::new();
+    sim.returns(Implement, with_inventory("one", "v1"));
+    sim.returns(Review, lost_validation(vec![]));
+    sim.returns(Challenge, challenge(vec![(1, Conclusion::Confirmed)]));
+    sim.returns(Implement, candidate_result("two"));
+    sim.returns(Review, review(vec![], vec![(1, holds())]));
+    sim.returns(Implement, candidate_result("three"));
+    sim.returns(Review, review(vec![], fixed()));
+    sim.drive();
+    assert!(sim.run.failures().is_empty());
+    assert_eq!(sim.run.status(), &Status::Completed);
 }

@@ -21,7 +21,7 @@ use std::{collections::BTreeSet, fmt};
 /// Marks the database as ours ("PrFi").
 const APPLICATION: i32 = 0x5072_4669;
 /// The version of the stored form of `Run`. Raise it with every change that older state cannot be read with.
-const STATE_VERSION: u32 = 5;
+const STATE_VERSION: u32 = 6;
 /// The schema, one step per version. Steps are only ever added.
 const MIGRATIONS: [&str; 3] = [
     include_str!("schema.sql"),

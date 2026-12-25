@@ -876,7 +876,7 @@ fn stored_form_does_not_change_unnoticed() {
     let artifact = sim.store().artifact(&digest).unwrap();
     let stored = json!({ "state": sim.run, "events": entries, "artifact": artifact });
     let stored = format!("{stored:#}\n");
-    let file = "tests/fixtures/stored-v5.json";
+    let file = "tests/fixtures/stored-v6.json";
     if std::env::var_os("PROCESSFILE_WRITE_FIXTURE").is_some() {
         fs::write(file, &stored).unwrap();
     }

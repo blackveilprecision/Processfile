@@ -1334,6 +1334,30 @@ fn merge_that_cannot_be_established_is_left_to_a_person() {
     assert_eq!(merge(&project, &run)["merge"]["checkout"], "Updated");
 }
 
+/// Nobody is asked to allow another refresh for a target that is gone.
+#[test]
+fn target_that_is_deleted_after_an_unclear_merge_pauses_the_run() {
+    let project = counted(&steady());
+    let limits = "version: 1\nlimits: { refreshes: 0 }";
+    project.replace("Processfile.yaml", "version: 1", limits);
+    let old = project.commit("Limits");
+    // Git was killed, and somebody has moved the target back.
+    project.crash(&RUN, "merge-moved");
+    let run = project.latest().unwrap();
+    project.git(&["update-ref", "-d", &format!("refs/processfile/{run}/moved")]);
+    project.git(&["update-ref", "refs/heads/main", &old]);
+    assert_eq!(project.cli(&["resume", &run]).code, 11);
+    project.git(&["checkout", "--quiet", "--detach"]);
+    project.git(&["branch", "--quiet", "-D", "main"]);
+    project.decide(&run, "not-merged", 10);
+    let reason = project.status(&run)["reason"].to_string();
+    assert!(reason.contains("does not exist any more"), "{reason}");
+    project.git(&["checkout", "--quiet", "-b", "main", &old]);
+    let result = project.cli(&["resume", &run]);
+    assert_eq!(result.code, 0, "{}", result.text);
+    assert_merged_once(&project, &old);
+}
+
 /// Git moves references that are files one after the other, in the order in which it is told to, so it can be killed in
 /// between. Its order decides what the witnesses are worth.
 #[test]

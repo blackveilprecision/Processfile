@@ -491,6 +491,293 @@ fn run_waits_for_a_target_that_it_can_continue_on() {
     assert_stays(&project, &run, 10, "changes nothing compared with the base");
 }
 
+// What the review of an earlier base left behind
+
+const FILE: &str = "[{ File: { path: greet.sh, line: 1, end_line: null } }]";
+
+fn reviewed(findings: &str, assessments: &str, rechecks: &str) -> String {
+    format!(
+        "return: {{ result: {{ Review: {{ findings: [{findings}], assessments: {{ {assessments} }}, \
+         rechecks: {{ {rechecks} }} }} }} }}"
+    )
+}
+
+#[test]
+fn stricter_target_has_earlier_minor_findings_answered() {
+    let finding = "{ finding: { kind: Ordinary, severity: Medium, summary: Rude., behavior: null, \
+                   evidence: [] }, relation: null }";
+    let first = then(MOVE, &reviewed(finding, "", ""));
+    let fixed = reviewed("", "", &format!("1: {{ Fixed: {{ evidence: {FILE} }} }}"));
+    let how = format!(
+        "echo 'review: {{ blocking_severity: medium }}' >> Processfile.yaml; {COMMIT} Stricter"
+    );
+    let project = moving(&[("review", &[&first, PASS, &fixed])], &how);
+    let run = project.run(0);
+    let inspected = project.inspect(&run);
+    let failures = inspected["run"]["failures"].to_string();
+    assert!(failures.contains("was not answered"), "{failures}");
+    let finding = &inspected["run"]["findings"]["1"];
+    assert_eq!(finding["reopened"][0]["disposition"], "Minor");
+    assert_eq!(finding["disposition"], "Fixed");
+    let text = project.cli(&["inspect", &run]).text;
+    assert!(text.contains("blocking severity is Medium now"), "{text}");
+    assert_merged(&project, &run, &project.git(&["rev-parse", "main^1"]));
+}
+
+#[test]
+fn check_that_replaces_a_test_that_disappeared_has_to_go_on_passing() {
+    let add = "run: mkdir -p tests && echo true > tests/more.sh && echo '# checked' >> greet.sh\n    \
+               - commit: Test it\n    - return: { summary: Done. }";
+    let named = |check: &str, attempt: u32| {
+        let check = format!("{{ Check: {{ name: {check}, attempt: {attempt} }} }}");
+        reviewed(
+            "",
+            &format!("tests/more.sh: {{ Equivalent: [{check}] }}"),
+            "",
+        )
+    };
+    let first = then(MOVE, &reviewed("", "tests/more.sh: Sound", ""));
+    // The target gets the same test, so the candidate does not change it any more.
+    let how = format!("mkdir -p tests; echo true > tests/more.sh; {COMMIT} Same");
+    let review = [&*first, &named("advice", 7), PASS, &named("behavior", 10)];
+    let project = moving(&[("implement", &[add]), ("review", &review)], &how);
+    let advice = "checks:\n  advice: { command: 'test -e \"$PROCESSFILE_HOME/../works\"', \
+                  run_on: [post_implementation], required: false }";
+    project.replace("Processfile.yaml", "checks:", advice);
+    project.commit("Advice");
+    std::fs::write(project.path("../works"), "").unwrap();
+    let run = project.run(11);
+    assert_eq!(project.inspect(&run)["run"]["failures"], json!({}));
+    std::fs::remove_file(project.path("../works")).unwrap();
+    let again = ["repeat", "--stage", "test", "--message", "Flaky?"];
+    project.decide_with(&run, &again, 11);
+    let inspected = project.inspect(&run);
+    let cause = &inspected["run"]["requests"][1]["cause"];
+    assert_eq!(cause["ReplacementLost"], json!(["tests/more.sh"]));
+    let failures = inspected["run"]["failures"].to_string();
+    assert!(failures.contains("was not assessed"), "{failures}");
+    let target = project.main();
+    project.decide(&run, "approve", 0);
+    assert_merged(&project, &run, &target);
+}
+
+// The target branch is gone
+
+/// Somebody has checked out another branch and deleted the target.
+const DELETE: &str = "git checkout --quiet -B other && git branch --quiet -D main";
+
+/// The branch is back, either as it was or with one more commit.
+fn restore(project: &Project, old: &str, moved: bool) -> String {
+    let mut commit = old.to_string();
+    if moved {
+        let tree = format!("{old}^{{tree}}");
+        commit = project.git(&["commit-tree", &tree, "-p", old, "-m", "Later"]);
+    }
+    project.git(&["branch", "main", &commit]);
+    project.git(&["checkout", "--quiet", "main"]);
+    commit
+}
+
+/// When the branch is deleted.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Gone {
+    BeforeFinalChecks,
+    BeforeApproval,
+    AfterApproval,
+    DuringRefresh,
+}
+
+/// Brings a run to the point where its target is gone, and returns it with the commit that the target had. It may be
+/// refreshed so many times.
+fn without_target(gone: Gone, refreshes: u32) -> (Project, String, String) {
+    let work = ("implement", &[PROGRAM][..]);
+    let project = match gone {
+        Gone::BeforeFinalChecks => moving(&[work, ("review", &[&then(MOVE, PASS)])], DELETE),
+        _ => moving(&[work], DELETE),
+    };
+    if gone == Gone::BeforeApproval {
+        // The last check deletes it, but only once.
+        let check = "'[ -e \"$PROCESSFILE_HOME/../deleted\" ] || { touch \"$PROCESSFILE_HOME/../deleted\"; \
+                     sh \"$PROCESSFILE_HOME/../move.sh\"; }'";
+        project.replace("Processfile.yaml", "sh -n greet.sh", check);
+    }
+    let limits = format!("version: 1\nlimits: {{ refreshes: {refreshes} }}");
+    project.replace("Processfile.yaml", "version: 1", &limits);
+    project.commit("Limits");
+    let old = project.main();
+    let run = match gone {
+        Gone::BeforeFinalChecks | Gone::BeforeApproval => project.run(10),
+        Gone::AfterApproval => {
+            let run = project.run(11);
+            project.git(&["checkout", "--quiet", "-B", "other"]);
+            project.git(&["branch", "--quiet", "-D", "main"]);
+            project.decide(&run, "approve", 10);
+            run
+        }
+        Gone::DuringRefresh => {
+            let other = || {
+                project.write("other.txt", "1\n");
+                project.commit("Other")
+            };
+            let delete = |_: &str| {
+                let git = "\"$real\"";
+                let delete = DELETE.replace("git ", &format!("{git} "));
+                ("commit-tree".into(), delete)
+            };
+            approved_while_moving(&project, other, delete, 10).0
+        }
+    };
+    (project, run, old)
+}
+
+#[test]
+fn deleted_target_pauses_the_run_until_it_is_back() {
+    use Gone::*;
+    let cases = [
+        BeforeFinalChecks,
+        BeforeApproval,
+        AfterApproval,
+        DuringRefresh,
+    ];
+    each(
+        cases
+            .into_iter()
+            .flat_map(|gone| [(gone, false), (gone, true)]),
+        |(gone, moved)| {
+            let (project, run, old) = without_target(gone, 1);
+            let paused = project.status(&run);
+            assert_eq!(paused["state"], "paused", "{gone:?}");
+            let reason = paused["reason"].to_string();
+            assert!(
+                reason.contains("`main` does not exist any more"),
+                "{reason}"
+            );
+            let assert_same = |status: &Value| {
+                for what in ["candidate", "reason", "state"] {
+                    assert_eq!(status[what], paused[what], "{gone:?}");
+                }
+                assert_eq!(status["counters"]["refreshes"], 0);
+                assert_eq!(status["counters"]["failures_in_a_row"], 0);
+            };
+            // It looks again, only for this branch, and nothing is used up however often it does.
+            let before = completed(&project, &run);
+            for _ in 0..3 {
+                assert_eq!(project.cli(&["resume", &run]).code, 10);
+                assert_same(&project.status(&run));
+            }
+            assert_eq!(completed(&project, &run), before);
+            assert_eq!(
+                project.status(&run)["counters"]["attempts"],
+                paused["counters"]["attempts"]
+            );
+
+            let target = restore(&project, &old, moved);
+            // What was approved is merged if nothing has changed. Otherwise a person has to look again.
+            let approved = !moved && matches!(gone, AfterApproval | DuringRefresh);
+            let code = if approved { 0 } else { 11 };
+            let result = project.cli(&["resume", &run]);
+            assert_eq!(result.code, code, "{gone:?} {moved}: {}", result.text);
+            if !approved {
+                project.decide(&run, "approve", 0);
+            }
+            assert_merged(&project, &run, &target);
+            assert_eq!(
+                project.status(&run)["counters"]["refreshes"],
+                u32::from(moved)
+            );
+            let implemented = completed(&project, &run);
+            assert_eq!(implemented.iter().filter(|s| *s == "Implement").count(), 1);
+        },
+    );
+}
+
+/// It pauses, instead of asking a person to allow a refresh that would not help.
+#[test]
+fn deleted_target_is_no_question_of_the_refresh_limit() {
+    use Gone::*;
+    each([BeforeFinalChecks, BeforeApproval, AfterApproval], |gone| {
+        let (project, run, old) = without_target(gone, 0);
+        restore(&project, &old, false);
+        let code = if gone == AfterApproval { 0 } else { 11 };
+        assert_eq!(project.cli(&["resume", &run]).code, code, "{gone:?}");
+    });
+}
+
+#[test]
+fn run_without_a_target_can_be_cancelled() {
+    let (project, run, _) = without_target(Gone::BeforeFinalChecks, 1);
+    project.decide(&run, "cancel", 12);
+    assert_eq!(project.status(&run)["state"], "stopped");
+    assert_eq!(project.git(&["branch", "--list", "main"]), "");
+}
+
+/// Then Git cannot even look for the old name.
+#[test]
+fn deleted_target_may_have_made_room_for_a_shorter_name() {
+    let rename = "git branch --quiet -m release/1 other && git branch release";
+    let project = moving(&[("review", &[&then(MOVE, PASS)])], rename);
+    project.replace("Processfile.yaml", "target: main", "target: release/1");
+    project.commit("Release");
+    project.git(&["branch", "--quiet", "-m", "release/1"]);
+    let run = project.run(10);
+    let reason = project.status(&run)["reason"].to_string();
+    assert!(
+        reason.contains("`release/1` does not exist any more"),
+        "{reason}"
+    );
+}
+
+/// A branch that cannot be read is not the same as one that is gone. Nothing is recorded about it.
+#[test]
+fn target_that_cannot_be_read_is_not_taken_for_a_deleted_one() {
+    let damage = "echo damaged > .git/refs/heads/main";
+    let project = moving(&[("review", &[&then(MOVE, PASS)])], damage);
+    let old = project.main();
+    let result = project.cli(&RUN);
+    assert_eq!(result.code, 1, "{}", result.text);
+    let run = project.latest().unwrap();
+    assert_eq!(project.status(&run)["state"], "running");
+    assert!(
+        !result.text.contains("does not exist any more"),
+        "{}",
+        result.text
+    );
+    std::fs::write(project.path(".git/refs/heads/main"), format!("{old}\n")).unwrap();
+    assert_eq!(project.cli(&["resume", &run]).code, 0);
+    assert_merged(&project, &run, &old);
+}
+
+// Conflict markers
+
+#[test]
+fn conflict_that_is_only_staged_is_not_resolved() {
+    let staged = "run: git add --all\n    - commit: Resolve\n    - return: { summary: Staged. }";
+    let project = conflicting(&[staged, RESOLVE], &[PASS, ASSESSED]);
+    let run = project.run(0);
+    let target = project.git(&["rev-parse", "main^1"]);
+    let candidate = assert_merged(&project, &run, &target);
+    assert_eq!(project.read("messages/greeting.txt"), "Hello, all of you\n");
+    let inspected = project.inspect(&run);
+    let failures = inspected["run"]["failures"].as_object().unwrap();
+    assert_eq!(failures.len(), 1);
+    let failure = failures.values().next().unwrap().as_str().unwrap();
+    let lines = "conflict markers are left at messages/greeting.txt:1, messages/greeting.txt:3, \
+                 messages/greeting.txt:5";
+    assert!(failure.contains(lines), "{failure}");
+    // The next attempt went on from there, so nothing is lost.
+    let subjects = project.git(&["log", "--format=%s", &format!("{target}..{candidate}")]);
+    assert_eq!(subjects.matches("Resolve").count(), 2, "{subjects}");
+
+    // If nobody resolves it, the run pauses with the reason, and can be continued.
+    let more = "run: echo 1 > \"messages/$PROCESSFILE_ATTEMPT.txt\"; git add --all\n    \
+                - commit: Again\n    - return: { summary: Staged. }";
+    let project = conflicting(&[staged, more, more, RESOLVE], &[PASS, ASSESSED]);
+    let run = project.run(10);
+    let reason = project.status(&run)["reason"].to_string();
+    assert!(reason.contains(lines), "{reason}");
+    assert_eq!(project.cli(&["resume", &run]).code, 0);
+}
+
 // Interruptions
 
 /// What a run on a moving target goes through, and how it is told to begin.

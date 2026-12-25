@@ -31,7 +31,7 @@ pub enum Input {
 
 /// The version of the decision rules. Raise it with every change that could make recorded events lead to other decisions,
 /// so that a run is only replayed by the rules that it was decided by.
-pub const RULES: u32 = 6;
+pub const RULES: u32 = 7;
 
 pub type Inputs = BTreeMap<Input, Digest>;
 
@@ -201,6 +201,9 @@ pub struct TrackedFinding {
     pub caused_by: Option<FindingId>,
     pub raised_in: String,
     pub disposition: Disposition,
+    /// It was at or above the blocking severity at some time, so it is never minor again, even if the target allows more
+    /// later. Only an answer with evidence settles it.
+    pub serious: bool,
     /// The evidence behind the disposition.
     pub basis: Vec<Reference>,
     /// Every time it was reopened. New evidence makes it a new question for the challenger.
@@ -211,7 +214,7 @@ pub struct TrackedFinding {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reopening {
-    /// The commit on which it was seen again.
+    /// The commit on which it was seen again, or last if the target became stricter.
     pub seen_in: String,
     /// Where it stood until then, and why.
     pub disposition: Disposition,
@@ -245,24 +248,42 @@ impl TrackedFinding {
         }
     }
 
-    fn unchallenged(&self, blocking: Severity) -> Disposition {
-        if self.kind() == FindingKind::Validation || self.severity() >= blocking {
+    /// Where it stands before anybody has challenged it.
+    fn unchallenged(&mut self, blocking: Severity) -> Disposition {
+        self.serious |= self.kind() == FindingKind::Validation || self.severity() >= blocking;
+        if self.serious {
             Disposition::Open
         } else {
             Disposition::Minor
         }
     }
 
+    /// The blocking severity may have changed. What was minor only because of the earlier one has to be answered now.
+    fn weigh_again(&mut self, blocking: Severity) {
+        if self.disposition != Disposition::Minor
+            || self.unchallenged(blocking) == Disposition::Minor
+        {
+            return;
+        }
+        let reason = Reference::Text(format!("the blocking severity is {blocking:?} now"));
+        self.reopen(self.seen_in.clone(), vec![reason]);
+        self.disposition = Disposition::Open;
+    }
+
+    fn reopen(&mut self, seen_in: String, reason: Vec<Reference>) {
+        self.reopened.push(Reopening {
+            seen_in,
+            disposition: self.disposition,
+            basis: std::mem::replace(&mut self.basis, reason.clone()),
+            reason,
+        });
+    }
+
     /// A reviewer saw it again. If it was settled or fixed, only a reason opens it again.
     fn seen(&mut self, commit: &str, reopen: Option<Vec<Reference>>, blocking: Severity) {
         self.seen_in = commit.into();
         if let Some(reason) = reopen.filter(|_| self.closed()) {
-            self.reopened.push(Reopening {
-                seen_in: commit.into(),
-                disposition: self.disposition,
-                basis: std::mem::replace(&mut self.basis, reason.clone()),
-                reason,
-            });
+            self.reopen(commit.into(), reason);
             self.disposition = self.unchallenged(blocking);
         } else if matches!(self.disposition, Disposition::Disputed | Disposition::Minor) {
             self.disposition = self.unchallenged(blocking);
@@ -338,7 +359,7 @@ pub enum Next {
     Run(Work),
     /// This attempt is under way. Report its end with `Event::Finished`, but not before its processes are gone.
     Await(Work),
-    /// Read the target branch and report `Event::TargetRead`.
+    /// Read the target branch and report `Event::TargetRead`, or `Event::NotRefreshed` if there is no such branch.
     ReadTarget { evidence: Digest },
     /// Resolve the process of the latest target, merge that into the candidate, and report `Event::Refreshed` or
     /// `Event::NotRefreshed`.
@@ -433,7 +454,7 @@ impl DecisionPoint {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MergeFound {
     Merged(String),
-    /// The target still equals the base.
+    /// Nothing was merged, and the next attempt may. The target equals the base, or is gone, which that attempt reports.
     NotMerged,
     /// The target changed, but not through this merge.
     TargetMoved,
@@ -531,8 +552,12 @@ struct Reviewed {
     base: String,
     commit: String,
     inventory: BTreeMap<String, Digest>,
-    /// The checks that replace what a changed item validated. Its assessment counts only as long as one of them passes.
+    /// The checks that replace what an item validated. Its assessment counts only as long as one of them passes. The item
+    /// may have disappeared with an earlier base, and then stays here until it is assessed differently or is back.
     replacements: BTreeMap<String, BTreeSet<String>>,
+    /// What had disappeared with a base at some review. Even if it comes back, removing it again does not take a change
+    /// back, because the base does not have what was changed.
+    gone: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -826,6 +851,9 @@ impl Run {
             } => {
                 self.expect(&evidence, |evidence| Next::Refresh { evidence })?;
                 self.process = *process;
+                for tracked in self.findings.values_mut() {
+                    tracked.weigh_again(self.process.blocking_severity);
+                }
                 match outcome {
                     Refresh::Merged(candidate) => self.candidate = Some(candidate),
                     Refresh::Conflicts(paths) => {
@@ -840,7 +868,12 @@ impl Run {
                 self.new_plan_dispute();
             }
             Event::NotRefreshed { evidence, problem } => {
-                self.expect(&evidence, |evidence| Next::Refresh { evidence })?;
+                // Without a target there is nothing to read either.
+                let read = problem.is_some() && matches!(self.next(), Next::ReadTarget { .. });
+                self.expect(&evidence, |evidence| match read {
+                    true => Next::ReadTarget { evidence },
+                    false => Next::Refresh { evidence },
+                })?;
                 match (problem, self.first_unmet()) {
                     (Some(problem), Some(stage)) => {
                         self.pause(stage, PauseReason::Blocked(problem));
@@ -1121,11 +1154,16 @@ impl Run {
         }
         let commit = self.commit();
         let known = |id: &FindingId| self.findings.get(id);
-        // What makes a change harmless that is still there has to be said, because it can cease to be true.
+        // What makes a change harmless that is still there has to be said, because it can cease to be true. So has what makes
+        // up for something that has disappeared. A change that was taken back needs no explanation.
         let unassessed = |tracked: &TrackedFinding| {
-            let changed = self.candidate.iter().flat_map(|c| c.inventory.keys());
-            let mut changed = changed.filter(|item| tracked.item.as_ref() == Some(*item));
-            changed.any(|item| !review.assessments.contains_key(item))
+            let gone = |item| {
+                self.reviewed
+                    .as_ref()
+                    .is_some_and(|r| r.gone.contains(item))
+            };
+            let mut item = tracked.item.iter();
+            item.any(|i| (self.is_changed(i) || gone(i)) && !review.assessments.contains_key(i))
         };
         // The same loss is the same claim. Another one in the same place may well be new.
         let lost = review.assessments.iter().filter_map(|(item, assessment)| {
@@ -1274,6 +1312,8 @@ impl Run {
         let commit = self.commit();
         let blocking = self.process.blocking_severity;
         let replacements = self.replacements(&review);
+        let mut gone: BTreeSet<String> = self.items_gone().cloned().collect();
+        gone.extend(self.reviewed.take().into_iter().flat_map(|r| r.gone));
         let Review {
             findings,
             assessments,
@@ -1349,6 +1389,7 @@ impl Run {
                 .map(|c| c.inventory.clone())
                 .unwrap_or_default(),
             replacements,
+            gone,
         });
         self.settle_findings();
     }
@@ -1356,8 +1397,9 @@ impl Run {
     /// What the assessments rely on after this review, including those that carry over.
     fn replacements(&self, review: &Review) -> BTreeMap<String, BTreeSet<String>> {
         let earlier = self.focused_since(Stage::Review);
-        let items = self.candidate.iter().flat_map(|c| c.inventory.keys());
-        let relied_on = items.filter_map(|item| {
+        let earlier_items = earlier.iter().flat_map(|r| r.replacements.keys());
+        let items: BTreeSet<&String> = review.assessments.keys().chain(earlier_items).collect();
+        let relied_on = items.into_iter().filter_map(|item| {
             let checks = match review.assessments.get(item) {
                 Some(Assessment::Equivalent(evidence)) => {
                     let names = evidence.iter().filter_map(|reference| match reference {
@@ -1367,6 +1409,10 @@ impl Run {
                     names.collect()
                 }
                 Some(_) => return None,
+                // Whoever takes a change back on the same base brings back what it replaced.
+                None if !self.is_changed(item) && earlier?.inventory.contains_key(item) => {
+                    return None;
+                }
                 None => earlier?.replacements.get(item)?.clone(),
             };
             Some((item.clone(), checks))
@@ -1394,6 +1440,7 @@ impl Run {
             caused_by,
             raised_in: commit.clone(),
             disposition: Disposition::Open,
+            serious: false,
             basis: Vec::new(),
             reopened: Vec::new(),
             seen_in: commit,
@@ -1993,16 +2040,28 @@ impl Run {
             .map(|(item, _)| item)
     }
 
-    /// What the last review saw changed, and what is the same as in the base since the base moved. The target may contain the
-    /// same change now, or it was lost when conflicts were resolved.
+    fn is_changed(&self, item: &str) -> bool {
+        let candidate = self.candidate.as_ref();
+        candidate.is_some_and(|c| c.inventory.contains_key(item))
+    }
+
+    /// What has to be assessed even if it is the same as in the base now. The last review saw it changed, and the base has
+    /// moved since: the target may contain the same change now, or it was lost when conflicts were resolved. Or that had
+    /// happened before, and it was back in between. Or checks replace it, and this is a full review or none of them passes
+    /// any more.
     fn items_gone(&self) -> impl Iterator<Item = &String> {
-        let last = self.reviewed.iter();
-        let last = last.filter(|reviewed| reviewed.base != self.process.base);
-        last.flat_map(|reviewed| reviewed.inventory.keys())
-            .filter(|item| {
-                let candidate = self.candidate.as_ref();
-                candidate.is_none_or(|c| !c.inventory.contains_key(*item))
-            })
+        let full = self.focused_since(Stage::Review).is_none();
+        let gone = self.reviewed.iter().flat_map(move |reviewed| {
+            let moved = reviewed.base != self.process.base;
+            let changed = reviewed.inventory.keys();
+            let changed = changed.filter(move |item| moved || reviewed.gone.contains(*item));
+            let replaced = reviewed.replacements.keys().filter(move |item| {
+                !reviewed.inventory.contains_key(*item)
+                    && (full || self.replacement_lost(reviewed, item))
+            });
+            changed.chain(replaced)
+        });
+        gone.filter(|item| !self.is_changed(item))
     }
 
     /// The questions a finding poses: its content, how serious it is, and whatever reopened it. Other words alone do not

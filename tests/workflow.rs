@@ -929,6 +929,41 @@ fn run_waits_until_it_can_continue_on_the_target() {
 }
 
 #[test]
+fn missing_target_pauses_the_run_and_changes_nothing() {
+    // Before the final checks, and before a person is asked.
+    for stage in [PreMerge, Approve] {
+        let mut sim = Sim::new();
+        sim.returns(Implement, needing_approval("one"));
+        while !(matches!(sim.run.next(), Next::ReadTarget { .. })
+            && (stage == PreMerge || sim.trace.contains(&PreMerge)))
+        {
+            assert!(sim.step());
+        }
+        let before = sim.run.clone();
+        for _ in 0..5 {
+            let evidence = sim.run.evidence_id();
+            let gone = |problem: Option<&str>| Event::NotRefreshed {
+                evidence: evidence.clone(),
+                problem: problem.map(String::from),
+            };
+            // That it is at the base answers another question.
+            refused(&mut sim, gone(None), Refused::NotApplicable);
+            sim.apply(gone(Some("it is gone"))).unwrap();
+            let reason = PauseReason::Blocked("it is gone".into());
+            assert_eq!(sim.run.status(), &Status::Paused { stage, reason });
+            refused(&mut sim, gone(Some("late")), Refused::NotApplicable);
+            assert_eq!(sim.run.counters(), before.counters());
+            assert_eq!(sim.run.evidence(), before.evidence());
+            sim.resume().unwrap();
+            assert_eq!(sim.run.next(), before.next());
+        }
+        sim.drive();
+        assert!(matches!(sim.wait(), Wait::Approval(_)));
+        assert_eq!(sim.run.counters().refreshes, 0);
+    }
+}
+
+#[test]
 fn target_that_is_at_the_base_again_needs_no_refresh_and_no_new_approval() {
     let mut sim = Sim::new();
     sim.returns(Implement, needing_approval("c"));
