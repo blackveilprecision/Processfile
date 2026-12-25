@@ -291,8 +291,8 @@ pub fn recover(project: &Project, run: &str, points: &[String], code: i32) {
     panic!("{}", project.cli(&["inspect", run]).text);
 }
 
-/// Starts a run in which this happens before a `git` command with these arguments. `$real` is the usual `git`.
-pub fn with_own_git(project: &Project, arguments: &str, before: &str) -> Child {
+/// A `PATH` with which this happens before a `git` command with these arguments. `$real` is the usual `git`.
+pub fn own_git(project: &Project, arguments: &str, before: &str) -> String {
     let find = Command::new("sh").args(["-c", "command -v git"]).output();
     let git = String::from_utf8(find.unwrap().stdout).unwrap();
     let place = project.path("../bin");
@@ -303,9 +303,13 @@ pub fn with_own_git(project: &Project, arguments: &str, before: &str) -> Child {
     );
     fs::write(place.join("git"), own).unwrap();
     fs::set_permissions(place.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
-    let path = std::env::var("PATH").unwrap();
+    format!("{}:{}", place.display(), std::env::var("PATH").unwrap())
+}
+
+/// Starts a run with such a `git`.
+pub fn with_own_git(project: &Project, arguments: &str, before: &str) -> Child {
     let mut engine = project.command(&RUN);
-    engine.env("PATH", format!("{}:{path}", place.display()));
+    engine.env("PATH", own_git(project, arguments, before));
     engine.stdout(Stdio::null()).spawn().unwrap()
 }
 

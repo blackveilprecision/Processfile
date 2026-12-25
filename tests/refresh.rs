@@ -3,7 +3,7 @@
 #[path = "common/cli.rs"]
 mod cli;
 use cli::{
-    Project, RUN, assert_launched_once, completed, counted, each, let_go, recover, until,
+    Project, RUN, assert_launched_once, completed, counted, each, let_go, own_git, recover, until,
     with_slow_git,
 };
 use processfile::store::Store;
@@ -628,6 +628,7 @@ fn killed_at_every_point(way: Way) {
         "refresh-begun",
         "refresh-resolved",
         "refresh-fetched",
+        "refresh-prepared",
         "refresh-recorded",
     ];
     points.extend(match way {
@@ -666,6 +667,7 @@ fn target_that_moves_on_during_an_interrupted_refresh_is_read_again() {
         "refresh-fetched",
         "refresh-committed",
         "refresh-kept",
+        "refresh-prepared",
     ];
     each(points, |point| {
         let project = moved_during(Way::Merges);
@@ -696,6 +698,169 @@ fn target_that_moves_on_during_an_interrupted_refresh_is_read_again() {
         assert_merged(&project, &run, &base);
         assert_eq!(refreshes(&project, &run).len(), 0);
     });
+}
+
+/// A person approves after the target has moved, and it moves once more, just before a `git` command of the refresh with
+/// these arguments. Returns the run, the earlier base and what the program said.
+fn approved_while_moving(
+    project: &Project,
+    first: impl Fn() -> String,
+    during: impl Fn(&str) -> (String, String),
+    code: i32,
+) -> (String, String, String) {
+    let run = project.run(11);
+    let base = project.main();
+    let status = project.status(&run);
+    let point = status["decide_for"].as_str().unwrap();
+    let moved = first();
+    let (arguments, how) = during(&base);
+    let arguments = arguments.replace("BASE", &moved);
+    let how = format!(
+        "[ -e '{0}/moved' ] || {{ touch '{0}/moved'; cd '{1}'; {how}; cd - > /dev/null; }}",
+        project.path("..").display(),
+        project.path("").display(),
+    );
+    let path = own_git(project, &arguments, &how);
+    let decide = ["decide", &run, "approve", "--for", point];
+    let result = project.cli_with(&decide, &[("PATH", &path)]);
+    assert!(project.path("../moved").exists(), "{}", result.text);
+    assert_eq!(result.code, code, "{arguments}: {}", result.text);
+    (run, base, result.text)
+}
+
+/// The target is back before the refresh that it caused is recorded. Nothing crashes. So nothing has happened, and what was
+/// approved is merged.
+#[test]
+fn target_that_is_back_before_the_refresh_is_recorded_changes_nothing() {
+    let other = ("other.txt", "1\n");
+    let conflict = ("greet.sh", "echo Conflict\n");
+    let invalid = ("Processfile.yaml", "surprise: 1\n");
+    let cases = [
+        (other, "merge-tree"),
+        (other, "commit-tree"),
+        (other, "update-ref refs/processfile/"),
+        (conflict, "merge-tree"),
+        (invalid, "BASE"),
+    ];
+    each(cases, |((file, content), before)| {
+        let project = Project::new(&script(&[("implement", &[PROGRAM])]));
+        let (run, base, _) = approved_while_moving(
+            &project,
+            || {
+                project.write(file, content);
+                project.commit("Moved")
+            },
+            |base| {
+                (
+                    before.into(),
+                    format!("\"$real\" reset --quiet --hard {base}"),
+                )
+            },
+            0,
+        );
+        assert_merged(&project, &run, &base);
+        // The first attempt to merge found that the target had moved.
+        let expected = [&FIRST[..], &["PreMerge", "Merge", "Merge"]].concat();
+        assert_eq!(completed(&project, &run), expected);
+        assert_eq!(refreshes(&project, &run).len(), 0);
+        assert_eq!(project.status(&run)["counters"]["refreshes"], 0);
+    });
+}
+
+/// Only the latest commit of the target is merged and counted, whether it contains the one that was prepared or not.
+#[test]
+fn target_that_moves_on_before_the_refresh_is_recorded_is_prepared_again() {
+    each([true, false], |contained| {
+        let project = Project::new(&script(&[("implement", &[PROGRAM])]));
+        let other = || {
+            project.write("other.txt", "1\n");
+            project.commit("Other")
+        };
+        let more = |base: &str| {
+            let back = match contained {
+                true => "true".into(),
+                false => format!("\"$real\" reset --quiet --hard {base}"),
+            };
+            let git = "\"$real\"";
+            let commit = format!("{git} add --all && {git} commit --quiet -m More");
+            let before = "update-ref refs/processfile/".into();
+            (before, format!("{back}; echo 2 > more.txt; {commit}"))
+        };
+        let (run, _, _) = approved_while_moving(&project, other, more, 11);
+        let target = project.main();
+        assert_eq!(project.path("other.txt").exists(), contained);
+        // What was approved is something else now.
+        project.decide(&run, "approve", 0);
+        assert_merged(&project, &run, &target);
+        let recorded = refreshes(&project, &run);
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0]["outcome"]["base"], target.as_str());
+        assert_eq!(project.status(&run)["counters"]["refreshes"], 1);
+    });
+}
+
+/// It is not prepared for ever. The run waits as it is, and goes on when the target stands still.
+#[test]
+fn target_that_moves_during_every_preparation_pauses_the_run() {
+    let project = Project::new(&script(&[("implement", &[PROGRAM])]));
+    let run = project.run(11);
+    let before = project.status(&run);
+    project.write("other.txt", "1\n");
+    project.commit("Other");
+    let how = format!(
+        "\"$real\" -C '{}' commit --quiet --allow-empty -m Again",
+        project.path("").display()
+    );
+    let path = own_git(&project, "commit-tree", &how);
+    let point = before["decide_for"].as_str().unwrap();
+    let decide = ["decide", &run, "approve", "--for", point];
+    let result = project.cli_with(&decide, &[("PATH", &path)]);
+    assert_eq!(result.code, 10, "{}", result.text);
+    assert!(result.text.contains("it moved 3 times"), "{}", result.text);
+    let status = project.status(&run);
+    assert_eq!(status["candidate"], before["candidate"]);
+    assert_eq!(status["counters"]["refreshes"], 0);
+    let target = project.main();
+    assert_eq!(project.cli(&["resume", &run]).code, 11);
+    project.decide(&run, "approve", 0);
+    assert_merged(&project, &run, &target);
+    assert_eq!(project.status(&run)["counters"]["refreshes"], 1);
+}
+
+/// The last read decides. A target that goes back right after it has gone back after the refresh, so the run has to wait
+/// until the target contains the new base again.
+#[test]
+fn target_that_is_back_after_the_last_read_was_refreshed_before() {
+    let project = Project::new(&script(&[("implement", &[PROGRAM])]));
+    let run = project.run(11);
+    let base = project.main();
+    let status = project.status(&run);
+    project.write("other.txt", "1\n");
+    let target = project.commit("Other");
+    let marks = project.path("..");
+    let marks = marks.display();
+    // The first time that the target is read after everything is prepared, it moves as soon as Git has answered.
+    let how = format!(
+        "case \"$*\" in\n*'update-ref refs/processfile/'*) touch '{marks}/prepared';;\n\
+         *'rev-parse --verify'*'refs/heads/main^{{commit}}')\n\
+         if [ -e '{marks}/prepared' ] && [ ! -e '{marks}/moved' ]; then\n\
+         touch '{marks}/moved'; \"$real\" \"$@\"; \"$real\" -C '{}' reset --quiet --hard {base}; exit\nfi;;\nesac",
+        project.path("").display()
+    );
+    let path = own_git(&project, "", &how);
+    let point = status["decide_for"].as_str().unwrap();
+    let decide = ["decide", &run, "approve", "--for", point];
+    let result = project.cli_with(&decide, &[("PATH", &path)]);
+    assert!(project.path("../moved").exists(), "{}", result.text);
+    assert_eq!(result.code, 10, "{}", result.text);
+    assert!(result.text.contains("it was rewritten"), "{}", result.text);
+    assert_eq!(project.main(), base, "nothing was merged");
+    assert_eq!(refreshes(&project, &run).len(), 1);
+    project.git(&["reset", "--quiet", "--hard", &target]);
+    assert_eq!(project.cli(&["resume", &run]).code, 11);
+    project.decide(&run, "approve", 0);
+    assert_merged(&project, &run, &target);
+    assert_eq!(project.status(&run)["counters"]["refreshes"], 1);
 }
 
 /// An implementer that is killed with its supervisor while it resolves a conflict.

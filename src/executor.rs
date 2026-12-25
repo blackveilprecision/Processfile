@@ -220,6 +220,23 @@ pub fn usable(user: &Git, definition: &Definition) -> Result<Process, String> {
     process.map_err(|problem| problem.to_string())
 }
 
+/// How often a refresh is prepared if the target moves each time meanwhile.
+const PREPARATIONS: u32 = 3;
+
+/// What became of the target when a refresh was prepared. None of it counts yet.
+enum Prepared {
+    /// The target is at the base of the run again.
+    Unchanged,
+    /// The run cannot continue on it, for this reason.
+    Unusable(String),
+    Refreshed {
+        process: Box<Process>,
+        outcome: Refresh,
+        /// What the run continues with.
+        with: Box<(Workspace, Snapshot, Config)>,
+    },
+}
+
 impl Executor<'_> {
     fn drive(&mut self, report: &mut dyn FnMut(&str)) -> Result<(), Failure> {
         loop {
@@ -257,48 +274,99 @@ impl Executor<'_> {
 
     /// Continues on the latest target. Until that is recorded, nothing that counts has changed, so the next process begins
     /// again, with whatever the target is then.
+    ///
+    /// Preparing takes a while, and the target may move meanwhile, or back to where it was. So it is read once more at the
+    /// end, and an answer about any other commit is dropped. That read decides: whatever happens to the target after it
+    /// comes after the refresh, and is found when the target is read next, at the latest by the merge.
     fn refresh(&mut self, evidence: Digest, report: &mut dyn FnMut(&str)) -> Result<(), Failure> {
         fault::point("refresh-begun");
         let target = self.config.target.clone();
-        let cannot = |reason: String| {
-            Some(format!(
-                "`{target}` has moved, and the run cannot continue on it: {reason}"
-            ))
-        };
-        let refused = |evidence, problem| Event::NotRefreshed { evidence, problem };
+        let reference = branch(&target);
+        for _ in 0..PREPARATIONS {
+            let tip = self.user.commit(&reference)?;
+            let prepared = self.prepare_refresh(&target, report)?;
+            fault::point("refresh-prepared");
+            let resolved = match &prepared {
+                Prepared::Unchanged => Some(&self.run.process().base),
+                Prepared::Refreshed { process, .. } => Some(&process.base),
+                // It may not even have a commit.
+                Prepared::Unusable(_) => tip.as_ref(),
+            };
+            if self.user.commit(&reference)?.as_ref() != resolved {
+                report(&format!("`{target}` has moved meanwhile"));
+                continue;
+            }
+            match prepared {
+                Prepared::Unchanged => {
+                    let base = &self.run.process().base;
+                    report(&format!("`{target}` is at {base} again"));
+                    let problem = None;
+                    self.observe(Event::NotRefreshed { evidence, problem })?;
+                }
+                Prepared::Unusable(reason) => self.cannot_refresh(evidence, &reason)?,
+                Prepared::Refreshed {
+                    process,
+                    outcome,
+                    with,
+                } => {
+                    let refreshed = Event::Refreshed {
+                        evidence,
+                        process,
+                        outcome,
+                    };
+                    if self.observe(refreshed)? {
+                        (self.workspace, self.snapshot, self.config) = *with;
+                    }
+                    fault::point("refresh-recorded");
+                }
+            }
+            return Ok(());
+        }
+        // Nothing would ever end this, or be recorded about it, if it went on like that.
+        let reason = format!("it moved {PREPARATIONS} times while that was prepared");
+        self.cannot_refresh(evidence, &reason)
+    }
+
+    fn cannot_refresh(&mut self, evidence: Digest, reason: &str) -> Result<(), Failure> {
+        let target = &self.config.target;
+        let problem = Some(format!(
+            "`{target}` has moved, and the run cannot continue on it: {reason}"
+        ));
+        self.observe(Event::NotRefreshed { evidence, problem })?;
+        Ok(())
+    }
+
+    fn prepare_refresh(
+        &self,
+        target: &str,
+        report: &mut dyn FnMut(&str),
+    ) -> Result<Prepared, Failure> {
         let candidate = self.run.candidate().ok_or("there is no candidate")?;
-        let candidate = candidate.commit.clone();
-        let earlier = self.run.process().base.clone();
+        let earlier = &self.run.process().base;
         // The definition comes from the target alone, whatever the candidate has made of it.
-        let definition = match git::definition(&self.user, Some(&target)) {
+        let definition = match git::definition(&self.user, Some(target)) {
             Ok(definition) => definition,
             Err(problems) => {
                 let problems: Vec<_> = problems.iter().map(|p| p.to_string()).collect();
-                self.observe(refused(evidence, cannot(problems.join("; "))))?;
-                return Ok(());
+                return Ok(Prepared::Unusable(problems.join("; ")));
             }
         };
-        if definition.base.as_ref() == Some(&earlier) {
-            report(&format!("`{target}` is at {earlier} again"));
-            self.observe(refused(evidence, None))?;
-            return Ok(());
+        if definition.base.as_ref() == Some(earlier) {
+            return Ok(Prepared::Unchanged);
         }
         let process = match usable(&self.user, &definition) {
             Ok(process) => process,
-            Err(reason) => {
-                self.observe(refused(evidence, cannot(reason)))?;
-                return Ok(());
-            }
+            Err(reason) => return Ok(Prepared::Unusable(reason)),
         };
-        let base = process.base.clone();
+        let base = &process.base;
         report(&format!("`{target}` has moved to {base}: refreshing ..."));
         self.store.save_snapshot(&definition.snapshot)?;
         fault::point("refresh-resolved");
-        let workspace = workspace(self.home, &self.user, self.run.id(), &base);
+        let workspace = workspace(self.home, &self.user, self.run.id(), base);
         let Definition {
             snapshot, config, ..
         } = definition;
-        let outcome = match workspace.refresh(&self.user, &candidate, &earlier)? {
+        let outcome = match workspace.refresh(&self.user, &candidate.commit, earlier)? {
             Ok(Combined::Merged(commit)) => {
                 let described = workspace.describe(commit, &snapshot, &config)?;
                 described.map(Refresh::Merged)
@@ -309,8 +377,7 @@ impl Executor<'_> {
         let outcome = match outcome {
             Ok(outcome) => outcome,
             Err(Refusal::Uncommitted(reason) | Refusal::Other(reason)) => {
-                self.observe(refused(evidence, cannot(reason)))?;
-                return Ok(());
+                return Ok(Prepared::Unusable(reason));
             }
         };
         report(&match &outcome {
@@ -320,16 +387,11 @@ impl Executor<'_> {
                 format!("conflicts for the implementer: {}", paths.join(", "))
             }
         });
-        let refreshed = Event::Refreshed {
-            evidence,
+        Ok(Prepared::Refreshed {
             process: Box::new(process),
             outcome,
-        };
-        if self.observe(refreshed)? {
-            (self.workspace, self.snapshot, self.config) = (workspace, snapshot, config);
-        }
-        fault::point("refresh-recorded");
-        Ok(())
+            with: Box::new((workspace, snapshot, config)),
+        })
     }
 
     /// A failure changes nothing about the run. `resume` tries again.
