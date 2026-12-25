@@ -31,6 +31,10 @@ Until the review is done, never use a commit message that closes the issue, such
 
 If GitHub is unavailable, keep working and update the issues later.
 
+## Trying out the tests
+
+To see whether the tests notice a broken rule, use `cargo mutants` before writing a script for it or changing the source by hand. It is optional. [How, and when a custom breakage is needed](docs/milestones/1b-scope.md#testing-processfile-itself).
+
 ## Reviewing
 
 A review covers the changes and what depends on them. An area that was approved is not reviewed again because unrelated code changed.

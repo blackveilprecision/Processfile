@@ -105,30 +105,63 @@ After the review of 1b.2a, **two increments** (§4) come before the first real t
 
 ### Testing Processfile itself
 
-Evidence through `7900461`. These choices concern our Rust development only. Managed projects choose their own commands. Nothing here changes 1b, conditions the first task or adds a required check.
+Evidence through `e3030e4`. These choices concern our Rust development only. Managed projects choose their own commands. Nothing here changes 1b, conditions the first task or adds a required check.
 
 [check.sh](../../scripts/check.sh) runs formatting, Clippy in two feature configurations, all-feature tests, two concurrent demos with matching event logs and the word budget. The script needs invoking. What the tests establish differs:
 
 - **Examples and regressions.** A negative case rejects an unsupported ruling. A regression reproduces a known failure, such as a repeated retry granting extra attempts (`tests/store.rs`). `Sim`, `Mirror` and the CLI project helpers in `tests/common` exercise the engine, storage and real repositories.
 - **Generated properties.** [random.rs](../../tests/random.rs) already runs 6,000 repeatable seeds with an independent `World`, disturbed deliveries, varying limits, replay and minimum counts for rare events. [#8](https://github.com/blackveilprecision/Processfile/issues/8) records a 40,000-run trial that exposed five failures in the model itself. Keep explicit examples as an independent check.
 - **Fault injection.** The `faults` feature kills the program at named or numbered points. Recovery and refresh tests resume and compare outcomes. The isolation probes in `experiments/` run separately.
-- **Mutation.** Deliberately changing an implementation rule tests whether the suite notices. [#5](https://github.com/blackveilprecision/Processfile/issues/5) records 51 + 30 breakages, [#6](https://github.com/blackveilprecision/Processfile/issues/6) 48 + 43, [#7](https://github.com/blackveilprecision/Processfile/issues/7) 44 and #8 another 36 (including #16 and #17). Of #6's first 48, nine initially escaped, leading to five new tests and two strengthened ones. In #7, follow-up exposed a missing Git diagnostic and one change had no effect. [#17](https://github.com/blackveilprecision/Processfile/issues/17) left extra file scanning undetected. These are 252 trials across revisions, not a score. No cargo-mutants invocation, results or repeatable mutation driver found in the repository or issues. The rounds were reported separately from routine checks. How many edits were by hand, scripted locally or made by a tool is unknown.
+- **Mutation.** Deliberately changing an implementation rule tests whether the suite notices. [#5](https://github.com/blackveilprecision/Processfile/issues/5) records 51 + 30 breakages, [#6](https://github.com/blackveilprecision/Processfile/issues/6) 48 + 43, [#7](https://github.com/blackveilprecision/Processfile/issues/7) 44 + 35 and #8 another 36 (including #16 and #17). These are 287 trials across revisions, not a score. Of #6's first 48, nine initially escaped, leading to five new tests and two strengthened ones. In #7, follow-up exposed a missing Git diagnostic and one change had no effect. [#17](https://github.com/blackveilprecision/Processfile/issues/17) left extra file scanning undetected.
+
+**How these rounds were done.** The session records settle it: an agent chose every breakage and wrote it as an exact replacement of text into a temporary Python script. The script copied the project, applied one replacement at a time, ran the test file named for it with up to four workers and restored the source. No recorded session ran cargo-mutants, although it was installed. #2 to #4 had such rounds too (32, 28 and 42 entries), which no issue mentions. For #21 we found none. Some entries did not compile, no longer matched the source or ran into the time limit, and had to be repaired by hand.
 
 | Tool | Recommendation | Benefit and cost |
 |---|---|---|
-| [cargo-mutants](https://mutants.rs/) (established CLI, MIT) | Use selectively or manually | Automate guard inversions, constant returns, retests and restoration. Pay for builds and tests per variant plus survivor review. Keep bespoke omissions and ordering faults involving Git or persistence. |
+| [cargo-mutants](https://mutants.rs/) (established CLI, MIT) | **Preferred for routine mutations, on demand** | Measured below. It chooses, applies, tests and restores by itself. Costs a build per mutation and the review of survivors. Omissions, order and faults involving Git, processes or storage still need custom breakages |
 | [Proptest](https://github.com/proptest-rs/proptest) (established, MIT or Apache-2.0) | Investigate after 1b | Shrinking and failure persistence could save agent time reducing long traces. Adds strategies, compilation, cases and reruns during shrinking. |
 | [proptest-state-machine](https://docs.rs/proptest-state-machine/) (younger 0.x, MIT or Apache-2.0) | Investigate after 1b | Can generate and shrink legal transitions if plain vectors produce too many invalid traces. Costs an adapter and precondition maintenance. Keep the independent model and deliberate invalid deliveries. |
 | [cargo-nextest](https://nexte.st/) (established CLI, MIT or Apache-2.0) | Retain existing implementation | Linux trial, 302 tests in 169 s, one taking 112 s. No demonstrated agent savings or new coverage from changing runners. |
 | [Insta](https://insta.rs/) (established, Apache-2.0) | Retain existing implementation | One exact `stored-v8.json` comparison with opt-in rewrite, event comparison and focused JSON assertions are cheap. Snapshot review and redactions add upkeep. Revisit if many stable report fixtures need manual diffs or formatting regressions escape. |
 
-**Small mutation trial, proposed only.** The audit workspace had no Cargo, rustc or cargo-mutants. No fresh catches, survivors, timings or usage savings were measured. Expected savings are unmeasured for all tools. In a disposable checkout with cached dependencies, list first with `cargo mutants --list -f src/policy.rs --re overrules`. Confirm the list includes only the desired changes, at most four. Narrow by the listed descriptions if needed. Run the same selection without `--list`, adding `--jobs 1 -- --test workflow`. Require a green baseline and actual tests. Stop after five minutes including builds. Compare with `arbiter_overrules_a_preference_provisionally`, `arbiter_cannot_waive_facts_requirements_or_assumptions` and `arbiter_refutes_a_plan_objection`: reversing the preference check or always accepting or rejecting should fail. For a patch, [`--in-diff`](https://mutants.rs/print.html) narrows by changed lines but can miss surrounding guards. Inspect the whole function for small changes.
+**Mutation trial, 2026-12-25.** cargo-mutants 27.1.0, macOS, in a disposable clone of `e3030e4` with warm compiler caches and one worker:
 
-Recheck plausible survivors against relevant broader tests within budget. Separate a missing assertion from a filtered-out test, equivalent behavior, irrelevant cost, build failure or timeout. Record baseline and incremental wall time, CPU, peak memory, edits avoided and actual review time or turns where known. Keep a focused regression for demonstrated gaps. No threshold.
+```sh
+cargo mutants --list --diff -f src/policy.rs --re overrules
+cargo mutants -f src/policy.rs --re overrules --all-features --jobs 1 --caught --unviable -- --test workflow
+cargo mutants -f src/policy.rs -f src/engine.rs --re 'overrules|\|= with &= in Run::apply' \
+  --all-features --jobs 1 --caught --unviable -C=--test=workflow
+```
+
+| Mutation | Result | Noticed by |
+|---|---|---|
+| `overrules` always true | Caught | `arbiter_cannot_waive_facts_requirements_or_assumptions` and four others |
+| `overrules` always false | Caught | `arbiter_overrules_a_preference_provisionally`, `arbiter_refutes_a_plan_objection` |
+| `==` → `!=` in `overrules` | Caught | `arbiter_overrules_a_preference_provisionally`, `arbiter_cannot_waive_facts_requirements_or_assumptions` |
+| `\|=` → `&=` in `Run::apply`: a refresh may forget that a real runtime took part | Caught | `whatever_real_agents_had_a_part_in_needs_approval` |
+
+Four attempted, four caught, none missed or unviable. So there is no gap to close here, but the tests that should notice the first three were named beforehand, and four mutations say nothing about the rest.
+
+| | Selection after `--` (3 mutations) | Selection with `-C` (4 mutations) |
+|---|---|---|
+| Baseline, build + test | 32.6 + 1.5 s | 22.2 + 1.4 s |
+| Each mutation, build + test | 6 to 25 + 1.5 s | 3 to 16 + 1.5 s |
+| Total, elapsed and processor | 84 s, 437 s | 69 s, 267 s |
+| Largest single process | 2.0 GB | 2.0 GB |
+
+Building is the cost, not testing. After `--`, the selection only applies to the tests, and every test file is built for each mutation. `-C=--test=workflow` applies it to the build as well. The second run also found warmer caches, so the difference is not all due to that.
+
+- **Filters.** `--re` selects a function. [`--in-diff`](https://mutants.rs/print.html) works on real changes: 147 of 1,955 mutations for `e4cda73`, of which 4 of 511 in `engine.rs` and 2 of 91 in `config.rs`. It includes the constant results of every function that was touched, but operators only on changed lines and right next to them. With only the first arm of `overrules` changed, `==` two lines below was missing. So use it for larger changes, and `--re` for the whole of a small function. The diff has to match the source exactly.
+- **What it could have done before.** The surviving scripts contain 329 different edits, and the text of 224 still exists. For 13 of them, cargo-mutants offers the identical edit, for 111 another one in the same lines (often stronger, such as an inverted condition instead of one that is always false), for 98 only a constant result of the whole function, and for 2 nothing. So up to about half of the edits were routine. In `engine.rs` it was 48 of 70, and in `executor.rs`, `supervisor.rs`, `workspace.rs` and `merge.rs`, which deal with processes and Git, 38 of 90. The rounds about rules of the engine (#2, and the second of #5) fit best, those of #6 worst.
+- **What still needs a custom breakage.** A step left out or moved, such as recording an intention before the target moves, or the order of references in one Git transaction. An error that is swallowed. The wrong commit as a parent. Weaker arguments for Git, file locks, triggers in the database, and crashes.
+- **Effort.** *Measured:* 208 messages of agents that wrote, repaired, ran or read these scripts produced 257,000 tokens, 9 % of all output until then. Many of them did other work as well, so this is an upper limit. *Estimated, not measured:* where the tool fits, it saves most of the writing and all of the repairing, perhaps a quarter to a half of a round. Choosing and judging survivors remain.
+- **Limits.** One selection of tests applies to all mutations of a call. Mutations of code that is only tested through real processes need `recovery` or `refresh`, which take minutes on macOS. Not tried: such code, Linux, and a mutation that survives.
+
+**Recommendation.** For routine mutations of our own code, use cargo-mutants before writing a script or changing the source by hand. List first, pick the few that matter, name the test file with `-C`, and work in a disposable clone. Write custom breakages only for what it cannot express. Rerun a plausible survivor against broader tests, then tell apart a missing assertion, a test that was not selected, equivalent behavior and irrelevant cost. Keep a focused regression for a real gap. It stays optional: no score, no gate, no dependency, no further step in the process. The first candidate is the code of #21, when somebody works on it anyway.
 
 **Two experiments to consider after 1b.** For a hard-to-reduce failure, generate short action lists around approval, base movement, a failed recheck, stale delivery and retry. Shrink actions, not seed numbers. Compare shortest reproductions and reduction effort against seeded replay. Require current candidate, base, policy and evidence for approval, passing required checks despite provisional findings, identical replay decisions, no duplicate completion and bounded retries and reconciliations per granted allowance. Retain real crash tests for external effects.
 
-For slow feedback, time setup, Git operations and restart per crash point before splitting tests. The recovery sweep already uses eight workers and refresh sweeps six. Check contention and preserve every point and outcome. The timing record does not identify the 112 s test by name.
+For slow feedback, time setup, Git operations and restart per crash point before splitting tests. The recovery sweep already uses eight workers and refresh sweeps six. Check contention and preserve every point and outcome. The 112 s were `conflict_that_is_killed_at_any_point_is_resolved_once`, and 96 s `refresh_that_is_killed_at_any_point_happens_once`, both in `refresh`.
 
 ## 4. Path to the first real task
 
