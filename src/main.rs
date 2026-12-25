@@ -6,7 +6,7 @@ use processfile::diagnostics;
 use processfile::engine::{Action, Event, Run, Status};
 use processfile::executor;
 use processfile::git::{self, Definition, Failure, Git};
-use processfile::model::{Digest, Stage};
+use processfile::model::{Digest, Severity, Stage};
 use processfile::runtime;
 use processfile::store::{Delivery, Error, Store};
 use processfile::supervisor;
@@ -110,6 +110,9 @@ enum DefectCommand {
         /// What is wrong
         #[arg(long)]
         message: String,
+        /// How severe it is. Without this, it is recorded as unspecified
+        #[arg(long)]
+        severity: Option<Severity>,
     },
 }
 
@@ -229,8 +232,13 @@ fn execute(command: Command) -> Result<u8, Trouble> {
             message,
         } => decide(&run, choice(action, stage, message)?, &point),
         Command::Defect {
-            command: DefectCommand::Add { run, message },
-        } => add_defect(&run, &message),
+            command:
+                DefectCommand::Add {
+                    run,
+                    message,
+                    severity,
+                },
+        } => add_defect(&run, &message, severity),
         Command::Supervise { directory } => {
             supervisor::supervise(&directory)?;
             Ok(0)
@@ -503,12 +511,12 @@ fn decide(id: &str, action: Action, point: &str) -> Result<u8, Trouble> {
     }
 }
 
-fn add_defect(run: &str, message: &str) -> Result<u8, Trouble> {
+fn add_defect(run: &str, message: &str, severity: Option<Severity>) -> Result<u8, Trouble> {
     outside_of_stages()?;
     if message.trim().is_empty() {
         return Err(Invalid("--message: say what is wrong".into()).into());
     }
-    let defect = Store::open(&home()?)?.add_defect(run, message)?;
+    let defect = Store::open(&home()?)?.add_defect(run, message, severity)?;
     println!(
         "Defect {} of run {run} is recorded, which was merged as {}. See `processfile inspect {run}`",
         defect.number, defect.merge_commit

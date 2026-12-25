@@ -22,7 +22,7 @@ The full obligation loop with every stage of §1, trusted snapshots, isolated wo
 | `processfile inspect <run>` | Attempts, evidence and its validity, findings, decisions, follow-ups, defects, events |
 | `processfile resume <run>` | Continue a run that is paused, or has no owner after a crash |
 | `processfile decide <run> <action> --for <id>` | Record a human decision (§4) and continue; also `--stage`, `--message` |
-| `processfile defect add <run> --message text` | Record a defect found after the merge |
+| `processfile defect add <run> --message text` | Record a defect found after the merge; optionally `--severity` |
 
 `status` and `inspect` accept `--json`. Exit codes: 0 completed or successful, 1 internal error, 2 usage or configuration error, 10 paused, 11 awaiting a human, 12 stopped.
 

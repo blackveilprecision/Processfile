@@ -387,8 +387,12 @@ pub fn inspect(store: &Store, home: &Path, id: &str, as_json: bool) -> Result<()
         println!("\nDefects found after the merge");
     }
     for defect in &defects {
+        let severity = match defect.severity {
+            Some(severity) => format!("{severity:?}"),
+            None => "severity unspecified".into(),
+        };
         println!(
-            "  {} {}: {}",
+            "  {} {} [{severity}]: {}",
             defect.number, defect.recorded_at, defect.message
         );
         println!("    merged by run {id} as {}", defect.merge_commit);

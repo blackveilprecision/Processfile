@@ -76,7 +76,7 @@ sh greet.sh Ada
 | `processfile inspect <run>` | Everything that is recorded: evidence, findings, decisions, defects and events |
 | `processfile resume <run>` | Continue a run that is paused, or whose process was killed |
 | `processfile decide <run> <action> --for <id>` | Answer what a run waits for |
-| `processfile defect add <run> --message <text>` | Record a defect that was found after the merge |
+| `processfile defect add <run> --message <text>` | Record a defect that was found after the merge, with `--severity` low, medium, high or critical if it is known |
 
 `status` and `inspect` print JSON with `--json`. The exit code is 0 if the command succeeded or the run completed, 1 after an internal error, 2 if the usage or the configuration is wrong, 10 if the run is paused, 11 if it waits for a person, and 12 if it was stopped.
 

@@ -677,11 +677,12 @@ fn snapshot_and_history_never_change() {
     assert!(matches!(result, Err(Error::NoSuchSnapshot(_))));
 
     sim.drive();
-    let defect = sim.store().add_defect("run", "Wrong.").unwrap();
+    let defect = sim.store().add_defect("run", "Wrong.", None).unwrap();
     assert_eq!((defect.number, &*defect.merge_commit), (1, "merge"));
     let database = database(&mut sim);
     for statement in [
         "UPDATE defects SET message = 'Fine.'",
+        "UPDATE defects SET severity = 'Low'",
         "DELETE FROM defects",
         "UPDATE snapshots SET content = '{}'",
         "DELETE FROM snapshots",
@@ -834,6 +835,42 @@ fn unknown_versions_are_refused() {
     database.pragma_update(None, "user_version", 99).unwrap();
     let result = Store::open(mirror(&mut sim).directory.path());
     assert!(matches!(result, Err(Error::Unsupported(_))));
+}
+
+#[test]
+fn defects_of_the_previous_version_have_no_severity() {
+    let mut sim = stored();
+    sim.drive();
+    let unspecified = sim.store().add_defect("run", "Wrong.", None).unwrap();
+    let database = database(&mut sim);
+    // What version 4 of the schema looked like.
+    let earlier = "ALTER TABLE defects DROP COLUMN severity; PRAGMA user_version = 4;";
+    database.execute_batch(earlier).unwrap();
+    restart(&mut sim);
+    let kept = sim.store().defects("run").unwrap();
+    assert_eq!(kept, std::slice::from_ref(&unspecified));
+    assert_eq!(kept[0].severity, None);
+
+    let every = [
+        Severity::Low,
+        Severity::Medium,
+        Severity::High,
+        Severity::Critical,
+    ];
+    for severity in every {
+        let added = sim.store().add_defect("run", "Again.", Some(severity));
+        assert_eq!(added.unwrap().severity, Some(severity));
+    }
+    let defects = sim.store().defects("run").unwrap();
+    assert_eq!(defects[0], unspecified);
+    let recorded: Vec<_> = defects.iter().filter_map(|d| d.severity).collect();
+    assert_eq!(recorded, every);
+    // Whatever is recorded about the merged software, the run itself can be repeated as before.
+    assert_eq!(sim.store().replay("run").unwrap(), sim.run);
+
+    let other = "INSERT INTO defects (run, number, merge_commit, message, severity)
+                 VALUES ('run', 9, 'merge', 'Odd.', 'Awful')";
+    assert!(database.execute(other, []).is_err());
 }
 
 #[cfg(unix)]

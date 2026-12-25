@@ -754,7 +754,19 @@ fn defect_that_is_found_after_the_merge_is_recorded_with_run_and_commit() {
     let first = add("Names with two spaces lose one.");
     assert_eq!(first.code, 0, "{}", first.text);
     assert!(first.text.contains(&merged), "{}", first.text);
-    assert_eq!(add("An empty name greets nobody.").code, 0);
+    let severe = |severity: &str| {
+        let message = "An empty name greets nobody.";
+        let severity = format!("--severity={severity}");
+        project.cli(&["defect", "add", &run, "--message", message, &severity])
+    };
+    let unknown = severe("awful");
+    assert_eq!(unknown.code, 2);
+    assert!(
+        unknown.text.contains("low, medium, high, critical"),
+        "{}",
+        unknown.text
+    );
+    assert_eq!(severe("critical").code, 0);
     assert_eq!(add(" ").code, 2);
     let nobody = project.cli(&["defect", "add", "nobody", "--message", "?"]);
     assert_eq!(nobody.code, 2, "{}", nobody.text);
@@ -780,7 +792,11 @@ fn defect_that_is_found_after_the_merge_is_recorded_with_run_and_commit() {
     }
     let text = project.cli(&["inspect", &run]).text;
     assert!(text.contains(&format!("merged by run {run} as {merged}")));
-    assert!(messages.iter().all(|m| text.contains(m)), "{text}");
+    for (severity, message) in ["severity unspecified", "Critical"].iter().zip(messages) {
+        assert!(text.contains(&format!("[{severity}]: {message}")), "{text}");
+    }
+    assert_eq!(after["defects"][0]["severity"], serde_json::Value::Null);
+    assert_eq!(after["defects"][1]["severity"], "Critical");
     // Nothing else is different, and everything can still be repeated.
     for part in ["status", "validity", "run", "events"] {
         assert_eq!(after[part], before[part]);

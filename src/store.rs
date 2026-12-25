@@ -7,7 +7,7 @@
 use crate::artifact::{self, Artifact, Body, Output};
 use crate::config::{Problem, Snapshot};
 use crate::engine::{self, End, Event, MergeFound, MergeResult, Refused, Run, StageResult};
-use crate::model::{Digest, Process};
+use crate::model::{Digest, Process, Severity};
 use crate::provenance::{self, Decision};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::de::DeserializeOwned;
@@ -23,7 +23,7 @@ const APPLICATION: i32 = 0x5072_4669;
 /// The version of the stored form of `Run`. Raise it with every change that older state cannot be read with.
 const STATE_VERSION: u32 = 7;
 /// The schema, one step per version. Steps are only ever added.
-const MIGRATIONS: [&str; 4] = [
+const MIGRATIONS: [&str; 5] = [
     include_str!("schema.sql"),
     // The Git repository that the run works for. Simulated runs have none.
     "ALTER TABLE runs ADD COLUMN repository TEXT;",
@@ -40,6 +40,8 @@ const MIGRATIONS: [&str; 4] = [
     ) STRICT;
     CREATE TRIGGER defects_keep BEFORE UPDATE ON defects BEGIN SELECT RAISE(ABORT, 'defects never change'); END;
     CREATE TRIGGER defects_stay BEFORE DELETE ON defects BEGIN SELECT RAISE(ABORT, 'defects never change'); END;",
+    // Nothing for those that were recorded without one, before or since.
+    "ALTER TABLE defects ADD COLUMN severity TEXT CHECK (severity IN ('Low', 'Medium', 'High', 'Critical'));",
 ];
 
 pub struct Store {
@@ -105,6 +107,8 @@ pub struct Defect {
     pub run: String,
     pub merge_commit: String,
     pub message: String,
+    /// Nothing if nobody said how severe it is. That is never guessed.
+    pub severity: Option<Severity>,
     pub recorded_at: String,
 }
 
@@ -499,7 +503,12 @@ impl Store {
     // Defects
 
     /// Records a defect together with the commit that brought it into the target.
-    pub fn add_defect(&mut self, run: &str, message: &str) -> Result<Defect, Error> {
+    pub fn add_defect(
+        &mut self,
+        run: &str,
+        message: &str,
+        severity: Option<Severity>,
+    ) -> Result<Defect, Error> {
         let (state, _) = read_run(&self.db, run)?;
         let merged = state.evidence().iter().find_map(|e| match &e.result {
             StageResult::Merge(MergeResult::Merged(commit)) => Some(commit),
@@ -507,9 +516,9 @@ impl Store {
         });
         let merged = merged.ok_or_else(|| Error::NotMerged(run.into()))?;
         let number = self.db.query_row(
-            "INSERT INTO defects (run, number, merge_commit, message)
-             SELECT ?1, count(*) + 1, ?2, ?3 FROM defects WHERE run = ?1 RETURNING number",
-            params![run, merged, message],
+            "INSERT INTO defects (run, number, merge_commit, message, severity)
+             SELECT ?1, count(*) + 1, ?2, ?3, ?4 FROM defects WHERE run = ?1 RETURNING number",
+            params![run, merged, message, serde_json::json!(severity).as_str()],
             |row| row.get::<_, u32>(0),
         )?;
         let mut defects = self.defects(run)?;
@@ -518,19 +527,23 @@ impl Store {
 
     pub fn defects(&self, run: &str) -> Result<Vec<Defect>, Error> {
         let mut query = self.db.prepare(
-            "SELECT number, run, merge_commit, message, recorded_at FROM defects
+            "SELECT number, run, merge_commit, message, severity, recorded_at FROM defects
              WHERE run = ?1 ORDER BY number",
         )?;
-        let defects = query.query_map([run], |row| {
-            Ok(Defect {
+        let (mut rows, mut defects) = (query.query([run])?, Vec::new());
+        while let Some(row) = rows.next()? {
+            let severity = serde_json::json!(row.get::<_, Option<String>>(4)?);
+            defects.push(Defect {
                 number: row.get(0)?,
                 run: row.get(1)?,
                 merge_commit: row.get(2)?,
                 message: row.get(3)?,
-                recorded_at: row.get(4)?,
-            })
-        })?;
-        Ok(defects.collect::<Result<_, _>>()?)
+                severity: serde_json::from_value(severity)
+                    .map_err(|e| Error::Damaged(format!("severity of a defect: {e}")))?,
+                recorded_at: row.get(5)?,
+            });
+        }
+        Ok(defects)
     }
 
     // Artifacts
