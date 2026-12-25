@@ -6,14 +6,16 @@ Run the 1a workflow with Claude Code and Codex on a real task in an existing rep
 
 **Human approval is required for every merge.** The engine enforces this for real runtimes, before the first one can run. Agents still settle disputes, and work goes on without a person wherever policy allows it.
 
+**Trusted Local** is the only execution profile: the developer's own machine, trusted repositories, and the tools, logins, caches and network that are there. It protects against accidents: lost work, runs that disturb each other, misleading results, a process that is changed by those it governs, runaway processes, disclosed secrets. Hostile repositories, several users and arbitrary untrusted work are out of scope. Every protection says who enforces it, and what it does not guarantee.
+
 ## Increments
 
 Each is reviewed separately. No product code before the review of 1b.1, except the severity of defects.
 
 | Increment | Contents |
 |---|---|
-| **1b.1** Experiments | The questions below, and the design of the isolation that follows from them |
-| **1b.2** Isolation | A boundary around agents and checks, cancellation of the whole process tree, mandatory approval. Shown with the mock |
+| **1b.1** Isolation research | a: existing tools. b: experiments without a model. c: a few real turns, once the owner has agreed to the usage. d: the design, its limits and the plan. [Results of a and b](../isolation-research.md) |
+| **1b.2** Trusted Local | The approved design: workspaces, commits by the engine, protection of what is not the agent's, the end of all processes, mandatory approval. Shown with the mock |
 | **1b.3** Adapters | Start, resume, structured output, research, usage and cost where reported, limits. An unrecognized failure pauses the run. `doctor` (CLI versions, login, capabilities). Fake CLIs that replay output |
 | **1b.4** Prompts | Prompts and evidence for the six roles, with an optional request for feedback. A reviewer accounts for each reported loss (§11), alone or in groups, as intentional, equivalently preserved, defective or uncertain. The accounts are recorded and decide nothing. `init` never overwrites a file |
 | **1b.5** Recovery | Interrupted turns continue. `resume --wait` waits for a known reset time without holding the run. `test` runs manual checks, which are no evidence. Diagnostics |
@@ -21,19 +23,19 @@ Each is reviewed separately. No product code before the review of 1b.1, except t
 
 ## Verify first
 
-Find out by experiment, and record the CLI versions:
+Find out by experiment, and record the versions:
 
-1. **Isolation.** With each CLI's permission modes, a read-only role cannot write, an implementer can write only in its worktree and still deliver a commit, and neither can change the user's checkout or the engine's state. Never use unrestricted permissions. Where this cannot be enforced, document it and use only trusted repositories in a controlled environment.
-2. Read-only roles can still run examples, and the arbiter can reproduce a problem.
+1. **Isolation.** The simplest way to keep agents and checks from changing the user's checkout, the engine's state and other runs, while ordinary builds, caches, logins and the network keep working. Never use unrestricted permissions; whether a CLI's own restrictions may be off within the engine's boundary is a [decision](../isolation-research.md#9-decisions-for-the-owner) for the owner.
+2. Reviewers and arbiters can build examples and reproduce problems without changing the candidate.
 3. Both CLIs accept our schemas, including empty optional parts, and a resumed session accepts a new one.
 4. Which research tools each CLI has, whether they can be switched off, and what they send.
-5. How a real usage limit appears.
+5. How a real usage limit appears, if one occurs.
 
 ## The real task
 
 Choose a small, useful change with some risk of regression, and write acceptance criteria before the run. An agent that did not build Processfile operates it, using only the user documentation. A person approves the merge. Then check each criterion by using the merged software.
 
-If this produces no dispute or no provisional decision, use a second task with a prepared, ambiguous finding.
+If this produces no dispute or no provisional decision, use a second task with a prepared, ambiguous finding. Record which disputes were natural and which prepared.
 
 ## Exit criteria
 

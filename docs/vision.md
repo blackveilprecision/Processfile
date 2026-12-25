@@ -46,6 +46,8 @@ We accept occasional rework in exchange for progress, but never failed validatio
 - **Learning from every run:** agents may report what slowed them down or needed checking by hand. Wrong commands, repeated help requests and recurring corrections are implicit feedback. With measurements and outcomes, this shows which judgments recur, and whether to improve the CLI, documentation, prompts, repository instructions, context, adapters or functionality. Recurring judgments become reliable tests, static checks or scripts. The system proposes changes, never edits its own trusted policy, and adds no command just because an agent guessed at it.
 - **Integrations:** issues, CI and releases, always optional.
 
+**Execution profiles.** Processfile runs work in the *Trusted Local* profile: ordinary development on the owner's machine, in trusted repositories, with the tools, logins, caches and network that are already there. It protects against accidents. Two others may follow when there is a need: *Restricted*, with tighter control of resources, integrations, credentials and network, and *Isolated*, with stronger separation for untrusted or centrally managed work.
+
 **Testing.** Unit, integration, snapshot/expect, golden, property-based, fuzz, mutation, model-based, contract and differential tests all run through one subsystem. Domain-specific acceptance criteria are never optimized away.
 
 **Experimentation.** Workflows, agents, models and prompts can be compared on the same tasks from the same revisions, with repeated trials and stated uncertainty. "No clear difference" is a valid result.
