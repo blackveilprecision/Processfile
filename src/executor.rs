@@ -771,7 +771,7 @@ impl Executor<'_> {
 
     /// What is known about the files of the candidates that were made since the last review, or about the latest one if there
     /// was a review since. A file that nobody has expected stays in the next candidates, whose implementers say nothing
-    /// about it.
+    /// about it. An answer that the engine rejected was no review.
     fn compared(&self) -> Result<Vec<Compared>, Failure> {
         let history = self.store.history(self.run.id())?;
         let mut compared = Vec::new();
@@ -779,7 +779,9 @@ impl Executor<'_> {
             let Body::Output(output) = self.store.artifact(artifact)?.body else {
                 continue;
             };
-            let reviewed = output.work.stage == Stage::Review && output.result.is_some();
+            let mut accepted = self.run.evidence().iter();
+            let reviewed = output.work.stage == Stage::Review
+                && accepted.any(|evidence| evidence.attempt == output.work.attempt);
             if reviewed && !compared.is_empty() {
                 break;
             }
@@ -1029,7 +1031,10 @@ impl Executor<'_> {
                     }
                 }
             };
-            write_whole(&record, &judged)?;
+            // Without a boundary there may be no place for it. Nothing was launched then, so nothing can be repeated.
+            if place.exists() {
+                write_whole(&record, &judged)?;
+            }
             fault::point("check-judged");
             // What a check left behind must not help the next one to pass. Only a check that passed and changed no file
             // may leave something: ordinary build output, which Git ignores.

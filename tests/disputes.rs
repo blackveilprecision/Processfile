@@ -879,30 +879,47 @@ fn whoever_examines_a_candidate_may_change_files_and_the_candidate_never_changes
     assert!(!project.path("proof.txt").exists());
 }
 
+/// An unexpected file.
+const DEBUG: &str = "messages/debug.txt";
+
+/// Writes these files, and mentions only the greeting.
+fn careless(files: &[(&str, &str)]) -> Value {
+    let mut work = write(files);
+    work.push(json!({ "return": { "summary": "Done.", "files": [GREETING] } }));
+    Value::Array(work)
+}
+
+/// A reviewer who also keeps what it was told about the files.
+fn examine(answer: Value, n: u32) -> Value {
+    let tell = format!("cp \"$PROCESSFILE_FILES\" \"$PROCESSFILE_HOME/../told-{n}\"");
+    let mut turn = vec![json!({ "run": tell })];
+    turn.extend(answer.as_array().unwrap().clone());
+    Value::Array(turn)
+}
+
+/// The attempts it was told about, and their unexpected files.
+fn told(project: &Project, n: u32) -> Vec<(u64, Value)> {
+    let told: Value = serde_json::from_str(&project.read(&format!("../told-{n}"))).unwrap();
+    let told = told.as_array().unwrap().iter();
+    let one = |one: &Value| {
+        let attempt = one["attempt"].as_u64().unwrap();
+        (attempt, one["files"]["unexpected"].clone())
+    };
+    told.map(one).collect()
+}
+
 /// A file that nobody has expected is still there when a later implementer, who does not know about it, repairs something
 /// else. The reviewer sees only the last candidate.
 #[test]
 fn unexpected_file_of_an_earlier_attempt_is_shown_to_the_next_reviewer() {
-    let debug = "messages/debug.txt";
-    let work = |files: &[(&str, &str)]| {
-        let mut work = write(files);
-        work.push(json!({ "return": { "summary": "Done.", "files": [GREETING] } }));
-        Value::Array(work)
-    };
-    let examine = |answer: Value, n: u32| {
-        let tell = format!("cp \"$PROCESSFILE_FILES\" \"$PROCESSFILE_HOME/../told-{n}\"");
-        let mut turn = vec![json!({ "run": tell })];
-        turn.extend(answer.as_array().unwrap().clone());
-        Value::Array(turn)
-    };
     let raised = review(json!([finding("It is rude", Value::Null)]), json!({}));
     let script = Script::new()
         .then(
             "implement",
             &[
-                work(&[(GREETING, BAD), (debug, "x\n")]),
-                work(&[(GREETING, "Hello, fool\n")]),
-                work(&[(GREETING, GOOD)]),
+                careless(&[(GREETING, BAD), (DEBUG, "x\n")]),
+                careless(&[(GREETING, "Hello, fool\n")]),
+                careless(&[(GREETING, GOOD)]),
             ],
         )
         // One that is not complete is no review.
@@ -920,20 +937,36 @@ fn unexpected_file_of_an_earlier_attempt_is_shown_to_the_next_reviewer() {
     let expected = "Plan CheckPlan Implement Test Implement Test Review! Review Challenge \
                     Implement Test Review PreMerge Merge";
     assert_stages(&project, &run, expected);
-    let told = |n: u32| -> Vec<(u64, Value)> {
-        let told: Value = serde_json::from_str(&project.read(&format!("../told-{n}"))).unwrap();
-        let told = told.as_array().unwrap().iter();
-        told.map(|one| {
-            (
-                one["attempt"].as_u64().unwrap(),
-                one["files"]["unexpected"].clone(),
-            )
-        })
-        .collect()
-    };
-    assert_eq!(told(1), [(3, json!([debug])), (5, json!([]))]);
+    assert_eq!(told(&project, 1), [(3, json!([DEBUG])), (5, json!([]))]);
     // What an earlier review has seen is not shown again.
-    assert_eq!(told(2), [(10, json!([]))]);
+    assert_eq!(told(&project, 2), [(10, json!([]))]);
+}
+
+/// An answer in the right form that the engine rejects, because it leaves something open, is no review either.
+#[test]
+fn unexpected_file_is_shown_again_after_reviews_that_were_rejected() {
+    let test = "tests/added.sh";
+    let sound = assess(json!([]), json!({ test: "Sound" }), json!({}));
+    let script = Script::new()
+        .then(
+            "implement",
+            &[
+                careless(&[(GREETING, GOOD), (DEBUG, "x\n"), (test, "sh greet.sh\n")]),
+                careless(&[(GREETING, "Hello, you\n")]),
+            ],
+        )
+        .then("review", &[pass(), pass(), pass(), examine(sound, 1)]);
+    let project = script.project();
+    let run = project.run(10);
+    assert!(failures(&project, &run).contains("was not assessed"));
+    project.decide_with(&run, &["fix", "--message", "Greet me"], 11);
+    let expected = "Plan CheckPlan Implement Test Review! Review! Review! Implement Test Review \
+                    PreMerge";
+    assert_stages(&project, &run, expected);
+    assert_eq!(
+        told(&project, 1),
+        [(3, json!([DEBUG, test])), (8, json!([]))]
+    );
 }
 
 // Arbitration and people

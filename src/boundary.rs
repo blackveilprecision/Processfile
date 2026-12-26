@@ -18,14 +18,14 @@ use std::process::{Command, Stdio};
 /// What the user has set for this machine, in the state directory. That is hidden from agents and checks, wherever it is.
 pub const SETTINGS: &str = "settings.yaml";
 
-/// Caches and packages of common tools, below the home directory.
-const TOOLS: [&str; 33] = [
+/// Caches and packages of common tools, below the home directory. The toolchains of Rust are not among them: `rustup` would
+/// change or remove those that the user builds with, and building only reads them.
+const TOOLS: [&str; 32] = [
     ".cache",
     "Library/Caches",
     "Library/Developer",
     "Library/pnpm",
     ".cargo",
-    ".rustup",
     ".npm",
     ".bun",
     ".deno",
@@ -147,22 +147,12 @@ const CLIS: [Cli; 2] = [
     },
 ];
 
-/// A variable with such a word in its name is not passed on.
-const SECRETS: [&str; 13] = [
-    "KEY",
-    "KEYS",
-    "APIKEY",
-    "TOKEN",
-    "TOKENS",
-    "PAT",
-    "SECRET",
-    "SECRETS",
-    "PASSWORD",
-    "PASSWD",
-    "PASSPHRASE",
-    "CREDENTIAL",
-    "CREDENTIALS",
-];
+/// A variable with such a name is not passed on.
+const SECRET_NAME: &str = "(?i)(^|_)(KEYS?|PAT|PASSWD|PASSPHRASE|CREDENTIALS?|SECRETS|TOKENS)(_|$)\
+                           |(PASSWORD|TOKEN|SECRET|APIKEY|ACCESSKEY)(_|$)|_(PASS|PWD|AUTH)$";
+
+/// Nor is one with a login in an address. A name alone is one only for HTTP, where it can be a token.
+const LOGIN_IN_ADDRESS: &str = r"://[^/@\s:]*:[^/@\s]+@|(?i:https?)://[^/@\s]+@";
 
 /// These would have a build put its output somewhere else than into the workspace. There, a check could find what was built
 /// from something else, and two runs would share it.
@@ -322,19 +312,28 @@ impl Rules {
             hidden.extend(below(&SHELL));
         }
         for cli in CLIS {
-            let directory = variable(cli.variable).map(PathBuf::from);
-            let directory = directory.unwrap_or_else(|| home.join(cli.directory));
+            let usual = home.join(cli.directory);
+            let moved = variable(cli.variable).map(PathBuf::from);
+            let directory = moved.unwrap_or_else(|| usual.clone());
             if stage.agent == Some(cli.kind) {
                 fixed.extend(cli.settings.iter().map(|name| directory.join(name)));
                 tools.push(directory);
                 files.extend(cli.file.map(|name| real(&home.join(name))));
             } else {
-                hidden.push(directory.join(cli.login));
+                // An earlier login may still be in the usual place.
+                hidden.extend([usual, directory].map(|place| place.join(cli.login)));
             }
         }
         // No program that the user calls is replaced.
         let path = variable("PATH").map_or("", String::as_str);
-        fixed.extend(std::env::split_paths(path).filter(|path| path.is_absolute()));
+        for path in std::env::split_paths(path).filter(|path| path.is_absolute()) {
+            // Some tools keep programs and packages in one directory, which has to stay writable as a whole.
+            if tools.iter().any(|tool| real(tool) == real(&path)) {
+                let entries = fs::read_dir(&path).into_iter().flatten().flatten();
+                fixed.extend(entries.map(|e| e.path()).filter(|path| path.is_file()));
+            }
+            fixed.push(path);
+        }
         // A link and what it leads to are both protected.
         let mut fixed: BTreeSet<_> = fixed
             .iter()
@@ -484,11 +483,18 @@ impl Rules {
                 view(path, hidden);
             }
         }
-        for entry in fs::read_dir(&self.ssh).into_iter().flatten().flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let public = name.starts_with("known_hosts") || name.ends_with(".pub");
-            if entry.path().is_file() && !public && name != "config" {
-                view(&real(&entry.path()), View::Nothing);
+        // The socket of an SSH agent, which can be here as well, shows no key.
+        let mut places = vec![self.ssh.clone()];
+        while let Some(place) = places.pop() {
+            for entry in fs::read_dir(place).into_iter().flatten().flatten() {
+                let (path, name) = (entry.path(), entry.file_name());
+                let name = name.to_string_lossy();
+                let public = name.starts_with("known_hosts") || name.ends_with(".pub");
+                if path.is_file() && !public && name != "config" {
+                    view(&real(&path), View::Nothing);
+                } else if path.is_dir() && !path.is_symlink() && name != "config.d" {
+                    places.push(path);
+                }
             }
         }
         for (paths, kind) in [(&self.readable, View::Shown), (&self.writable, View::Own)] {
@@ -558,40 +564,47 @@ fn environment(
     home: &Path,
 ) -> Result<(BTreeSet<String>, Variables), String> {
     let pattern = |pattern| Regex::new(pattern).map_err(|e| e.to_string());
-    let login_in_address = pattern(r"://[^/@\s:]+:[^/@\s]+@")?;
+    let (secret, login_in_address) = (pattern(SECRET_NAME)?, pattern(LOGIN_IN_ADDRESS)?);
     let own = CLIS.iter().find(|cli| Some(cli.kind) == stage.agent);
     let own = own.and_then(|cli| cli.login_variable);
-    let is_secret = |name: &str, value: &str| {
-        let name = name.to_ascii_uppercase();
-        name.split('_').any(|word| SECRETS.contains(&word)) || login_in_address.is_match(value)
-    };
+    let is_secret =
+        |name: &str, value: &str| secret.is_match(name) || login_in_address.is_match(value);
     let withheld = variables.iter().filter(|(name, value)| {
         let name = name.as_str();
         OUTPUT_DIRECTORIES.contains(&name) || own != Some(name) && is_secret(name, value)
     });
     let withheld = withheld.map(|(name, _)| name.clone()).collect();
 
-    // Cargo's configuration can move the output as well. That of the repository may, because it means the workspace.
-    let setting = pattern(r#"(?m)^[^#\n]*\b(target|build)-dir"?\s*="#)?;
+    // Cargo's configuration can move the output as well. That of the repository may, but only within the workspace.
+    let setting = pattern(r#"(?m)^[^#\n]*\b(target|build)-dir["']?\s*=\s*["']*([^"'\n]*)"#)?;
+    let leaves = |value: &str| {
+        value.starts_with(['/', '{']) && !value.starts_with("{workspace-root}")
+            || value.split('/').any(|part| part == "..")
+    };
     let cargo = variables.get("CARGO_HOME").map(PathBuf::from);
-    let mut places = vec![cargo.unwrap_or_else(|| home.join(".cargo"))];
-    let above = stage.workspace.ancestors().skip(1);
-    places.extend(above.map(|above| above.join(".cargo")));
+    let cargo = cargo.unwrap_or_else(|| home.join(".cargo"));
+    let above = stage
+        .workspace
+        .ancestors()
+        .map(|above| above.join(".cargo"));
     let mut environment = Variables::new();
-    for file in places
-        .iter()
-        .flat_map(|place| ["config.toml", "config"].map(|name| place.join(name)))
-    {
-        let content = fs::read_to_string(file).unwrap_or_default();
-        for setting in setting.captures_iter(&content) {
-            let (name, value) = match &setting[1] {
-                "target" => {
-                    let target = stage.workspace.join("target");
-                    ("CARGO_TARGET_DIR", target.to_string_lossy().into_owned())
+    for place in above.chain([cargo]) {
+        let own = place.parent() == Some(stage.workspace);
+        for file in ["config.toml", "config"].map(|name| place.join(name)) {
+            let content = fs::read_to_string(file).unwrap_or_default();
+            for setting in setting.captures_iter(&content) {
+                if own && !leaves(&setting[2]) {
+                    continue;
                 }
-                _ => ("CARGO_BUILD_BUILD_DIR", "{workspace-root}/target".into()),
-            };
-            environment.insert(name.into(), value);
+                let (name, value) = match &setting[1] {
+                    "target" => {
+                        let target = stage.workspace.join("target");
+                        ("CARGO_TARGET_DIR", target.to_string_lossy().into_owned())
+                    }
+                    _ => ("CARGO_BUILD_BUILD_DIR", "{workspace-root}/target".into()),
+                };
+                environment.insert(name.into(), value);
+            }
         }
     }
     Ok((withheld, environment))

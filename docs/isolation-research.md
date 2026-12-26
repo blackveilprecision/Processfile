@@ -287,6 +287,9 @@ A failed Git command, or a nested repository outside of ignored output, makes th
 - Seatbelt is deprecated, and `sandbox_check` is not a public interface. There are unconfirmed reports about strict rules on macOS 27, which we did not test.
 - Checks that start containers do not work on Linux within the boundary.
 - On Linux, a protected setting can be created if it does not exist yet, and one that is a symbolic link can be replaced (§4).
+- On Linux, a covered file that another program replaces from outside while a command runs is no longer covered for that command **[E]**. Directories, so checkouts and state, are not affected.
+- Toolchains of `rustup` can be read but not changed. A project that needs another one has to be prepared by the user, or `~/.rustup` added on the machine.
+- Programs on the `PATH` are protected, but not everything that they load. If one is a link into a directory of packages, what it leads to can still be changed there.
 - On macOS, a process that leaves its parent and its group between two looks, 0.2 s apart, is not ended. It stays confined.
 - Caches are shared. One that is keyed wrongly can still mislead a check. Conan documents that its cache is not safe for concurrent use.
 - In a repository with filters, an agent's own Git would show changes that are none. This is a further reason to refuse them.

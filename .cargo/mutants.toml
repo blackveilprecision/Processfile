@@ -1,0 +1,6 @@
+# For `cargo mutants`, which is optional: docs/milestones/1b-scope.md, "Testing Processfile itself".
+
+# The tests of recovery need the points at which the program ends like in a crash.
+all_features = true
+# Git ignores what is there.
+output = "target"

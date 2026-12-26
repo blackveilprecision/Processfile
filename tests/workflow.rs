@@ -53,16 +53,25 @@ fn unclassified_path_needs_approval() {
 /// replaced it by one that plays a script: it took part.
 #[test]
 fn whatever_real_agents_had_a_part_in_needs_approval() {
-    let mut real = process("base");
+    let mock = process("base");
+    let mut real = mock.clone();
     real.real_runtime = true;
-    for (process, refreshed) in [(real.clone(), false), (real, true)] {
+    let becomes_real = || Refreshing::Merges(|process| process.real_runtime = true);
+    let stays = || Refreshing::Merges(|_| {});
+    // What the run begins with, what successive bases bring, and whether the last one has a real runtime.
+    let cases = [
+        (real.clone(), vec![], true),
+        (real, vec![stays()], false),
+        (mock.clone(), vec![becomes_real()], true),
+        (mock, vec![becomes_real(), stays()], false),
+    ];
+    for (process, refreshes, at_last) in cases {
         let mut sim = Sim::with(process);
         sim.then(Plan, End::Incomplete("exit code 1".into()));
-        if refreshed {
-            sim.moves.push_back(true);
-        }
+        sim.moves.extend(refreshes.iter().map(|_| true));
+        sim.refreshes.extend(refreshes);
         sim.drive();
-        assert_eq!(sim.run.process().real_runtime, !refreshed);
+        assert_eq!(sim.run.process().real_runtime, at_last);
         let reasons = BTreeSet::from([ApprovalReason::RealRuntime]);
         assert_eq!(sim.wait(), &Wait::Approval(reasons));
         assert!(!sim.trace.contains(&Merge));

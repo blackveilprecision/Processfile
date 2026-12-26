@@ -852,18 +852,25 @@ mod tests {
 
     #[test]
     fn only_processes_that_can_be_shown_to_belong_to_a_lost_execution_are_stopped() {
-        let sleep = || {
+        let sleep = |seconds: &str| {
             let mut process = Command::new("sleep");
-            process.arg("30").process_group(0).spawn().unwrap()
+            process.arg(seconds).process_group(0).spawn().unwrap()
         };
         let boot = super::boot();
-        assert!(boot.is_some(), "the computer has no identity");
+        // Both systems give every start a UUID.
+        let identity = boot.as_ref().is_some_and(|id| id.len() == 36);
+        assert!(
+            identity,
+            "the start of the computer has no identity: {boot:?}"
+        );
         let earlier = || Some("earlier".to_string());
         for (started, boot, ignore, expected) in [
             // The very process that was launched.
             (None, boot.clone(), false, "were left running"),
             // It is the same, but nobody can tell.
             (None, None, false, "still has processes"),
+            // Nor can anybody tell here, but it ends soon.
+            (None, None, false, "waited for the last process"),
             // Another one, although it may be seconds old or have been started at almost the same time.
             (earlier(), boot.clone(), false, "still has processes"),
             (earlier(), None, false, "still has processes"),
@@ -872,7 +879,8 @@ mod tests {
         ] {
             let directory = tempfile::tempdir().unwrap();
             let place = directory.path();
-            let mut process = sleep();
+            let ends = expected.starts_with("waited");
+            let mut process = sleep(if ends { "1" } else { "30" });
             let group = process.id();
             let started = started.or_else(|| super::started(group).unwrap());
             let launched = Launched {
@@ -894,7 +902,7 @@ mod tests {
             assert!(text.contains(expected), "{text}");
             assert_eq!(
                 process.try_wait().unwrap().is_some(),
-                expected == "were left running",
+                ends || expected == "were left running",
                 "{text}"
             );
             if let Ok(Outcome::Ran(execution)) = &outcome {
@@ -907,6 +915,29 @@ mod tests {
             }
             let _ = process.kill();
             process.wait().unwrap();
+        }
+    }
+
+    #[test]
+    fn what_cannot_be_read_is_not_taken_for_missing() {
+        let directory = tempfile::tempdir().unwrap();
+        let place = directory.path();
+        let exit = Exit::Ended {
+            code: Some(0),
+            ending: Ending::Exited,
+            milliseconds: 1,
+            stdout: Captured::default(),
+            stderr: Captured::default(),
+        };
+        write_whole(&place.join("exit.json"), &exit).unwrap();
+        let collect = || run(place, &request(place), &wanted, None, &mut Vec::new());
+        assert!(matches!(collect(), Ok(Outcome::Ran(_))));
+        // The log leads to itself. Then so does the record of what may still run.
+        for name in ["stdout", "child"] {
+            std::os::unix::fs::symlink(name, place.join(name)).unwrap();
+            assert!(collect().is_err(), "{name}");
+            fs::remove_file(place.join(name)).unwrap();
+            let _ = fs::remove_file(place.join("exit.json"));
         }
     }
 

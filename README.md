@@ -82,7 +82,7 @@ sh greet.sh Ada
 
 Runs are kept in `~/.local/state/processfile`, or in `PROCESSFILE_HOME`, and never in your repository.
 
-Agents and checks run within rules of the operating system. They can write in their own copy of the repository, in temporary directories, and in the caches of common tools, but not in your checkout or your settings. Known places of keys are hidden, and variables that look like secrets are not passed on. This prevents accidents. It is no protection against hostile code: the network is open, and [some gaps](docs/architecture.md#12-persistence-and-recovery) are known. If the rules cannot be set up, nothing starts.
+Agents and checks run within rules of the operating system. They can write in their own copy of the repository, in temporary directories, and in the caches of common tools, but not in your checkout or in settings that exist. Known places of keys are hidden, and variables that look like secrets are not passed on. This prevents accidents. It is no protection against hostile code: the network is open, and [some gaps](docs/architecture.md#12-persistence-and-recovery) are known. If the rules cannot be set up, nothing starts.
 
 If a tool has to write elsewhere, add the place to `settings.yaml` in the directory of the runs:
 
