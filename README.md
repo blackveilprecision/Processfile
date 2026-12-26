@@ -2,7 +2,7 @@
 
 **Development Process as Code.** A project describes in `Processfile.yaml` how changes are planned, implemented, checked, reviewed and merged. Processfile takes a task through that process: agents do the work, the project's own commands check it, and a deterministic engine decides what comes next. It says why, and nothing is merged that was not examined.
 
-**Status:** Milestone 1b, in progress. The whole process works, from a task to a local merge, with Claude Code and Codex or with a *mock* that plays a script. It has not worked on a real project yet. The [roadmap](https://github.com/blackveilprecision/Processfile/issues/1) shows the progress.
+**Status:** Milestone 1b, in progress. The whole process works, from a task to a local merge, with Claude Code and Codex or with a *mock* that plays a script. With real agents it has made one useful change so far, its own command `report`. The [roadmap](https://github.com/blackveilprecision/Processfile/issues/1) shows the progress.
 
 ## Try it
 
