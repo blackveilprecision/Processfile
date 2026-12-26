@@ -1,0 +1,29 @@
+# How Processfile develops itself, for now on Linux only: macOS allows no boundary within another, which the tests need.
+# Each result is checked by the other CLI. A person approves every merge.
+version: 1
+target: main
+
+runtimes:
+  claude: { type: claude-code, model: claude-sonnet-5-6 }
+  codex:  { type: codex, model: gpt-6.3-astra }
+
+roles:
+  planner:      { runtime: claude, prompt: examples/prompts/plan.md, timeout: 45m }
+  plan_checker: { runtime: codex,  prompt: examples/prompts/check-plan.md, timeout: 45m }
+  implementer:  { runtime: codex,  prompt: examples/prompts/implement.md, timeout: 2h }
+  reviewer:     { runtime: claude, prompt: examples/prompts/review.md, timeout: 1h }
+  challenger:   { runtime: codex,  prompt: examples/prompts/challenge.md, timeout: 45m }
+  arbiter:      { runtime: claude, prompt: examples/prompts/arbitrate.md, timeout: 45m }
+
+checks:
+  all:
+    command: sh scripts/check.sh
+    run_on: [post_implementation]
+    required: true
+    timeout: 45m
+    trusted_files: [scripts/check.sh, scripts/word-budget.sh]
+    shared_files: [Cargo.toml, Cargo.lock]
+
+tests:
+  paths: ["tests/**"]
+  content: ['#\[(test|ignore)']

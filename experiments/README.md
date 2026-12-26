@@ -14,6 +14,8 @@ What the [design of the isolation](../docs/isolation-research.md) rests on. This
 | `cache.py` | Two builds that share the service of a compiler cache |
 | `builds.sh` | Builds in four ecosystems |
 | `history.sh` | What workspaces cost in a repository with a long history. With `small` as the repository, whether a history in several packs arrives complete, and nothing of another run |
+| `allowance.sh` | A temporary allowance of launches for real agents, enforced by wrappers around both CLIs. For the first real task |
+| `allowance_test.py` | That nothing starts beyond it, with fake CLIs only |
 | `turns.py` | **Real turns, which use a subscription.** It starts nothing beyond the allowance given to it |
 
 Each takes a new directory for its files as the first argument, such as `python3 experiments/clis.py ~/.cache/experiments/clis`. Most of them empty it first, so name one that holds nothing else.
