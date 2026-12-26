@@ -68,7 +68,12 @@ fn launched(project: &Project, run: &str, place: &str) -> (u64, u64) {
 fn signal(target: &str) {
     let mut kill = Command::new("sh");
     let kill = kill.args(["-c", "kill -s KILL -- $0", target]);
-    assert!(kill.status().unwrap().success());
+    // On Linux, the kernel ends a group as soon as its supervisor was killed, which may be before this.
+    let gone = || {
+        let group = target.strip_prefix('-').and_then(|g| g.parse().ok());
+        group.is_some_and(|group| !exists(group))
+    };
+    assert!(kill.status().unwrap().success() || gone(), "{target}");
 }
 
 fn exists(group: u64) -> bool {
