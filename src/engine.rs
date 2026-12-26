@@ -2126,14 +2126,7 @@ impl Run {
     }
 
     fn checks(&self, stage: Stage) -> impl Iterator<Item = (&String, &Check)> {
-        let trigger = match stage {
-            Stage::PreMerge => Trigger::PreMerge,
-            _ => Trigger::PostImplementation,
-        };
-        self.process
-            .checks
-            .iter()
-            .filter(move |(_, check)| check.run_on.contains(&trigger))
+        checks_of(&self.process, stage)
     }
 
     /// The last review, if the next one may be limited to what changed since. A new plan, a new base or a person's
@@ -2304,4 +2297,16 @@ struct Incomplete(String);
 fn again(finding: &Finding) -> Vec<Reference> {
     let said = Reference::Text(format!("raised again: {}", finding.summary));
     [said].into_iter().chain(finding.evidence.clone()).collect()
+}
+
+/// The checks triggered by a stage under this process definition.
+pub fn checks_of(process: &Process, stage: Stage) -> impl Iterator<Item = (&String, &Check)> {
+    let trigger = match stage {
+        Stage::PreMerge => Trigger::PreMerge,
+        _ => Trigger::PostImplementation,
+    };
+    process
+        .checks
+        .iter()
+        .filter(move |(_, check)| check.run_on.contains(&trigger))
 }

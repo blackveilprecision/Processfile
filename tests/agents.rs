@@ -401,6 +401,17 @@ fn all_roles_take_part_in_one_run_from_plan_to_merge() {
         text.contains("1206 tokens in (1000 cached), 52 out, estimated at $0.0125"),
         "{text}"
     );
+    let report = project.cli(&["report", &run]).text;
+    for expected in [
+        "plan: input tokens 1206 (of which cached 1000), output tokens 52, estimated cost $0.0125",
+        "check_plan: input tokens 900 (of which cached 700), output tokens 40, estimated cost unknown",
+        "Total: input tokens 7524 (of which cached 6100), output tokens 328, estimated cost $0.0500 (partial:",
+        "attempt 2 (check_plan, not reported)",
+        "attempt 4 (implement, not reported)",
+        "attempt 7 (challenge, not reported)",
+    ] {
+        assert!(report.contains(expected), "{report}");
+    }
 }
 
 fn failed(kind: &str, reason: &str) -> Vec<Value> {

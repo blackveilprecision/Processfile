@@ -1254,7 +1254,8 @@ fn check_status(execution: &Execution) -> CheckStatus {
     }
 }
 
-fn summary(end: &End) -> String {
+/// A short description of the recorded end of an attempt.
+pub fn summary(end: &End) -> String {
     match end {
         End::Completed(result) => match result {
             StageResult::Test(checks) | StageResult::PreMerge(checks) => {

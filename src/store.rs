@@ -79,6 +79,9 @@ pub struct Applied {
     pub repeated: bool,
 }
 
+/// An event with its recording time in milliseconds since the Unix epoch.
+pub type Timed = (Recorded, i64);
+
 /// An entry of a run's history.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Recorded {
@@ -454,6 +457,24 @@ impl Store {
             return Err(Error::NoSuchRun(run.into()));
         }
         Ok(history)
+    }
+
+    /// Read the state and event times from one snapshot, even during a run.
+    pub fn timed_history(&self, run: &str) -> Result<(Run, Vec<Timed>), Error> {
+        let _snapshot = self.db.unchecked_transaction()?;
+        let state = self.load(run)?;
+        let history = self.history(run)?;
+        let mut query = self.db.prepare(
+            "SELECT CAST(round(unixepoch(recorded_at,'subsec') * 1000) AS INTEGER)
+             FROM events WHERE run = ?1 ORDER BY sequence",
+        )?;
+        let times = query.query_map([run], |row| row.get(0))?;
+        let timed = history
+            .into_iter()
+            .zip(times)
+            .map(|(event, time)| Ok((event, time?)))
+            .collect::<Result<_, Error>>()?;
+        Ok((state, timed))
     }
 
     fn decisions(&self, run: &str, sequence: u32) -> Result<Vec<Decision>, Error> {

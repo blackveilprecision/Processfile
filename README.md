@@ -93,10 +93,13 @@ For a project of your own, start with this [Processfile.yaml](examples/rust-proj
 | `processfile validate` | Check the process definition on the target branch, or with `--worktree` the files on disk |
 | `processfile run --input <file>` | Start a run, and work on it until it completes, pauses or needs a person |
 | `processfile status [run]` | Where runs stand, why, and what is possible now |
+| `processfile report <run>` | What one run achieved and took, including time, waiting, attempts, findings, decisions and usage. It only reads. |
 | `processfile inspect <run>` | Everything that is recorded: evidence, findings, decisions, defects and events |
 | `processfile resume <run>` | Continue a run that is paused, or whose process was killed |
 | `processfile decide <run> <action> --for <id>` | Answer what a run waits for |
 | `processfile defect add <run> --message <text>` | Record a defect that was found after the merge, with `--severity` low, medium, high or critical if it is known |
+
+`report` marks unfinished durations as incomplete and unreported usage as unknown. Costs are runtime estimates, not charges.
 
 `status` and `inspect` print JSON with `--json`. The exit code is 0 if the command succeeded or the run completed, 1 after an internal error, 2 if the usage or the configuration is wrong, 10 if the run is paused, 11 if it waits for a person, and 12 if it was stopped.
 
