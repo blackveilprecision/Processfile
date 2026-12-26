@@ -6,6 +6,8 @@
 
 use crate::artifact::{Agent, Body, Ending, Execution, Files, Output, Timings};
 use crate::boundary::{self, Boundary};
+use crate::briefing::{self, Briefing};
+use crate::cli;
 use crate::config::{Config, Role, RunOn, RuntimeKind, Snapshot};
 use crate::engine::{
     AttemptState, Cause, End, Event, MergeFound, MergeResult, Next, Refresh, Run, StageResult,
@@ -16,7 +18,7 @@ use crate::fault;
 use crate::git::{self, Definition, Failure, Git, branch};
 use crate::merge;
 use crate::model::{CheckStatus, Digest, Process, Stage};
-use crate::runtime;
+use crate::runtime::{self, Failed};
 use crate::store::{self, Delivery, Entry, Store};
 use crate::supervisor::{self, Occupied, Outcome, Progress, Standing, write_whole};
 use crate::workspace::{self, Claim, Combined, Workspace, clone_directory};
@@ -50,6 +52,10 @@ const RESOLVED: &str = "resolution.json";
 const COMPARED: &str = "files.json";
 /// The only directory besides the workspace in which an agent finds a place for its answer.
 const RETURNED: &str = "returned";
+/// What the mock does.
+const SCRIPT: &str = "script.yaml";
+/// What the CLI said about its version before the turn.
+const CLI_VERSION: &str = "cli-version";
 
 /// What a reviewer learns about the files of one candidate.
 #[derive(Debug, Serialize)]
@@ -240,12 +246,6 @@ fn workspace(home: &Path, user: &Git, run: &str, base: &str) -> Workspace {
 /// The process that a definition of the target stands for, or why a run cannot use it.
 pub fn usable(user: &Git, definition: &Definition) -> Result<Process, String> {
     let base = definition.base.as_ref().ok_or("no base")?;
-    for (name, runtime) in &definition.config.runtimes {
-        if !runtime::is_available(runtime.kind) {
-            let message = "real agents follow in milestone 1b. Only the type `mock` can run so far";
-            return Err(format!("runtimes.{name}: {message}"));
-        }
-    }
     workspace::check_supported(user, base).map_err(|e| e.to_string())?;
     let environment = Digest::of(&(std::env::consts::OS, std::env::consts::ARCH));
     let process = definition.snapshot.process(base, environment);
@@ -256,6 +256,27 @@ pub fn usable(user: &Git, definition: &Definition) -> Result<Process, String> {
 pub fn confinable(user: &Git, home: &Path) -> Result<(), String> {
     let place = tempfile::tempdir().map_err(|e| e.to_string())?;
     boundary(user, home, place.path(), place.path(), None)?.try_out()
+}
+
+/// Whether the CLI of every role can be started, with a login that is not paid for by use. No model is asked.
+pub fn startable(user: &Git, home: &Path, config: &Config) -> Result<(), String> {
+    let place = tempfile::tempdir().map_err(|e| e.to_string())?;
+    // On Linux, what is writable within the boundary has to exist.
+    fs::create_dir(place.path().join(RETURNED)).map_err(|e| e.to_string())?;
+    let runtimes = config.runtimes.iter();
+    let used =
+        runtimes.filter(|(name, _)| config.roles.all().iter().any(|(_, r)| r.runtime == **name));
+    let mut examined = Vec::new();
+    for (name, runtime) in used {
+        let kind = runtime.kind;
+        if kind == RuntimeKind::Mock || examined.contains(&kind) {
+            continue;
+        }
+        let boundary = boundary(user, home, place.path(), place.path(), Some(kind))?;
+        cli::examine(kind, &boundary).map_err(|reason| format!("runtimes.{name}: {reason}"))?;
+        examined.push(kind);
+    }
+    Ok(())
 }
 
 /// The boundary for a command in this workspace. An agent can read the directory of its attempt, but only write its answer.
@@ -447,6 +468,9 @@ impl Executor<'_> {
             Ok(process) => process,
             Err(reason) => return Ok(Prepared::Unusable(reason)),
         };
+        if let Err(reason) = startable(&self.user, self.home, &definition.config) {
+            return Ok(Prepared::Unusable(reason));
+        }
         let base = &process.base;
         report(&format!("`{target}` has moved to {base}: refreshing ..."));
         self.store.save_snapshot(&definition.snapshot)?;
@@ -803,65 +827,140 @@ impl Executor<'_> {
         output: &mut Output,
     ) -> Result<Result<runtime::Answer, End>, Failure> {
         let (name, role) = self.role(work.stage);
-        let kind = &self.config.runtimes[&role.runtime];
-        let place = directory.join(name);
-        let script = directory.join("script.yaml");
-        let returned = directory.join(RETURNED).join("output.json");
-        if !place.exists() {
-            fs::create_dir_all(directory.join(RETURNED))?;
-            let content = runtime::mock_script(&self.snapshot, kind.script.as_deref());
-            fs::write(&script, content)?;
-        }
-        let turn = self.turn(work.stage)?;
+        let definition = &self.config.runtimes[&role.runtime];
+        let kind = definition.kind;
         let workspace = match work.stage {
             Stage::Implement => &self.workspace.work,
             _ => &self.workspace.check,
         };
+        if !directory.join(name).exists() {
+            if let Err(e) = self.instruct(work, directory) {
+                return Ok(Err(End::FailedToStart(e.to_string())));
+            }
+            // The login can have changed since the run was started, and the CLI as well.
+            if kind != RuntimeKind::Mock {
+                let boundary = boundary(&self.user, self.home, workspace, directory, Some(kind));
+                match boundary.and_then(|boundary| cli::examine(kind, &boundary)) {
+                    Ok(version) => fs::write(directory.join(CLI_VERSION), version)?,
+                    Err(reason) => return Ok(Err(End::Blocked(reason))),
+                }
+            }
+        }
+        let output_file = match kind {
+            RuntimeKind::Mock => "output.json",
+            _ => "events.jsonl",
+        };
+        let returned = directory.join(RETURNED).join(output_file);
+        let invocation = runtime::invocation(
+            kind,
+            &runtime::Turn {
+                stage: work.stage,
+                number: self.turn(work.stage)?,
+                model: definition.model.as_deref(),
+                research: self.config.research,
+                prompt: &directory.join(briefing::PROMPT),
+                schema: &directory.join(briefing::SCHEMA),
+                script: &directory.join(SCRIPT),
+                output: &returned,
+            },
+        )?;
         // What a reviewer is told besides.
         let told = [(RESOLUTION, RESOLVED), (FILES, COMPARED)];
         let told = told.map(|(name, file)| (name, directory.join(file)));
         let told = told.iter().filter(|(_, file)| file.exists());
         let told = told.map(|(name, file)| (name.to_string(), file.to_string_lossy().into()));
+        let environment = self.environment(work).into_iter().chain(told);
         let request = supervisor::Request {
             name: name.into(),
             shown: role.runtime.clone(),
-            program: std::env::current_exe()?,
-            arguments: runtime::mock_arguments(&script, &returned, &work.stage.name(), turn),
+            program: invocation.program,
+            arguments: invocation.arguments,
             directory: workspace.clone(),
-            environment: self.environment(work).into_iter().chain(told).collect(),
+            environment: environment.chain(invocation.environment).collect(),
             seconds: role.timeout.seconds,
+            input: invocation.input,
+            output: invocation.output,
             boundary: Vec::new(),
             withheld: BTreeSet::new(),
         };
-        let execution = match self.execute(directory, request, Some(kind.kind))? {
+        let execution = match self.execute(directory, request, Some(kind))? {
             Some(Outcome::Ran(execution)) => execution,
             Some(Outcome::NotStarted(reason)) => return Ok(Err(End::FailedToStart(reason))),
             Some(Outcome::NeverBegan) | None => return Ok(Err(End::Interrupted)),
         };
-        let runtime::Read {
-            limit,
-            answer,
-            flags,
-            notes,
-        } = runtime::read(&returned, work.stage);
-        output.flags.extend(flags);
-        output.notes.add(notes, self.config.limits.feedback);
-        let failure = failure(&execution);
-        output.executions.push(execution);
+        let read = runtime::read(kind, &returned, work.stage, execution.code);
+        output.flags.extend(read.flags);
+        output.notes.add(read.notes, self.config.limits.feedback);
         output.agent = Some(Agent {
             runtime: role.runtime.clone(),
-            model: answer.as_ref().ok().and_then(|answer| answer.model.clone()),
+            model: read.model.or(definition.model.clone()),
+            version: read
+                .version
+                .or_else(|| fs::read_to_string(directory.join(CLI_VERSION)).ok()),
+            session: read.session,
+            usage: read.usage,
         });
+        let logs = [&execution.stdout.file, &execution.stderr.file].map(String::from);
+        let ending = execution.ending;
+        output.executions.push(execution);
+        let answer = match (ending, read.answer) {
+            (Ending::Cancelled | Ending::Unseen, _) => Err(End::Interrupted),
+            (_, Err(Failed::UsageLimited { resets_at })) => Err(End::UsageLimited { resets_at }),
+            (Ending::TimedOut, _) => Err(End::Incomplete("the time limit was reached".into())),
+            (Ending::Exited, Err(Failed::Incomplete(reason))) => Err(End::Incomplete(reason)),
+            (Ending::Exited, Err(Failed::Unknown(reason))) => Err(End::Blocked(format!(
+                "`{}` {reason}. Its output is in {} and {}",
+                role.runtime, logs[0], logs[1]
+            ))),
+            (Ending::Exited, Ok(answer)) => Ok(answer),
+        };
         output.summary = answer
             .as_ref()
             .ok()
             .and_then(|answer| answer.summary.clone());
-        Ok(match (failure, limit) {
-            (Some(End::Interrupted), _) => Err(End::Interrupted),
-            (_, Some(runtime::UsageLimit { resets_at })) => Err(End::UsageLimited { resets_at }),
-            (Some(end), None) => Err(end),
-            (None, None) => answer.map_err(End::Incomplete),
-        })
+        Ok(answer)
+    }
+
+    /// Writes down what the agent is told, and what the mock does.
+    fn instruct(&self, work: &Work, directory: &Path) -> Result<(), Failure> {
+        let (name, role) = self.role(work.stage);
+        fs::create_dir_all(directory.join(RETURNED))?;
+        let script = self.config.runtimes[&role.runtime].script.as_deref();
+        let script = script.map_or("", |path| self.snapshot.file(path));
+        fs::write(directory.join(SCRIPT), script)?;
+        let prepared = [
+            (
+                RESOLVED,
+                "what became of both sides when the conflict with the base was resolved",
+            ),
+            (
+                COMPARED,
+                "how the changed files compare with what the implementers say, by candidate, the latest at the end",
+            ),
+        ];
+        let prepared = prepared.map(|(file, what)| (directory.join(file), what));
+        let briefing = Briefing {
+            store: self.store,
+            run: &self.run,
+            config: &self.config,
+            clone: &self.workspace.clone,
+            work,
+            role: name,
+            prompt: self.snapshot.file(&role.prompt),
+            commit: match work.stage {
+                // It continues from the latest candidate.
+                Stage::Implement => self
+                    .run
+                    .candidate()
+                    .map_or(self.commit(work.stage), |c| &c.commit),
+                stage => self.commit(stage),
+            },
+            prepared: prepared
+                .into_iter()
+                .filter(|(file, _)| file.exists())
+                .collect(),
+        };
+        briefing.write(directory)
     }
 
     /// Makes the candidate from what the implementer left in the workspace.
@@ -1005,6 +1104,8 @@ impl Executor<'_> {
                 directory: self.workspace.check.clone(),
                 environment: self.environment(work),
                 seconds: check.timeout.seconds,
+                input: None,
+                output: None,
                 boundary: Vec::new(),
                 withheld: BTreeSet::new(),
             };
@@ -1015,7 +1116,8 @@ impl Executor<'_> {
                     execution: None,
                 },
                 Some(Outcome::Ran(execution)) => {
-                    let interrupted = matches!(failure(&execution), Some(End::Interrupted));
+                    let interrupted =
+                        matches!(execution.ending, Ending::Cancelled | Ending::Unseen);
                     let status = check_status(&execution);
                     output.executions.push(execution.clone());
                     // A check that changes what it examines has examined something else.
@@ -1136,18 +1238,6 @@ fn ended(output: Output) -> Attempted {
 
 fn not_started(error: Failure) -> Attempted {
     (End::FailedToStart(error.to_string()), None)
-}
-
-/// Why an agent's execution was no complete turn.
-fn failure(execution: &Execution) -> Option<End> {
-    let reason = match (execution.ending, execution.code) {
-        (Ending::Cancelled | Ending::Unseen, _) => return Some(End::Interrupted),
-        (Ending::TimedOut, _) => "the time limit was reached".into(),
-        (Ending::Exited, Some(0)) => return None,
-        (Ending::Exited, Some(code)) => format!("exit code {code}"),
-        (Ending::Exited, None) => "ended by a signal".into(),
-    };
-    Some(End::Incomplete(reason))
 }
 
 /// §9: only exit 0 passes, and only a failure of the check itself counts as one.

@@ -401,7 +401,7 @@ pub enum End {
     UsageLimited {
         resets_at: Option<String>,
     },
-    /// Nothing was changed, and retrying cannot help until something outside the run changes.
+    /// Nothing that counts was changed, and nobody knows that another attempt would help before a person has looked at it.
     Blocked(String),
 }
 
@@ -683,6 +683,11 @@ impl Run {
 
     pub fn requests(&self) -> &[Request] {
         &self.requests
+    }
+
+    /// The latest evidence of a stage, whether or not it is still valid.
+    pub fn latest(&self, stage: Stage) -> Option<&Evidence> {
+        self.evidence.iter().rev().find(|e| e.stage == stage)
     }
 
     pub fn findings(&self) -> &BTreeMap<FindingId, TrackedFinding> {
@@ -1167,6 +1172,45 @@ impl Run {
         }
     }
 
+    /// What the next answer for a stage has to say something about.
+    pub fn demands(&self, stage: Stage) -> Demands {
+        let mut demands = Demands::default();
+        match stage {
+            Stage::ArbitratePlan => demands.objections = self.objections(),
+            Stage::Challenge => demands.findings.extend(&self.challenged),
+            Stage::Arbitrate => demands.findings.extend(self.disputed()),
+            Stage::Review => {
+                let commit = self.commit();
+                let items = self.items_to_assess().chain(self.items_gone());
+                demands.items.extend(items.cloned());
+                for (id, tracked) in &self.findings {
+                    if !tracked.disposition.needs_recheck() && !self.basis_lost(tracked) {
+                        continue;
+                    }
+                    demands.findings.insert(*id);
+                    if tracked.seen_in == commit {
+                        demands.unfixed.insert(*id);
+                    }
+                    demands.items.extend(self.to_explain(tracked).cloned());
+                }
+            }
+            _ => {}
+        }
+        demands
+    }
+
+    /// The changed file whose assessment has to say why a finding about it is fixed. What makes a change harmless that is
+    /// still there can cease to be true. So can what makes up for something that has disappeared. A change that was taken
+    /// back needs no explanation.
+    fn to_explain<'a>(&self, tracked: &'a TrackedFinding) -> Option<&'a String> {
+        let gone = |item: &String| {
+            let reviewed = self.reviewed.as_ref();
+            reviewed.is_some_and(|reviewed| reviewed.gone.contains(item))
+        };
+        let item = tracked.item.as_ref();
+        item.filter(|item| self.is_changed(item) || gone(item))
+    }
+
     /// What a review leaves open, or contradicts itself in.
     fn gap(&self, review: &Review) -> Option<&'static str> {
         let mut items = self.items_to_assess().chain(self.items_gone());
@@ -1182,16 +1226,9 @@ impl Run {
         }
         let commit = self.commit();
         let known = |id: &FindingId| self.findings.get(id);
-        // What makes a change harmless that is still there has to be said, because it can cease to be true. So has what makes
-        // up for something that has disappeared. A change that was taken back needs no explanation.
         let unassessed = |tracked: &TrackedFinding| {
-            let gone = |item| {
-                self.reviewed
-                    .as_ref()
-                    .is_some_and(|r| r.gone.contains(item))
-            };
-            let mut item = tracked.item.iter();
-            item.any(|i| (self.is_changed(i) || gone(i)) && !review.assessments.contains_key(i))
+            let item = self.to_explain(tracked);
+            item.is_some_and(|item| !review.assessments.contains_key(item))
         };
         // The same loss is the same claim. Another one in the same place may well be new.
         let lost = review.assessments.iter().filter_map(|(item, assessment)| {
@@ -2044,10 +2081,6 @@ impl Run {
             && self.target_read_for.as_ref() != Some(&self.evidence_id())
     }
 
-    fn latest(&self, stage: Stage) -> Option<&Evidence> {
-        self.evidence.iter().rev().find(|e| e.stage == stage)
-    }
-
     fn latest_request(&self, stage: Stage) -> u32 {
         self.requests
             .iter()
@@ -2066,7 +2099,8 @@ impl Run {
         Digest::of(&self.latest(stage).map(|e| &e.result))
     }
 
-    fn plan(&self) -> Option<&Plan> {
+    /// The latest plan, whether or not it was accepted.
+    pub fn plan(&self) -> Option<&Plan> {
         match self.latest(Stage::Plan).map(|e| &e.result) {
             Some(StageResult::Plan(plan)) => Some(plan),
             _ => None,
@@ -2250,6 +2284,18 @@ impl Run {
             ),
         ])
     }
+}
+
+/// What an answer must not leave open. Without it, the attempt is incomplete.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Demands {
+    /// In this order, one ruling for each.
+    pub objections: Vec<Objection>,
+    /// Changed files that a review has to assess.
+    pub items: BTreeSet<String>,
+    pub findings: BTreeSet<FindingId>,
+    /// Those of the findings that nothing can have fixed, because the candidate is the one on which they were seen.
+    pub unfixed: BTreeSet<FindingId>,
 }
 
 struct Incomplete(String);

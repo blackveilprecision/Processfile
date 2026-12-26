@@ -1,6 +1,7 @@
-# A process for a Rust project with two runtimes. It is valid, but cannot run before milestone 1b, which brings them.
+# A process for a Rust project in which Claude Code and Codex check each other. It uses the default model of each.
 # docs/architecture.md says what the settings mean and what applies without them.
-# The prompts in .processfile/, lint.sh and Cargo.toml belong to the project and have to exist there.
+# The prompts in .processfile/, lint.sh and Cargo.toml belong to the project and have to exist there. ../prompts has
+# prompts to copy.
 version: 1
 target: main
 research: true

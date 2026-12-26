@@ -1,7 +1,7 @@
 //! Plays the part of agents, checks and Git. Every stage succeeds unless a script says otherwise.
 #![allow(dead_code)]
 
-use processfile::artifact::{Agent, Feedback, Notes, Output};
+use processfile::artifact::{Agent, Feedback, Notes, Output, Usage};
 use processfile::config::{Snapshot, Source};
 use processfile::engine::*;
 use processfile::model::*;
@@ -242,6 +242,14 @@ fn output(before: &Run, work: &Work, result: Option<StageResult>, sent: u32) -> 
         agent: Some(Agent {
             runtime: "synthetic".into(),
             model: None,
+            version: Some("1.0".into()),
+            session: Some(format!("session-{}", work.attempt)),
+            usage: Usage {
+                input: Some(100),
+                cached: None,
+                output: Some(10),
+                estimated_cost: None,
+            },
         }),
         result,
         flags: BTreeSet::new(),

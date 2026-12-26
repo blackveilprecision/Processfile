@@ -3,6 +3,7 @@
 //! Resolution happens once, before a run starts or its base changes. The engine receives the resulting `Process`.
 
 use crate::artifact;
+use crate::form;
 use crate::model::{self, Digest, Process, Severity, Trigger};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet};
@@ -46,6 +47,9 @@ pub struct Config {
 pub struct Runtime {
     #[serde(rename = "type")]
     pub kind: RuntimeKind,
+    /// As its CLI names it. Without one, the CLI chooses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     /// What the mock runtime does. Other runtimes have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub script: Option<String>,
@@ -72,7 +76,7 @@ pub struct Roles {
 }
 
 impl Roles {
-    fn all(&self) -> [(&'static str, &Role); 6] {
+    pub fn all(&self) -> [(&'static str, &Role); 6] {
         [
             ("planner", &self.planner),
             ("plan_checker", &self.plan_checker),
@@ -367,7 +371,9 @@ impl Snapshot {
             let script = runtime.and_then(|r| r.script.as_deref());
             let script = script.map(|path| self.file(path));
             let prompt = self.file(&role.prompt);
-            Digest::of(&(name, prompt, runtime, script, artifact::VERSION))
+            let stages = form::stages(name).iter();
+            let forms: Vec<_> = stages.map(|stage| form::schema(*stage)).collect();
+            Digest::of(&(name, prompt, runtime, script, forms, artifact::VERSION))
         };
         let checks = config.checks.iter().map(|(name, check)| {
             let trusted: Vec<_> = check
@@ -508,6 +514,24 @@ impl Config {
             if (runtime.kind == RuntimeKind::Mock) != runtime.script.is_some() {
                 let message = "is needed for the type `mock`, and only there";
                 problem(format!("runtimes.{name}.script"), message.into());
+            }
+            // It becomes an argument of a command, and must not be taken for an option.
+            let is_model = |model: &String| {
+                let allowed = |b: u8| b.is_ascii_alphanumeric() || b"-_.:/[]@".contains(&b);
+                (1..=100).contains(&model.len())
+                    && model.bytes().all(allowed)
+                    && !model.starts_with('-')
+            };
+            if runtime.model.as_ref().is_some_and(|model| !is_model(model)) {
+                problem(
+                    format!("runtimes.{name}.model"),
+                    "is not the name of a model".into(),
+                );
+            } else if runtime.kind == RuntimeKind::Mock && runtime.model.is_some() {
+                problem(
+                    format!("runtimes.{name}.model"),
+                    "the type `mock` has none".into(),
+                );
             }
         }
         for (section, names) in [

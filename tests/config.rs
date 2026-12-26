@@ -3,7 +3,6 @@
 mod common;
 use common::*;
 use processfile::config::{self, Snapshot, WorkingCopy};
-use processfile::executor;
 use processfile::git::{self, Git};
 use processfile::model::*;
 use std::fs;
@@ -44,7 +43,7 @@ fn valid_definition_becomes_a_process() {
     let text = definition(&valid());
     for (a, b, real) in [
         ("codex", "claude-code", true),
-        ("codex", "mock, script: plan.md", true),
+        ("codex, model: m-6.3", "mock, script: plan.md", true),
         ("mock, script: plan.md", "claude-code", true),
         ("mock, script: plan.md", "mock, script: plan.md", false),
     ] {
@@ -61,7 +60,7 @@ fn valid_definition_becomes_a_process() {
     );
 }
 
-/// The example is a complete definition of a project that has the files it names. Only its agents cannot run yet.
+/// The example is a complete definition of a project that has the files it names, with the prompts to copy.
 #[test]
 fn example_with_real_agents_is_valid() {
     let example = fs::read_to_string("examples/rust-project/Processfile.yaml").unwrap();
@@ -77,7 +76,10 @@ fn example_with_real_agents_is_valid() {
     ];
     let mut files = Files(Default::default()).with("Cargo.toml", "[package]");
     for path in kept {
-        files = files.with(path, "Some content.");
+        let prompt = path.strip_prefix(".processfile/");
+        let prompt =
+            prompt.map(|name| fs::read_to_string(format!("examples/prompts/{name}")).unwrap());
+        files = files.with(path, prompt.as_deref().unwrap_or("Some content."));
     }
     let files = files.with("Processfile.yaml", &example);
 
@@ -120,10 +122,31 @@ fn example_with_real_agents_is_valid() {
         let expected = format!("`{path}` does not exist");
         assert_eq!(problems[0].message, expected);
     }
+}
 
-    // Valid does not mean that it can run here. This changes with the adapters of milestone 1b.
-    let unusable = executor::usable(&user, &definition).unwrap_err();
-    assert!(unusable.contains("runtimes.claude"), "{unusable}");
+/// The files that the README puts together for the small example with real agents.
+#[test]
+fn greeting_example_with_real_agents_is_valid() {
+    let mut files = Files(Default::default());
+    for name in [
+        "plan",
+        "check-plan",
+        "implement",
+        "review",
+        "challenge",
+        "arbitrate",
+    ] {
+        let prompt = fs::read_to_string(format!("examples/prompts/{name}.md")).unwrap();
+        files = files.with(&format!(".processfile/{name}.md"), &prompt);
+    }
+    let test = fs::read_to_string("examples/greeting/project/test.sh").unwrap();
+    let example = fs::read_to_string("examples/greeting/real.yaml").unwrap();
+    let files = files.with("test.sh", &test);
+    let files = files.with("Processfile.yaml", &example);
+    let snapshot = Snapshot::resolve(&files).unwrap();
+    let process = snapshot.process("base", environment()).unwrap();
+    assert!(process.real_runtime);
+    assert_eq!(process.limits.stage_attempts, 12);
 }
 
 #[test]
@@ -160,6 +183,26 @@ fn mistakes_are_refused_and_explained() {
         ),
         ("type: codex", "type: mock", "runtimes.a.script: is needed"),
         ("type: codex", "type: other", "unknown variant `other`"),
+        (
+            "type: codex",
+            "type: codex, model: --oss",
+            "runtimes.a.model: is not the name",
+        ),
+        (
+            "type: codex",
+            "type: codex, model: ''",
+            "runtimes.a.model: is not the name",
+        ),
+        (
+            "type: codex",
+            "type: codex, model: a b",
+            "runtimes.a.model: is not the name",
+        ),
+        (
+            "type: codex",
+            "type: mock, script: plan.md, model: m",
+            "runtimes.a.model: the type `mock` has none",
+        ),
         (
             "runtime: a",
             "runtime: c",

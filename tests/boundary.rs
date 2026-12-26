@@ -592,7 +592,7 @@ fn path_with(project: &Project, script: &str) -> String {
         let executable = fs::Permissions::from_mode(0o755);
         fs::set_permissions(place.join(name), executable).unwrap();
     }
-    format!("{}:{}", place.display(), std::env::var("PATH").unwrap())
+    format!("{}:{}", place.display(), cli::path())
 }
 
 #[test]

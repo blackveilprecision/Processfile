@@ -167,6 +167,14 @@ const OUTPUT_DIRECTORIES: [&str; 8] = [
     "SWIFTPM_BUILD_DIR",
 ];
 
+/// What a surrounding session of an agent has set. Neither a turn nor a check is a part of that, and some of these would let
+/// it write into that session, or behave differently. A setting of the user for a CLI belongs into the process definition,
+/// where it is seen.
+const SESSION: &str = "^(CLAUDE|CODEX_|AI_AGENT$|AGENT$)";
+
+/// These would have a CLI use another service or account than its login, which could be paid for by use.
+const SERVICE: &str = "^(ANTHROPIC_|OPENAI_|AWS_BEARER_)";
+
 pub type Variables = BTreeMap<String, String>;
 
 /// Who runs within a boundary, and where.
@@ -218,14 +226,22 @@ impl Boundary {
         })
     }
 
-    /// Whether anything can run within it.
-    pub fn try_out(&self) -> Result<(), String> {
-        let [program, rules @ ..] = &self.prefix[..] else {
+    /// This program within it, for a short question that needs no supervisor.
+    pub fn command(&self, program: &str) -> Result<Command, String> {
+        let [first, rules @ ..] = &self.prefix[..] else {
             return Err("there is no boundary".into());
         };
-        let mut command = Command::new(program);
-        let output = command.args(rules).arg("true").stdin(Stdio::null());
-        match output.output() {
+        let mut command = Command::new(first);
+        command.args(rules).arg(program).envs(&self.environment);
+        for name in &self.withheld {
+            command.env_remove(name);
+        }
+        Ok(command)
+    }
+
+    /// Whether anything can run within it.
+    pub fn try_out(&self) -> Result<(), String> {
+        match self.command("true")?.stdin(Stdio::null()).output() {
             Ok(output) if output.status.success() => Ok(()),
             Ok(output) => Err(unavailable(&String::from_utf8_lossy(&output.stderr))),
             Err(e) => Err(unavailable(&e.to_string())),
@@ -569,9 +585,14 @@ fn environment(
     let own = own.and_then(|cli| cli.login_variable);
     let is_secret =
         |name: &str, value: &str| secret.is_match(name) || login_in_address.is_match(value);
+    let (session, service) = (pattern(SESSION)?, pattern(SERVICE)?);
+    let place = |name: &str| CLIS.iter().any(|cli| cli.variable == name);
     let withheld = variables.iter().filter(|(name, value)| {
         let name = name.as_str();
-        OUTPUT_DIRECTORIES.contains(&name) || own != Some(name) && is_secret(name, value)
+        let foreign = session.is_match(name) && !place(name)
+            || stage.agent.is_some() && service.is_match(name);
+        OUTPUT_DIRECTORIES.contains(&name)
+            || own != Some(name) && (foreign || is_secret(name, value))
     });
     let withheld = withheld.map(|(name, _)| name.clone()).collect();
 

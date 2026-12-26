@@ -1,7 +1,7 @@
 //! What `status` and `inspect` show.
 
 use processfile::artifact::{
-    Body, Checkout, Ending, Files, Log, Output, Research, Resolution, Side,
+    Agent, Body, Checkout, Ending, Files, Log, Output, Research, Resolution, Side, Usage,
 };
 use processfile::engine::{
     Action, End, Event, Next, PauseReason, Refresh, Run, StageResult, Status, Subject,
@@ -512,6 +512,31 @@ fn cite(reference: &Reference) -> String {
     }
 }
 
+/// What is known about an agent, and nothing about the rest.
+fn explain_agent(agent: &Agent) -> Vec<String> {
+    let session = agent.session.as_ref().map(|id| format!("session {id}"));
+    let known = [agent.model.clone(), agent.version.clone(), session];
+    let known: Vec<_> = known.into_iter().flatten().collect();
+    let Usage {
+        input,
+        cached,
+        output,
+        estimated_cost,
+    } = &agent.usage;
+    let cached = cached.map_or_else(String::new, |cached| format!(" ({cached} cached)"));
+    let used = [
+        input.map(|input| format!("{input} tokens in{cached}")),
+        output.map(|output| format!("{output} out")),
+        estimated_cost.map(|cost| format!("estimated at ${:.4} by the CLI", cost as f64 / 1e6)),
+    ];
+    let used: Vec<_> = used.into_iter().flatten().collect();
+    let lines = [("agent", known), ("usage", used)].into_iter();
+    lines
+        .filter(|(_, parts)| !parts.is_empty())
+        .map(|(what, parts)| format!("{what}: {}", parts.join(", ")))
+        .collect()
+}
+
 fn show_output(output: &Output, clone: &str) {
     for flag in &output.flags {
         println!("        a person has to authorize this: {flag:?}");
@@ -538,6 +563,11 @@ fn show_output(output: &Output, clone: &str) {
         for log in [&execution.stdout, &execution.stderr] {
             println!("          log {}{}", log.file, explain_log(log));
         }
+    }
+    if let Some(agent) = &output.agent {
+        explain_agent(agent)
+            .iter()
+            .for_each(|line| println!("        {line}"));
     }
     for what in &output.recovered {
         println!("        recovery: {what}");

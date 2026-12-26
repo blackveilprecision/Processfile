@@ -2,7 +2,7 @@
 
 **Development Process as Code.** A project describes in `Processfile.yaml` how changes are planned, implemented, checked, reviewed and merged. Processfile takes a task through that process: agents do the work, the project's own commands check it, and a deterministic engine decides what comes next. It says why, and nothing is merged that was not examined.
 
-**Status:** Milestone 1b, in progress. The whole process works, from a task to a local merge, but every agent is still a *mock* that plays a script. Codex and Claude Code come next, so there is no use for it in real projects yet. The [roadmap](https://github.com/blackveilprecision/Processfile/issues/1) shows the progress.
+**Status:** Milestone 1b, in progress. The whole process works, from a task to a local merge, with Claude Code and Codex or with a *mock* that plays a script. It has not worked on a real project yet. The [roadmap](https://github.com/blackveilprecision/Processfile/issues/1) shows the progress.
 
 ## Try it
 
@@ -66,6 +66,26 @@ processfile decide <run> approve --for <id>
 sh greet.sh Ada
 ```
 
+### With real agents
+
+This uses Claude Code and Codex as they are installed, with your login, and **turns of your subscriptions**. A login that is paid for by use is refused. In the directory of Processfile, with `processfile` and `PROCESSFILE_HOME` as above:
+
+```sh
+task="$PWD/examples/greeting/approval.md"
+project="$(mktemp -d)"
+cp -R examples/greeting/project/. "$project"
+cp examples/prompts/*.md "$project/.processfile"
+cp examples/greeting/real.yaml "$project/Processfile.yaml"
+cd "$project"
+git init --initial-branch=main && git add --all && git commit -m Initial
+
+processfile run --input "$task"
+```
+
+[real.yaml](examples/greeting/real.yaml) says which CLI has which role, and with which model. `processfile inspect` shows what every turn used, as far as the CLI says so. A person has to approve every merge in which real agents took part.
+
+For a project of your own, start with this [Processfile.yaml](examples/rust-project/Processfile.yaml) and copy the [prompts](examples/prompts) to `.processfile/`. They say what matters in each role. Processfile itself adds the task, the evidence and the form of the answer.
+
 ## Commands
 
 | Command | Purpose |
@@ -82,7 +102,7 @@ sh greet.sh Ada
 
 Runs are kept in `~/.local/state/processfile`, or in `PROCESSFILE_HOME`, and never in your repository.
 
-Agents and checks run within rules of the operating system. They can write in their own copy of the repository, in temporary directories, and in the caches of common tools, but not in your checkout or in settings that exist. Known places of keys are hidden, and variables that look like secrets are not passed on. This prevents accidents. It is no protection against hostile code: the network is open, and [some gaps](docs/architecture.md#12-persistence-and-recovery) are known. If the rules cannot be set up, nothing starts.
+Agents and checks run within rules of the operating system. They can write in their own copy of the repository, in temporary directories, and in the caches of common tools, but not in your checkout or in settings that exist. Known places of keys are hidden, and variables that look like secrets are not passed on. This prevents accidents. It is no protection against hostile code: the network is open, and [some gaps](docs/architecture.md#12-persistence-and-recovery) are known. Agents are told to publish nothing, such as with `git push`, but nothing stops one that does it anyway. If the rules cannot be set up, nothing starts.
 
 If a tool has to write elsewhere, add the place to `settings.yaml` in the directory of the runs:
 

@@ -51,10 +51,55 @@ fn copy(from: &Path, to: &Path) {
     }
 }
 
-/// Without the settings of whoever runs the tests, or of a run that they are a check of.
-fn command(program: &str) -> Command {
+/// The usual `PATH`, but no agent can be started from it.
+pub fn path() -> String {
+    static WITHOUT: std::sync::LazyLock<PathBuf> = std::sync::LazyLock::new(|| {
+        let place = Path::new(env!("CARGO_TARGET_TMPDIR")).join("no-agents");
+        for name in ["claude", "codex"] {
+            install("none.sh", &place.join(name));
+        }
+        place
+    });
+    let usual = std::env::var("PATH").unwrap();
+    format!("{}:{usual}", WITHOUT.display())
+}
+
+/// Puts one of the fakes there, under the name of a program. Several tests can do that at once.
+pub fn install(fake: &str, program: &Path) {
+    let place = program.parent().unwrap();
+    fs::create_dir_all(place).unwrap();
+    let new = tempfile::NamedTempFile::new_in(place).unwrap();
+    let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fakes");
+    fs::copy(from.join(fake), new.path()).unwrap();
+    // `cargo mutants` can copy the sources without this. Then the next program of this name on the `PATH` would be started,
+    // which is the real one.
+    let executable = fs::Permissions::from_mode(0o755);
+    fs::set_permissions(new.path(), executable).unwrap();
+    new.into_temp_path().persist(program).unwrap();
+}
+
+/// Without the settings of whoever runs the tests, or of a run that they are a check of. And without a login: should a
+/// real agent be started in spite of `path`, it can ask no model, and uses up nothing.
+pub fn command(program: &str) -> Command {
+    static NO_LOGIN: std::sync::LazyLock<PathBuf> = std::sync::LazyLock::new(|| {
+        let place = Path::new(env!("CARGO_TARGET_TMPDIR")).join("no-login");
+        fs::create_dir_all(&place).unwrap();
+        place
+    });
     let mut command = Command::new(program);
+    for (name, _) in std::env::vars_os() {
+        let name = name.to_string_lossy().into_owned();
+        if ["ANTHROPIC", "CLAUDE", "CODEX", "OPENAI"]
+            .iter()
+            .any(|of| name.contains(of))
+        {
+            command.env_remove(name);
+        }
+    }
     command
+        .env("CLAUDE_CONFIG_DIR", &*NO_LOGIN)
+        .env("CODEX_HOME", &*NO_LOGIN)
+        .env("PATH", path())
         .env_remove("PROCESSFILE_RUN")
         .env_remove("PROCESSFILE_ATTEMPT")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -331,7 +376,7 @@ pub fn own_git(project: &Project, arguments: &str, before: &str) -> String {
     );
     fs::write(place.join("git"), own).unwrap();
     fs::set_permissions(place.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
-    format!("{}:{}", place.display(), std::env::var("PATH").unwrap())
+    format!("{}:{}", place.display(), path())
 }
 
 /// Starts a run with such a `git`.

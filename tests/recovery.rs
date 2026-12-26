@@ -411,7 +411,7 @@ fn process_that_cannot_be_stopped_keeps_the_workspace_occupied() {
         );
         fs::write(place.join("ps"), slow).unwrap();
         fs::set_permissions(place.join("ps"), fs::Permissions::from_mode(0o755)).unwrap();
-        let path = format!("{}:{}", place.display(), std::env::var("PATH").unwrap());
+        let path = format!("{}:{}", place.display(), cli::path());
         let result = project.cli_with(&RUN, &[("PATH", &path)]);
         assert_eq!(result.code, 10, "{command}: {}", result.text);
         let run = project.latest().unwrap();

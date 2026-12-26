@@ -3,7 +3,7 @@
     with FakeModel(steps) as m: run(["claude", ...], env=m.environment(home)); m.requests
 
 It speaks what Claude Code and Codex use of their interfaces, and records what they send, but never headers. A step is
-{"tool": name, "input": ...}, or {"wait": seconds}, with "custom": true for Codex's tools that take text."""
+{"tool": name, "input": ...}, or {"wait": seconds}, with "custom": true for Codex's tools that take text, and for Codex {"say": text}."""
 import json, re, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -20,6 +20,7 @@ class FakeModel:
     def codex(m):
         """Arguments that make Codex use it."""
         return ["-c", 'model_provider="fake"', "-c", 'model="gpt-6.3-astra"', "-c", f'model_providers.fake={{name="fake",base_url="http://127.0.0.1:{m.port}/v1",wire_api="responses",env_key="FAKE_KEY"}}']
+    def steps_for(m, cli, raw): return m.steps
     def results(m):
         """What the tools answered, by the number of the step."""
         return {r["results"] - 1: (r["last"], r["error"]) for r in m.requests if r.get("results")}
@@ -47,7 +48,7 @@ class Handler(BaseHTTPRequestHandler):
     def next(self, cli, b, raw, results, answer):
         done = len(results); m = self.model
         with m.lock: m.requests.append({"cli": cli, "tools": [t.get("name") or t.get("type") for t in b.get("tools", [])], "results": done, "last": answer(results[-1]) if results else None, "error": bool(results and results[-1].get("is_error")), "raw": raw.decode("utf8", "replace")})
-        step = m.steps[done] if (b.get("tools") or cli == "codex") and done < len(m.steps) else None
+        steps = m.steps_for(cli, raw.decode("utf8", "replace")) if b.get("tools") or cli == "codex" else []; step = steps[done] if done < len(steps) else None
         if step and "wait" in step: time.sleep(step["wait"]); step = None
         return done, step
     def claude(self, b, raw):
@@ -61,8 +62,9 @@ class Handler(BaseHTTPRequestHandler):
                      {"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": None}, "usage": {"output_tokens": 1}}, {"type": "message_stop"}])
     def codex(self, b, raw):
         n, step = self.next("codex", b, raw, [i for i in b.get("input", []) if i.get("type", "").endswith("call_output")], lambda r: r.get("output"))
-        if step and step.get("custom"): item = {"type": "custom_tool_call", "id": f"ct_{n}", "call_id": f"call_{n}", "name": step["tool"], "input": step["input"]}
-        elif step: item = {"type": "function_call", "id": f"fc_{n}", "call_id": f"call_{n}", "name": step["tool"], "arguments": json.dumps(step["input"])}
+        if step and "say" in step: item = {"type": "message", "id": f"m_{n}", "role": "assistant", "content": [{"type": "output_text", "text": step["say"]}]}
+        elif step and step.get("custom"): item = {"type": "custom_tool_call", "id": f"ct_{n}", "call_id": f"call_{n}", "name": step["tool"], "input": step["input"]}
+        elif step: item = {"type": "function_call", "id": f"fc_{n}", "call_id": f"call_{n}", "name": step["tool"], "arguments": json.dumps(step["input"]), **({"namespace": step["namespace"]} if "namespace" in step else {})}
         else: item = {"type": "message", "id": f"m_{n}", "role": "assistant", "content": [{"type": "output_text", "text": "Finished."}]}
         self.events([{"type": "response.created", "response": {"id": f"r_{n}"}}, {"type": "response.output_item.done", "item": item},
                      {"type": "response.completed", "response": {"id": f"r_{n}", "usage": {"input_tokens": 1, "input_tokens_details": None, "output_tokens": 1, "output_tokens_details": None, "total_tokens": 2}}}])

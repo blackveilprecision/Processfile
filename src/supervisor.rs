@@ -57,6 +57,13 @@ pub struct Request {
     pub directory: PathBuf,
     pub environment: BTreeMap<String, String>,
     pub seconds: u32,
+    /// The file that is the input of the command. Otherwise it has none.
+    #[serde(default)]
+    pub input: Option<PathBuf>,
+    /// The file that gets everything the command prints. It is written from within the boundary. Otherwise a log does, which
+    /// may leave out the middle.
+    #[serde(default)]
+    pub output: Option<PathBuf>,
     /// What sets up the boundary. Without it, nothing starts.
     #[serde(default)]
     pub boundary: Vec<String>,
@@ -219,7 +226,10 @@ pub fn run(
     let exit = settle(directory, standing, ignored, recovered)?;
     fault::point("execution-ended");
     let log = |name: &str, captured: Captured| -> Result<Log, Failure> {
-        let file = directory.join(name);
+        let file = match &request.output {
+            Some(output) if name == "stdout" => output.clone(),
+            _ => directory.join(name),
+        };
         // There is none if the command did not get that far.
         let (bytes, digest) = match File::open(&file) {
             Ok(file) => Digest::of_reader(file)?,
@@ -387,10 +397,18 @@ pub fn become_command(directory: &Path) -> Result<(), Failure> {
         return Err("there is no boundary".into());
     };
     let record = File::create(directory.join("within"))?;
-    let error = Command::new(program)
+    let mut command = Command::new(program);
+    command
         .args(rules)
         .arg(std::env::current_exe()?)
-        .args([WITHIN, "--"])
+        .arg(WITHIN);
+    for (name, file) in [("--input", &request.input), ("--output", &request.output)] {
+        if let Some(file) = file {
+            command.arg(name).arg(file);
+        }
+    }
+    let error = command
+        .arg("--")
         .arg(&request.program)
         .args(&request.arguments)
         .stdin(record.try_clone()?)
@@ -401,14 +419,26 @@ pub fn become_command(directory: &Path) -> Result<(), Failure> {
 
 /// The process within the boundary that runs the command, and notes what came of it. It is asked about the exit code and not
 /// the boundary, because that one may hide which signal ended the command, or that it has failed itself.
-pub fn within(command: &[String]) -> Result<(), Failure> {
+pub fn within(
+    command: &[String],
+    input: Option<&Path>,
+    output: Option<&Path>,
+) -> Result<(), Failure> {
     let record = File::from(io::stdin().as_fd().try_clone_to_owned()?);
     note(&record, &Within::Began)?;
     let [program, arguments @ ..] = command else {
         return Err("no command".into());
     };
     let mut command = Command::new(program);
-    let ended = match command.args(arguments).stdin(Stdio::null()).status() {
+    command.args(arguments);
+    let run = || {
+        command.stdin(input.map_or(Ok(Stdio::null()), |file| File::open(file).map(Stdio::from))?);
+        if let Some(file) = output {
+            command.stdout(File::create(file)?);
+        }
+        command.status()
+    };
+    let ended = match { run }() {
         Ok(status) => Within::Ended(status.code()),
         Err(e) => Within::NotStarted(format!("{program}: {e}")),
     };
@@ -820,6 +850,8 @@ mod tests {
             directory: directory.into(),
             environment: BTreeMap::new(),
             seconds: 10,
+            input: None,
+            output: None,
             boundary: Vec::new(),
             withheld: BTreeSet::new(),
         }

@@ -1,5 +1,6 @@
 //! The values the engine reasons about. They are plain data: everything here can be stored, compared and digested.
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -174,7 +175,17 @@ impl Limit {
 }
 
 #[derive(
-    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, clap::ValueEnum,
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    clap::ValueEnum,
+    JsonSchema,
 )]
 pub enum Severity {
     Low,
@@ -184,7 +195,7 @@ pub enum Severity {
 }
 
 /// A decision under uncertainty (§8). No rule depends on the parts that are optional.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Judgment {
     pub question: String,
     pub selected: String,
@@ -200,7 +211,9 @@ pub struct Judgment {
     pub correction: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
 pub enum Confidence {
     High,
     Medium,
@@ -208,7 +221,7 @@ pub enum Confidence {
     Unknown,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Plan {
     pub content: String,
     /// Set when no reasonable plan is possible without this information.
@@ -216,13 +229,13 @@ pub struct Plan {
     pub assumptions: Vec<Judgment>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Objection {
     pub kind: ObjectionKind,
     pub summary: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum ObjectionKind {
     WrongFact,
     MissingRequirement,
@@ -232,14 +245,14 @@ pub enum ObjectionKind {
 }
 
 /// The arbiter's answer to the plan checker's objections, one ruling per objection and in the same order.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PlanArbitration {
     pub rulings: Vec<PlanRuling>,
     /// Set when the arbiter finds that no viable approach exists without this information.
     pub missing_information: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum PlanRuling {
     Refuted { evidence: Vec<Reference> },
     Reconcile { instruction: String },
@@ -271,10 +284,12 @@ pub enum CheckStatus {
     NoResult(String),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
 pub struct FindingId(pub u32);
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Finding {
     pub kind: FindingKind,
     pub severity: Severity,
@@ -288,7 +303,7 @@ pub struct Finding {
 }
 
 /// A finding as a review reports it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Raised {
     pub finding: Finding,
     /// Has to be said as soon as there are earlier findings. Whether two texts mean the same defect is a judgment, which
@@ -297,7 +312,7 @@ pub struct Raised {
     pub relation: Option<Relation>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum Relation {
     New,
     /// The same defect as this earlier finding, whatever words describe it now.
@@ -306,7 +321,7 @@ pub enum Relation {
     CausedByFixOf(FindingId),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum FindingKind {
     Ordinary,
     /// Lost or weakened validation. It always blocks and cannot be allowed provisionally (§8).
@@ -321,7 +336,7 @@ pub struct Review {
     pub rechecks: BTreeMap<FindingId, Recheck>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum Assessment {
     Sound,
     /// What it validated is now validated elsewhere, by at least one check that passed on this candidate.
@@ -329,7 +344,7 @@ pub enum Assessment {
     ValidationLost(String),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum Recheck {
     Fixed {
         evidence: Vec<Reference>,
@@ -345,13 +360,13 @@ pub enum Recheck {
 }
 
 /// What the challenger, and then the arbiter, concludes about a finding.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Answer {
     pub conclusion: Conclusion,
     pub evidence: Vec<Reference>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum Conclusion {
     Confirmed,
     Refuted,
@@ -361,7 +376,7 @@ pub enum Conclusion {
     Uncertain,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Ruling {
     pub answer: Answer,
     /// Used when the answer leaves room for it: a remedy, or how to continue under uncertainty.
@@ -369,7 +384,7 @@ pub struct Ruling {
     pub judgment: Judgment,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum Choice {
     Fix,
     Proceed,
@@ -377,7 +392,9 @@ pub enum Choice {
 }
 
 /// A risk that always needs human approval. Ordinary risks belong in plans and reviews, not here (§10).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
 pub enum Flag {
     Security,
     DataLoss,
@@ -386,24 +403,27 @@ pub enum Flag {
 
 /// Points to what supports a conclusion. The engine only gets to see references whose target was found. The others arrive
 /// as `Unresolved`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum Reference {
     File {
+        /// As Git writes it, in the examined commit or in the base.
         path: String,
         /// First and last line.
+        #[schemars(with = "Option<[u32; 2]>")]
         lines: Option<(u32, u32)>,
     },
+    /// Contained in the examined commit.
     Commit(String),
-    /// The result of a check in this attempt.
-    Check {
-        name: String,
-        attempt: u32,
-    },
+    /// The result of a check of the process in this attempt. What a participant runs is no check.
+    Check { name: String, attempt: u32 },
+    /// A completed attempt of this run.
     Attempt(u32),
+    #[schemars(skip)]
     Artifact(Digest),
     /// An explanation. It supports nothing by itself, because nobody can look it up.
     Text(String),
     /// A reference that does not lead anywhere, and why.
+    #[schemars(skip)]
     Unresolved {
         claimed: Box<Reference>,
         reason: String,

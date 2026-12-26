@@ -95,6 +95,10 @@ enum Command {
     Launch { directory: PathBuf },
     #[command(name = supervisor::WITHIN, hide = true)]
     Within {
+        #[arg(long)]
+        input: Option<PathBuf>,
+        #[arg(long)]
+        output: Option<PathBuf>,
         #[arg(trailing_var_arg = true)]
         command: Vec<String>,
     },
@@ -255,8 +259,12 @@ fn execute(command: Command) -> Result<u8, Trouble> {
             supervisor::become_command(&directory)?;
             Ok(FAILED)
         }
-        Command::Within { command } => {
-            supervisor::within(&command)?;
+        Command::Within {
+            input,
+            output,
+            command,
+        } => {
+            supervisor::within(&command, input.as_deref(), output.as_deref())?;
             Ok(0)
         }
         Command::Mock {
@@ -360,6 +368,7 @@ fn run(input: &Path, target: Option<&str>) -> Result<u8, Trouble> {
     let repository = git.directory().to_string_lossy();
     let home = home()?;
     executor::confinable(&git, &home).map_err(Invalid)?;
+    executor::startable(&git, &home, &definition.config).map_err(Invalid)?;
     let mut store = Store::open(&home)?;
     store.save_snapshot(&definition.snapshot)?;
     let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);

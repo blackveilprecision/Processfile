@@ -168,7 +168,7 @@ No mistake in the code was found, but seven things that no test would have notic
 
 The first file took 9 minutes with three clones, the second an hour with two. What we learned: a clone needs new time stamps (`touch`), or Cargo reuses a program from before; the baseline shows that. Tests of processes overload a computer if several clones run them at once, so `RUST_TEST_THREADS` has to be limited. Reviewers found what mutations cannot: rules that were missing altogether.
 
-[.cargo/mutants.toml](../../.cargo/mutants.toml) has the settings that are always needed. Tests of the boundary need `--in-place` in a disposable clone, because a copy in a temporary directory would be writable.
+[.cargo/mutants.toml](../../.cargo/mutants.toml) has the settings that are always needed. Tests of the boundary need `--in-place` in a disposable clone, because a copy in a temporary directory would be writable. Always use it: on file systems with copy-on-write, version 27.1.0 makes copies of which no file is executable. The fake CLIs of the tests were then passed over, and the real ones answered. Now the tests make them executable, and nothing that a test starts has a login.
 
 **Recommendation.** For routine mutations of our own code, use cargo-mutants before writing a script or changing the source by hand. List first, pick the few that matter, name the test file with `-C`, and work in a disposable clone. Write custom breakages only for what it cannot express. Rerun a plausible survivor against broader tests, then tell apart a missing assertion, a test that was not selected, equivalent behavior and irrelevant cost. Keep a focused regression for a real gap. It stays optional: no score, no gate, no dependency, no further step in the process.
 

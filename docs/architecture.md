@@ -29,7 +29,7 @@ One Rust executable, no daemon. `engine` and `policy` make every decision, witho
 
 ## 3. Configuration
 
-`Processfile.yaml` sets the format `version`, the `target` branch, named `runtimes` (`type: codex` or `claude-code`), the `runtime` and `prompt` of all `roles` (`planner`, `plan_checker`, `implementer`, `reviewer`, `challenger`, `arbiter`), and the `checks`, each with its `command`, `run_on` (§9) and whether it is `required`. Optional are `research`, `tests`, `review`, `approval`, `limits` (§4) and every `timeout` ([example](../examples/rust-project/Processfile.yaml)).
+`Processfile.yaml` sets the format `version`, the `target` branch, named `runtimes` (`type: codex` or `claude-code`, optionally its `model`), the `runtime` and `prompt` of all `roles` (`planner`, `plan_checker`, `implementer`, `reviewer`, `challenger`, `arbiter`), and the `checks`, each with its `command`, `run_on` (§9) and whether it is `required`. Optional are `research`, `tests`, `review`, `approval`, `limits` (§4) and every `timeout` ([example](../examples/rust-project/Processfile.yaml)).
 
 **Machine settings**, in `settings.yaml` next to the engine's state, belong to the user, never to the repository: more places to write (§6), as `writable`.
 
@@ -48,7 +48,8 @@ A run is **`running`** while a process holds it and works. A technical interrupt
 | Required check failed, or verdict `fix` | Fix request; at its limit, plan request |
 | Replan returns the same plan | Candidate stays; open problems become a fix request |
 | Another limit exhausted; unclear merge (§11); missing information prevents any reasonable plan, as checker or arbiter agrees | `awaiting_human` |
-| Attempt interrupted, usage-limited, incomplete or not started | No evidence; at most two retries, then `paused` |
+| Attempt interrupted, incomplete or not started | No evidence; at most two retries, then `paused` |
+| Usage limit | `paused`, no retry used |
 
 **Limits.** A new base resets plan corrections (2) and reconciliations (2), passing checks reset validation repairs (3), a passing verdict resets review rejections (2), and a replan resets all four. Refreshes (2) count until a person is asked to approve. Replans (2) and stage attempts (40) never reset. `retry` allows 5 more stage attempts, or 1 more of anything else, beyond what was used, until the count resets.
 
@@ -56,7 +57,7 @@ A run is **`running`** while a process holds it and works. A technical interrupt
 
 ## 5. Runtimes and supervision
 
-The CLIs are used as installed, with their login, which reaches no other process, record or log. An agent never writes to the login keychain of macOS. The engine switches off what they load by themselves: hooks, MCP servers, skills, memories, personal instructions and shell settings. Without a switch, the prompt gives the role precedence. Every attempt is a new session, unless it continues an interrupted turn of the same run, stage and role. The attempt records session, model, CLI version and, as far as the CLI shows it, usage. A reported cost is an estimate, not an expense. A login that is paid for by use is refused. A failure of the CLI that the engine does not understand pauses the run at once.
+The CLIs are used as installed, with their login, which reaches no other process, record or log. An agent never writes to the login keychain of macOS. The engine switches off what they load by themselves: hooks, MCP servers, skills, memories, personal instructions and shell settings. Without a switch, the prompt gives the role precedence. Every attempt is a new session, unless it continues an interrupted turn of the same run, stage and role. The attempt records session, model, CLI version and usage, each only if the CLI shows it completely. A reported cost is an estimate, not an expense. A login that is paid for by use is refused. A failure of the CLI that the engine does not understand pauses the run at once.
 
 Each agent and check gets a **supervisor** process that outlives the engine. It holds a lock, records how to recognize the command's process group before that begins, enforces timeout and cancellation, ends what is left, and writes the exit record once nothing is known to be. On Linux, the kernel ends every process of the boundary (§6), also when the supervisor is killed. On macOS, the supervisor ends all descendants it has seen, in any group. Only what certainly belongs to the command is signalled.
 

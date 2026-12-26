@@ -1,11 +1,14 @@
 //! Agents (§5): the command for one turn, and what its output means.
 //!
-//! The only runtime so far is the mock, a hidden command of this program that follows a script. It gets the same workspace
-//! and the same supervision as any other agent, and nothing more is believed about what it returns.
+//! There are three runtimes: Claude Code and Codex (`cli`), and the mock, a hidden command of this program that follows a
+//! script. All get the same workspace, the same instruction and the same supervision, and nothing more is believed about
+//! what they return.
 
-use crate::artifact::{Notes, Research};
-use crate::config::{RuntimeKind, Snapshot};
+use crate::artifact::{Notes, Research, Usage};
+use crate::cli;
+use crate::config::RuntimeKind;
 use crate::engine::StageResult;
+use crate::form::{self, Said};
 use crate::git::{Failure, Git};
 use crate::model::{Flag, Stage};
 use serde::Deserialize;
@@ -13,7 +16,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
 use std::time::Duration;
@@ -22,7 +25,55 @@ use std::time::Duration;
 pub const COMMAND: &str = "__mock";
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
 
-/// What an agent hands in as one JSON file, together with `flags` and `notes`.
+/// What a runtime needs to know to start a turn. The files are in the directory of the attempt.
+pub struct Turn<'a> {
+    pub stage: Stage,
+    /// How often this stage was started, including now.
+    pub number: u32,
+    pub model: Option<&'a str>,
+    /// Whether external sources may be consulted (§8).
+    pub research: bool,
+    pub prompt: &'a Path,
+    /// The form of the answer.
+    pub schema: &'a Path,
+    /// What the mock does.
+    pub script: &'a Path,
+    /// Where the answer goes, in the one place where the agent can write there.
+    pub output: &'a Path,
+}
+
+/// How a turn is started.
+pub struct Invocation {
+    pub program: PathBuf,
+    pub arguments: Vec<String>,
+    pub environment: BTreeMap<String, String>,
+    /// The file that the command reads as its input.
+    pub input: Option<PathBuf>,
+    /// The file that gets everything the command prints, instead of a log that is cut if it is too long.
+    pub output: Option<PathBuf>,
+}
+
+pub fn invocation(kind: RuntimeKind, turn: &Turn) -> Result<Invocation, Failure> {
+    if kind != RuntimeKind::Mock {
+        return Ok(cli::invocation(kind, turn));
+    }
+    let path = |path: &Path| path.to_string_lossy().into_owned();
+    Ok(Invocation {
+        program: std::env::current_exe()?,
+        arguments: vec![
+            COMMAND.into(),
+            path(turn.script),
+            path(turn.output),
+            turn.stage.name(),
+            turn.number.to_string(),
+        ],
+        environment: BTreeMap::new(),
+        input: None,
+        output: None,
+    })
+}
+
+/// What the mock hands in as one JSON file, together with `flags` and `notes`.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Returned {
@@ -39,64 +90,99 @@ struct Returned {
     model: Option<String>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Answer {
-    pub model: Option<String>,
     pub result: Option<StageResult>,
     pub summary: Option<String>,
     pub files: Option<Vec<String>>,
 }
 
-/// The runtime refused to work because the account has no usage left.
-#[derive(Debug, PartialEq, Eq, Deserialize)]
+/// Why a turn has no answer.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Failed {
+    /// What came is no complete answer for the stage. Another attempt may give one.
+    Incomplete(String),
+    /// The account has no usage left.
+    UsageLimited {
+        /// When it can go on, if the runtime says so.
+        resets_at: Option<String>,
+    },
+    /// Nobody can tell from this whether another attempt would help, or what it would cost.
+    Unknown(String),
+}
+
+/// The mock refuses to work because the account has no usage left.
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct UsageLimit {
-    /// When it can go on, if the runtime says so.
+struct UsageLimit {
     #[serde(default)]
-    pub resets_at: Option<String>,
+    resets_at: Option<String>,
 }
 
 #[derive(Debug)]
 pub struct Read {
-    pub limit: Option<UsageLimit>,
-    /// The error says why there is no complete answer for the stage.
-    pub answer: Result<Answer, String>,
+    pub answer: Result<Answer, Failed>,
     /// The risks that a person has to accept. They count even without a complete answer, but bad ones spoil it.
     pub flags: BTreeSet<Flag>,
     /// They are optional, so bad ones never spoil a good answer, and good ones are kept even if there is no answer.
     pub notes: Notes,
+    pub model: Option<String>,
+    pub version: Option<String>,
+    pub session: Option<String>,
+    pub usage: Usage,
 }
 
-/// Reads the output file.
-pub fn read(file: &Path, stage: Stage) -> Read {
-    let content = match fs::metadata(file).map(|file| file.len()) {
-        Err(_) => Err("no output was returned".into()),
-        Ok(size) if size > MAX_BYTES => Err("the output is larger than 16 MiB".into()),
-        Ok(_) => fs::read(file).map_err(|e| format!("the output cannot be read: {e}")),
-    };
-    let malformed = |e: serde_json::Error| format!("malformed output: {e}");
-    let value = content.and_then(|c| serde_json::from_slice::<Value>(&c).map_err(malformed));
-    let mut value = match value {
-        Ok(value) => value,
-        Err(reason) => {
-            return Read {
-                limit: None,
-                answer: Err(reason),
-                flags: BTreeSet::new(),
-                notes: Notes::default(),
-            };
+/// Reads what a turn has returned. `code` is the exit code of the command.
+pub fn read(kind: RuntimeKind, output: &Path, stage: Stage, code: Option<i32>) -> Read {
+    if kind == RuntimeKind::Mock {
+        return read_mock(output, stage, code);
+    }
+    let said = cli::read(kind, output, code);
+    let (answer, flags, notes) = match said.answer {
+        Ok(value) => {
+            let (rest, flags, notes) = open(value);
+            let answer = rest.and_then(|rest| form::read(stage, rest).map_err(malformed));
+            let answer = answer.and_then(|said| match said {
+                Said::Implemented(work) if work.summary.trim().is_empty() => {
+                    Err(malformed("the summary is empty"))
+                }
+                Said::Implemented(work) => Ok(Answer {
+                    result: None,
+                    summary: Some(work.summary),
+                    files: Some(work.files),
+                }),
+                Said::Result(result) => Ok(Answer {
+                    result: Some(result),
+                    ..Answer::default()
+                }),
+            });
+            (answer.map_err(Failed::Incomplete), flags, notes)
         }
+        Err(failed) => (Err(failed), BTreeSet::new(), Notes::default()),
     };
+    Read {
+        answer,
+        flags,
+        notes,
+        model: said.model,
+        version: said.version,
+        session: said.session,
+        usage: said.usage,
+    }
+}
+
+fn malformed(e: impl std::fmt::Display) -> String {
+    format!("malformed output: {e}")
+}
+
+/// Takes flags and notes out of an answer. The rest is an error if the flags are not valid.
+fn open(mut value: Value) -> (Result<Value, String>, BTreeSet<Flag>, Notes) {
     let mut take = |field| {
         value
             .as_object_mut()
             .and_then(|object| object.remove(field))
     };
     let (flags, notes) = (take("flags"), take("notes"));
-    let limit = take("usage_limit").and_then(|limit| UsageLimit::deserialize(limit).ok());
-    let limit = limit.map(|limit| UsageLimit {
-        resets_at: limit.resets_at.filter(|time| is_time(time)),
-    });
     // Each one is taken by itself, so that a misspelled one does not hide another.
     let items = flags
         .as_ref()
@@ -109,14 +195,53 @@ pub fn read(file: &Path, stage: Stage) -> Read {
         Ok(BTreeSet::new()),
         serde_json::from_value::<BTreeSet<Flag>>,
     );
-    let answer = all.and_then(|_| serde_json::from_value(value));
-    let answer = answer.map_err(malformed);
-    Read {
-        limit,
-        answer: answer.and_then(|answer| check_answer(answer, stage)),
-        flags: valid,
-        notes: notes.map_or_else(Notes::default, read_notes),
-    }
+    let notes = notes.map_or_else(Notes::default, read_notes);
+    (all.map(|_| value).map_err(malformed), valid, notes)
+}
+
+/// Reads the output file of the mock.
+fn read_mock(file: &Path, stage: Stage, code: Option<i32>) -> Read {
+    let content = match fs::metadata(file).map(|file| file.len()) {
+        Err(_) => Err("no output was returned".into()),
+        Ok(size) if size > MAX_BYTES => Err("the output is larger than 16 MiB".into()),
+        Ok(_) => fs::read(file).map_err(|e| format!("the output cannot be read: {e}")),
+    };
+    let mut read = Read {
+        answer: Err(Failed::Incomplete(String::new())),
+        flags: BTreeSet::new(),
+        notes: Notes::default(),
+        model: None,
+        version: None,
+        session: None,
+        usage: Usage::default(),
+    };
+    let value = content.and_then(|c| serde_json::from_slice::<Value>(&c).map_err(malformed));
+    let answer = value.and_then(|value| {
+        let (rest, flags, notes) = open(value);
+        (read.flags, read.notes) = (flags, notes);
+        rest
+    });
+    let answer = answer.map(|mut value| {
+        let limit = value.as_object_mut().and_then(|o| o.remove("usage_limit"));
+        (value, limit.and_then(|l| UsageLimit::deserialize(l).ok()))
+    });
+    read.answer = match (answer, code) {
+        (Ok((_, Some(UsageLimit { resets_at }))), _) => Err(Failed::UsageLimited {
+            resets_at: resets_at.filter(|time| is_time(time)),
+        }),
+        (_, Some(code)) if code != 0 => Err(Failed::Incomplete(format!("exit code {code}"))),
+        (_, None) => Err(Failed::Incomplete("ended by a signal".into())),
+        (Err(reason), _) => Err(Failed::Incomplete(reason)),
+        (Ok((value, None)), _) => {
+            let returned = serde_json::from_value(value).map_err(malformed);
+            let answer = returned.and_then(|mut returned: Returned| {
+                read.model = returned.model.take();
+                check_answer(returned, stage)
+            });
+            answer.map_err(Failed::Incomplete)
+        }
+    };
+    read
 }
 
 /// Whether this looks like a date and time, such as `2030-01-31T18:00:00Z`. It is only ever shown to people.
@@ -141,7 +266,6 @@ fn check_answer(returned: Returned, stage: Stage) -> Result<Answer, String> {
         return Err(format!("the output is no answer for `{}`", stage.name()));
     }
     Ok(Answer {
-        model: returned.model,
         result: returned.result,
         summary: returned.summary,
         files: returned.files,
@@ -182,27 +306,6 @@ fn take<T: DeserializeOwned>(item: Value, into: &mut Vec<T>, valid: fn(&T) -> bo
     let taken = item.is_some();
     into.extend(item);
     taken
-}
-
-/// The arguments of this program for a turn of the mock.
-pub fn mock_arguments(script: &Path, output: &Path, stage: &str, turn: u32) -> Vec<String> {
-    let path = |path: &Path| path.to_string_lossy().into_owned();
-    vec![
-        COMMAND.into(),
-        path(script),
-        path(output),
-        stage.into(),
-        turn.to_string(),
-    ]
-}
-
-/// Real runtimes follow in milestone 1b.
-pub fn is_available(kind: RuntimeKind) -> bool {
-    kind == RuntimeKind::Mock
-}
-
-pub fn mock_script<'a>(snapshot: &'a Snapshot, script: Option<&str>) -> &'a str {
-    script.map_or("", |path| snapshot.file(path))
 }
 
 /// For each stage, the actions of its first turn, its second, and so on.

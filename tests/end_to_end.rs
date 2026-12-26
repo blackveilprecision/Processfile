@@ -738,11 +738,13 @@ fn unsupported_projects_are_refused_before_anything_starts() {
         "type: mock, script: .processfile/mock.yaml",
         "type: codex",
     );
+    project.git(&["update-index", "--force-remove", "module"]);
     project.git(&["add", "Processfile.yaml"]);
     project.git(&["commit", "--quiet", "-m", "Real agents"]);
     let result = project.cli(&["run", "--input", "../task.md"]);
     assert_eq!(result.code, 2);
-    assert!(result.text.contains("milestone 1b"), "{}", result.text);
+    let reason = "runtimes.mock: `codex` does not run";
+    assert!(result.text.contains(reason), "{}", result.text);
     assert!(!project.home().exists());
 }
 

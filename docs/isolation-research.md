@@ -214,7 +214,7 @@ We first counted 28 turns, which mixed these. The CLIs reported no key that is p
 | Unknown model, no login | Exit code 1 and a clear message. No login is found without a model (`claude auth status`, `codex login status`) |
 
 Also seen:
-- **Usage.** Claude Code reports tokens per call, but the cost of the whole session. Codex reports the tokens of the whole session, and no cost. A Claude Code that did not know the model estimated about twice the cost.
+- **Usage.** Claude Code reports tokens per call, but the cost of the whole session. Codex reports the tokens of the whole session, and no cost. It leaves out agents that it started itself **[E]**, so the usage of such a turn is unknown. Nor does its output say whether paid credits were used. A Claude Code that did not know the model estimated about twice the cost.
 - **Limits.** Claude Code reports with each turn how much of its limits is used and when they reset. No limit was reached.
 - **Renewal on macOS.** Claude Code keeps its login in the keychain, whose file is written by the program itself. The problem was shown **only with a dummy keychain**: writing a new entry failed within the boundary, and worked with an exception for this one file and its temporary ones. A real login of Claude Code was used, but none was renewed, so no real renewal was seen to fail. The exception is not part of the design (§9). The prototype has it only for experiments, with `--keychain`.
 - **Judgment.** Both runs of Codex called missing tests "lost validation", although nothing had been lost. The arbiter cited its own test as the result of a check, which does not exist. The engine marks such a reference (§7 of the architecture), and the prompts have to define both (#23).

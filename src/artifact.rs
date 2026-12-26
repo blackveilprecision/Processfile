@@ -2,11 +2,12 @@
 
 use crate::engine::{StageResult, Work};
 use crate::model::{Digest, Flag, Reference};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The version of the format below. Raise it with every change that older files or programs would not understand.
-pub const VERSION: u32 = 8;
+pub const VERSION: u32 = 9;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -184,19 +185,41 @@ pub enum Checkout {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Agent {
+    /// Its name in the process definition.
     pub runtime: String,
+    /// What the CLI says, or else what the definition asks for.
     pub model: Option<String>,
+    /// What the CLI says about itself.
+    pub version: Option<String>,
+    /// Every attempt has a new one.
+    pub session: Option<String>,
+    pub usage: Usage,
+}
+
+/// What a CLI reports about the use of an attempt. What it does not report is `None`, never zero. Its numbers are totals of a
+/// session, and the session is that of the attempt, so attempts can be added up.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Usage {
+    /// All tokens that went in, including those that were cached.
+    pub input: Option<u64>,
+    /// How many of them were read from a cache.
+    pub cached: Option<u64>,
+    pub output: Option<u64>,
+    /// What the CLI estimates that this would cost, in millionths of a dollar. With a subscription, nobody pays it.
+    pub estimated_cost: Option<u64>,
 }
 
 /// What an agent may add to its result, or leave behind without one. All of it is optional, and none of it ever reaches the
 /// engine.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Notes {
     pub feedback: Vec<Feedback>,
     pub judgments: Vec<Classified>,
     pub research: Vec<Research>,
     /// How many items were left out, because they were malformed or more than allowed.
+    #[schemars(skip)]
     pub dropped: u32,
 }
 
@@ -213,7 +236,7 @@ impl Notes {
 }
 
 /// An observation about the process itself.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Feedback {
     pub category: String,
@@ -223,7 +246,7 @@ pub struct Feedback {
 }
 
 /// A judgment that the agent had to make.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Classified {
     pub question: String,
@@ -233,7 +256,7 @@ pub struct Classified {
 }
 
 /// §8. An entry without a source is not valid.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Research {
     pub question: String,
@@ -244,7 +267,7 @@ pub struct Research {
     pub uncertainty: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Source {
     pub location: String,

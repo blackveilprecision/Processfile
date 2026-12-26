@@ -1,0 +1,20 @@
+# The process of the example with real agents: each result is checked by the other CLI. README.md says how to use it.
+# A run without problems takes 4 turns of your subscriptions. The low limits keep one with problems at about 10.
+version: 1
+target: main
+runtimes:
+  claude: { type: claude-code, model: claude-sonnet-5-6 }
+  codex:  { type: codex, model: gpt-6.3-astra }
+roles:
+  planner:      { runtime: claude, prompt: .processfile/plan.md, timeout: 10m }
+  plan_checker: { runtime: codex,  prompt: .processfile/check-plan.md, timeout: 10m }
+  implementer:  { runtime: codex,  prompt: .processfile/implement.md, timeout: 10m }
+  reviewer:     { runtime: claude, prompt: .processfile/review.md, timeout: 10m }
+  challenger:   { runtime: codex,  prompt: .processfile/challenge.md, timeout: 10m }
+  arbiter:      { runtime: claude, prompt: .processfile/arbitrate.md, timeout: 10m }
+checks:
+  behavior: { command: sh test.sh, run_on: [post_implementation], required: true, timeout: 1m,
+              trusted_files: [test.sh] }
+  syntax:   { command: sh -n greet.sh, run_on: [pre_merge], required: true, timeout: 1m }
+tests:    { paths: ["tests/**"] }
+limits:   { plan_corrections: 1, validation_repairs: 1, review_rejections: 1, replans: 1, retries: 1, stage_attempts: 12 }
