@@ -1488,8 +1488,10 @@ fn run_that_is_killed_at_any_point_ends_like_one_that_is_not() {
             let command = command.env("PROCESSFILE_FAULT", format!("#{point}"));
             let output = command.output().unwrap();
             if output.status.signal() != Some(9) {
-                // There are no more points.
-                assert_eq!(output.status.code(), Some(0));
+                // There are no more points. If it paused instead, its status says why.
+                let said = [output.stdout, output.stderr].concat();
+                let said = String::from_utf8_lossy(&said);
+                assert_eq!(output.status.code(), Some(0), "{said}");
                 return;
             }
             points.fetch_add(1, Ordering::SeqCst);

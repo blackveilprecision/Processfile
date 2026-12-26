@@ -9,19 +9,23 @@ use crate::config::{Problem, Snapshot};
 use crate::engine::{self, End, Event, MergeFound, MergeResult, Refused, Run, StageResult};
 use crate::model::{Digest, Process, Severity};
 use crate::provenance::{self, Decision};
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior, params,
+};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{collections::BTreeSet, fmt};
 
 /// Marks the database as ours ("PrFi").
 const APPLICATION: i32 = 0x5072_4669;
 /// The version of the stored form of `Run`. Raise it with every change that older state cannot be read with.
 const STATE_VERSION: u32 = 8;
+/// How long to wait for other programs that write.
+const BUSY: Duration = Duration::from_secs(10);
 /// The schema, one step per version. Steps are only ever added.
 const MIGRATIONS: [&str; 5] = [
     include_str!("schema.sql"),
@@ -237,9 +241,16 @@ impl Store {
         let artifacts = directory.join("artifacts");
         create_private(&artifacts)?;
         let mut db = Connection::open(directory.join("processfile.db"))?;
-        db.busy_timeout(Duration::from_secs(10))?;
+        db.busy_timeout(BUSY)?;
         migrate(&mut db, &MIGRATIONS)?;
-        db.pragma_update(None, "journal_mode", "wal")?;
+        // If several programs do this first at the same time, SQLite refuses at once, without waiting as it does elsewhere.
+        let begin = Instant::now();
+        while let Err(e) = db.pragma_update(None, "journal_mode", "wal") {
+            if e.sqlite_error_code() != Some(ErrorCode::DatabaseBusy) || begin.elapsed() > BUSY {
+                return Err(e.into());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
         // A commit must survive a power failure, because work outside is started right after it.
         db.pragma_update(None, "synchronous", if flush { "full" } else { "off" })?;
         db.pragma_update(None, "fullfsync", flush)?;

@@ -383,21 +383,28 @@ fn replay_is_not_confused_by_events_that_are_added_meanwhile() {
     }
     let directory = mirror(&mut sim).directory.path().to_path_buf();
     let done = std::sync::atomic::AtomicBool::new(false);
+    let replays = std::sync::atomic::AtomicU32::new(0);
     let order = std::sync::atomic::Ordering::SeqCst;
-    let replays = std::thread::scope(|scope| {
+    std::thread::scope(|scope| {
         let reader = scope.spawn(|| {
             let store = Store::open(&directory).unwrap();
-            let mut replays = 0;
             while !done.load(order) {
                 store.replay("run").unwrap();
-                replays += 1;
+                replays.fetch_add(1, order);
             }
-            replays
         });
-        sim.drive();
+        // After each replay, the next one has begun already when something is added, however fast that is.
+        let mut seen = 0;
+        while sim.step() {
+            while replays.load(order) == seen && !reader.is_finished() {
+                std::thread::yield_now();
+            }
+            seen = replays.load(order);
+        }
         done.store(true, order);
-        reader.join().unwrap()
+        reader.join().unwrap();
     });
+    let replays = replays.into_inner();
     assert!(replays > 20, "{replays}");
 }
 

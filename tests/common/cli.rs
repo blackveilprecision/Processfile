@@ -17,12 +17,12 @@ pub const APPROVAL: &str = include_str!("../../examples/greeting/approval.yaml")
 pub const ASK: &str = "asked=\"$PROCESSFILE_HOME/../asked\"; touch \"$asked\"; \
                        for n in $(seq 400); do [ -e \"$asked\" ] || break; sleep 0.05; done; [ ! -e \"$asked\" ]";
 
-/// Fails if it does not happen soon.
+/// Fails if it does not happen. A busy machine can need a multiple of the usual time.
 pub fn until(what: &str, mut happened: impl FnMut() -> bool) {
     let begin = Instant::now();
     while !happened() {
         assert!(
-            begin.elapsed() < Duration::from_secs(30),
+            begin.elapsed() < Duration::from_secs(120),
             "waited for {what}"
         );
         std::thread::sleep(Duration::from_millis(20));

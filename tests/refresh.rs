@@ -1013,7 +1013,10 @@ fn killed_at_every_point(way: Way) {
             let command = command.env("PROCESSFILE_FAULT", format!("#{point}"));
             let output = command.output().unwrap();
             if output.status.signal() != Some(9) {
-                assert_eq!(output.status.code(), Some(end));
+                // If it paused instead, its status says why.
+                let said = [output.stdout, output.stderr].concat();
+                let said = String::from_utf8_lossy(&said);
+                assert_eq!(output.status.code(), Some(end), "{said}");
                 return;
             }
             let run = project.latest().unwrap();
