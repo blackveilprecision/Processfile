@@ -218,18 +218,15 @@ fn finding() -> Value {
 /// The real ones have no login in tests, wherever they are installed. This only asks for the login, and no model.
 #[test]
 fn no_test_can_use_a_subscription() {
-    for (program, arguments, no) in [
-        ("claude", ["auth", "status"], "\"loggedIn\": false"),
-        ("codex", ["login", "status"], "Not logged in"),
+    for (program, arguments) in [
+        ("claude", ["auth", "status"]),
+        ("codex", ["login", "status"]),
     ] {
         let mut command = cli::command(program);
         command.env("PATH", std::env::var("PATH").unwrap());
         match command.args(arguments).output() {
-            Ok(output) => {
-                let said = [output.stdout, output.stderr].concat();
-                let said = String::from_utf8_lossy(&said);
-                assert!(said.contains(no), "{said}");
-            }
+            // Without this, the engine starts none.
+            Ok(output) => assert!(!output.status.success(), "{output:?}"),
             Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::NotFound),
         }
         // And they are not what is found, even if the fakes were copied without their permissions.
@@ -383,8 +380,13 @@ fn all_roles_take_part_in_one_run_from_plan_to_merge() {
     );
     assert_eq!(cited[1], lines());
 
+    // The merge needs no agent, not even its login.
+    for cli in ["claude", "codex"] {
+        agents.write(&format!("{cli}.login-fails"), "");
+    }
     let result = agents.approve(&run);
     assert_eq!(result.code, 0, "{}", result.text);
+    assert_eq!(agents.calls(), turns);
     assert_eq!(
         project.git(&["show", "main:tests/name.sh"]),
         "test \"$(sh greet.sh Ada)\" = \"Hello, Ada\""
@@ -554,6 +556,27 @@ fn nothing_starts_without_a_login_of_a_subscription() {
         );
         assert!(!agents.project.home().exists() && agents.calls().is_empty());
     });
+
+    // It names a subscription, and fails nevertheless. Both are needed, before the run and before a later turn.
+    for cli in ["claude", "codex"] {
+        let reason = "status` names a login, but failed";
+        for (fails, reason) in [("login", reason), ("version", "does not run")] {
+            let agents = Agents::new([cli; 6]);
+            agents.write(&format!("{cli}.{fails}-fails"), "");
+            let result = agents.cli(&RUN, &[]);
+            assert_eq!(result.code, 2, "{}", result.text);
+            assert!(result.text.contains(reason), "{}", result.text);
+            assert!(!agents.project.home().exists() && agents.calls().is_empty());
+        }
+
+        let agents = Agents::new([cli; 6]);
+        let fails = format!("touch \"$here/{cli}.login-fails\"");
+        agents.turn(cli, "plan-1", &fails, Turn::Answers(plan()));
+        let result = agents.cli(&RUN, &[]);
+        assert_eq!(result.code, 10, "{}", result.text);
+        assert!(result.text.contains(reason), "{}", result.text);
+        assert_eq!(agents.calls(), ["plan-1"]);
+    }
 
     // Only what a role uses has to be there.
     let agents = Agents::new(["codex"; 6]);

@@ -97,12 +97,21 @@ pub fn examine(kind: RuntimeKind, boundary: &Boundary) -> Result<String, String>
             "`{name}` does not run. Is it installed, and on the `PATH`? {reason}"
         ));
     }
+    let arguments = match kind {
+        RuntimeKind::Codex => ["login", "status"],
+        _ => ["auth", "status"],
+    };
+    let (succeeded, said, complained) = ask(&arguments)?;
     match kind {
-        RuntimeKind::Codex => {
-            let (_, said, complained) = ask(&["login", "status"])?;
-            codex_login(&format!("{said}\n{complained}"))?;
-        }
-        _ => claude_login(&ask(&["auth", "status"])?.1)?,
+        RuntimeKind::Codex => codex_login(&format!("{said}\n{complained}"))?,
+        _ => claude_login(&said)?,
+    }
+    // What it says about a login only counts if it could examine it. The output is not shown, as it can name an account.
+    if !succeeded {
+        let command = format!("{name} {}", arguments.join(" "));
+        return Err(format!(
+            "`{command}` names a login, but failed, so it is not used. Try `{command}` by hand, or log in again"
+        ));
     }
     Ok(excerpt(&version))
 }

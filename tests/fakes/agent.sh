@@ -2,12 +2,14 @@
 # Plays `claude` or `codex` as tests/agents.rs has prepared it, and notes how it was called.
 name=$(basename "$0")
 here=$(cd "$(dirname "$0")/.." && pwd)
-case "$*" in
---version)
+case "$name $*" in
+*" --version")
     cat "$here/$name.version"
+    [ ! -e "$here/$name.version-fails" ] || exit 1
     exit ;;
-"auth status" | "login status")
+"claude auth status" | "codex login status")
     cat "$here/$name.login"
+    [ ! -e "$here/$name.login-fails" ] || exit 1
     # A real one says no by its exit code as well.
     ! grep -Eq '"loggedIn": *false|^Not logged in' "$here/$name.login"
     exit ;;
