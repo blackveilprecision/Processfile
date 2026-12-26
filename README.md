@@ -107,11 +107,13 @@ processfile run --input "$task"
 
 | What happened | What the run does |
 |---|---|
-| An agent's turn was cut off, by a crash or by whoever killed it | The turn continues in its session. If the CLI cannot do that, a new session begins with the files as they are. After two repetitions in a row, the run pauses |
+| An agent's turn was cut off, by a crash or by whoever killed it | The turn continues in its session, or in a new one if the CLI cannot do that. It may repeat its last command. After two repetitions in a row, the run pauses |
 | An agent gave no usable answer, or reached its time limit | A new session tries again. After two repetitions in a row, the run pauses |
 | The subscription has no usage left | The run pauses and shows the reset time, if the CLI names it. `resume` after that continues the session |
 | A CLI failed in a way that Processfile does not know, or has no login | The run pauses at once and says where the output is. Look at it before you use `resume` |
 | Work needs your approval, or a limit is used up | The run waits, and lists what you can decide |
+
+An implementer that is started again finds its files as they were, in the same session or a new one. Every other role starts with a fresh copy of the repository, so do not count on anything that it had changed there.
 
 `limits.retries` changes the number of repetitions. Being cut off never uses up the retries of failures, or the other way round, but every start of a CLI uses your subscription.
 

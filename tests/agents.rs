@@ -851,18 +851,39 @@ fn demanded(prompt: &str) -> Vec<String> {
     lines.map(String::from).collect()
 }
 
+fn numbers(text: &str) -> Vec<u32> {
+    let words = text.split(|c: char| !c.is_ascii_digit());
+    words.filter_map(|word| word.parse().ok()).collect()
+}
+
+/// The findings that a line of the demands is about.
+fn about(line: Option<&String>) -> Vec<u32> {
+    let named = line.and_then(|line| line.split_once("the findings "));
+    // The rest of the line explains the answers.
+    numbers(named.map_or("", |(_, rest)| rest.split([':', 'w']).next().unwrap()))
+}
+
+/// The demands without one line, or without one of the findings that an arbiter has to rule on, and what is missing.
+fn incomplete(demands: &[String]) -> Vec<(String, Vec<String>)> {
+    let mut all = Vec::new();
+    for (at, line) in demands.iter().enumerate() {
+        let mut rest = demands.to_vec();
+        rest.remove(at);
+        all.push((line.clone(), rest));
+        for id in about(Some(line).filter(|line| line.starts_with("`rulings`"))) {
+            let mut others = about(Some(line));
+            others.retain(|other| *other != id);
+            let mut rest = demands.to_vec();
+            rest[at] = format!("`rulings`: the findings {others:?}");
+            all.push((format!("{id} in {line}"), rest));
+        }
+    }
+    all
+}
+
 /// An answer to exactly these demands, by somebody who knows nothing else.
 fn answer_to(stage: &str, turn: u32, demands: &[String]) -> Value {
-    let numbers = |text: &str| -> Vec<u32> {
-        let words = text.split(|c: char| !c.is_ascii_digit());
-        words.filter_map(|word| word.parse().ok()).collect()
-    };
     let find = |start: &str| demands.iter().find(|line| line.starts_with(start));
-    let about = |line: Option<&String>| {
-        let named = line.and_then(|line| line.split_once("the findings "));
-        // The rest of the line explains the answers.
-        numbers(named.map_or("", |(_, rest)| rest.split([':', 'w']).next().unwrap()))
-    };
     let refuted = json!({ "conclusion": "Refuted", "evidence": [lines()] });
     match stage {
         "arbitrate_plan" => {
@@ -890,12 +911,15 @@ fn answer_to(stage: &str, turn: u32, demands: &[String]) -> Value {
                     json!({ "finding": id, "recheck": { answer: { "evidence": [lines()] } } })
                 })
                 .collect();
-            let mut raised = finding();
-            raised["finding"]["summary"] = format!("Seen in turn {turn}.").into();
-            if find("a `relation`").is_some() {
-                raised["relation"] = "New".into();
-            }
-            json!({ "findings": [raised], "assessments": assessments, "rechecks": rechecks })
+            let raised = ["One", "Another one"].map(|which| {
+                let mut raised = finding();
+                raised["finding"]["summary"] = format!("{which}, seen in turn {turn}.").into();
+                if find("a `relation`").is_some() {
+                    raised["relation"] = "New".into();
+                }
+                raised
+            });
+            json!({ "findings": raised, "assessments": assessments, "rechecks": rechecks })
         }
         "challenge" => {
             let answers = about(find("`answers`"));
@@ -956,15 +980,14 @@ fn agents_are_told_what_the_engine_demands() {
         ("challenge", 1, Some(&["fix"][..])),
         ("review", 3, None),
         ("challenge", 1, None),
+        ("arbitrate", 1, None),
     ] {
         let number = turns.entry(stage.into()).or_default();
         *number += 1;
         let prompt = agents.call(&format!("{stage}-{number}"), "prompt");
         let demanded = demanded(&prompt);
         assert_eq!(demanded.len(), expected, "{stage}: {demanded:#?}");
-        for without in 0..demanded.len() {
-            let mut rest = demanded.clone();
-            let line = rest.remove(without);
+        for (line, rest) in incomplete(&demanded) {
             *number += 1;
             let name = format!("{stage}-{number}");
             turn(&name, "", answer_to(stage, *number, &rest));
@@ -979,11 +1002,14 @@ fn agents_are_told_what_the_engine_demands() {
             assert_eq!(noted, format!("{stage} unanswered claude-code 2.1.358"));
         }
         *number += 1;
-        turn(
-            &format!("{stage}-{number}"),
-            "",
-            answer_to(stage, *number, &demanded),
-        );
+        let mut answer = answer_to(stage, *number, &demanded);
+        if stage == "challenge" && then.is_none() {
+            // The last one cannot tell, so an arbiter has to.
+            for answer in answer["answers"].as_array_mut().unwrap() {
+                answer["answer"]["conclusion"] = "Uncertain".into();
+            }
+        }
+        turn(&format!("{stage}-{number}"), "", answer);
         let result = resume();
         let next = agents
             .place("calls")
@@ -994,7 +1020,15 @@ fn agents_are_told_what_the_engine_demands() {
             let result = decide(decision);
             assert_eq!(result.code, 10, "{}", result.text);
         }
+        if stage == "arbitrate" {
+            // Several findings were in dispute, and nothing is left but the approval.
+            assert!(about(demanded.first()).len() > 1, "{demanded:#?}");
+            assert_eq!(result.code, 11, "{}", result.text);
+            let reason = &project.status(&run)["reason"];
+            assert!(reason.to_string().contains("real agents took part"));
+        }
     }
+    assert_eq!(turns["arbitrate"], 8);
 }
 
 /// A login that is paid for by use, or none, and nothing starts: neither a run nor the next turn of one.
