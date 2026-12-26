@@ -1,0 +1,179 @@
+#[path = "common/cli.rs"]
+mod cli;
+
+use cli::{APPROVAL, ASK, AUTOMATIC, Project, RUN, until};
+use rusqlite::{Connection, types::Value};
+use std::fs;
+
+fn database(project: &Project) -> Connection {
+    Connection::open(project.home().join("processfile.db")).unwrap()
+}
+
+fn snapshot(project: &Project) -> (Vec<Vec<Value>>, Vec<std::path::PathBuf>, String, String) {
+    let db = database(project);
+    let mut data = Vec::new();
+    for table in ["runs", "events", "decisions", "artifacts"] {
+        let mut query = db
+            .prepare(&format!("SELECT * FROM {table} ORDER BY rowid"))
+            .unwrap();
+        let columns = query.column_count();
+        let mut rows = query.query([]).unwrap();
+        while let Some(row) = rows.next().unwrap() {
+            data.push((0..columns).map(|i| row.get(i).unwrap()).collect());
+        }
+    }
+    let mut files: Vec<_> = fs::read_dir(project.home().join("artifacts"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    files.sort();
+    (data, files, project.main(), project.changes())
+}
+
+fn report(project: &Project, run: &str) -> String {
+    let before = snapshot(project);
+    let result = project.cli(&["report", run]);
+    assert_eq!(result.code, 0, "{}", result.text);
+    assert_eq!(before, snapshot(project));
+    result.text
+}
+
+#[test]
+fn counts_retries_and_names_missing_usage() {
+    let project = Project::new(&AUTOMATIC.replace("review:", "review:\n  - - exit: 1"));
+    let text = report(&project, &project.run(0));
+    for expected in [
+        "review: 2 attempts",
+        "plan: 1 attempt,",
+        "did not succeed: incomplete: exit code 1",
+        "Waiting for a person\n  none",
+        "Total: input tokens unknown (of which cached unknown), output tokens unknown, estimated cost unknown",
+        "attempt 5 (review,",
+        "attempt 6 (review,",
+    ] {
+        assert!(text.contains(expected), "{text}");
+    }
+    assert!(text.contains(&format!("Merged as: {}", project.main())));
+    assert!(!text.contains("tokens 0") && !text.contains("$0"));
+}
+
+#[test]
+fn approval_ends_a_ten_minute_wait() {
+    let project = Project::new(APPROVAL);
+    let run = project.run(11);
+    let text = report(&project, &run);
+    assert!(text.contains("This run has not ended"));
+    assert!(text.contains("not ended (incomplete): approval of the merge"));
+    assert!(text.contains("Total: incomplete"));
+    project.decide(&run, "approve", 0);
+    let inspected = project.inspect(&run);
+    let events = inspected["events"].as_array().unwrap();
+    let decision = events
+        .iter()
+        .find(|e| !e["entry"]["Event"]["Decided"].is_null())
+        .unwrap();
+    let db = database(&project);
+    db.execute("DROP TRIGGER events_keep", []).unwrap();
+    db.execute(
+        "UPDATE events SET recorded_at = strftime('%Y-%m-%dT%H:%M:%fZ',
+         1700000000 + sequence + CASE WHEN sequence >= ?1 THEN 599 ELSE 0 END, 'unixepoch')",
+        [decision["sequence"].as_i64().unwrap()],
+    )
+    .unwrap();
+    let text = report(&project, &run);
+    assert!(text.contains("10m 0.000s: approval of the merge"), "{text}");
+    assert!(text.contains("Total: 10m 0.000s"));
+    assert!(text.contains("approve, in answer to: approval of the merge, because"));
+    assert!(text.contains(&format!(": 10m {}.000s\n", events.len() - 2)));
+    let count = events
+        .iter()
+        .filter(|e| !e["entry"]["Event"]["Started"].is_null())
+        .count();
+    assert_eq!(text.matches("1 attempt, 1.000s").count(), count);
+    assert_eq!(text.matches(": 1.000s, succeeded").count(), count);
+}
+
+#[test]
+fn leaves_a_running_attempt_alone() {
+    let script = AUTOMATIC.replace(
+        "review:\n  - - return:",
+        &format!("review:\n  - - run: '{ASK}'\n    - return:"),
+    );
+    let project = Project::new(&script);
+    let mut child = project.start(&RUN);
+    let asked = project.path("../asked");
+    until("review", || asked.exists());
+    let text = report(&project, &project.latest().unwrap());
+    fs::remove_file(asked).unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+    assert!(text.contains("review: 1 attempt, incomplete"));
+    let line = text.lines().find(|l| l.contains("attempt 5:")).unwrap();
+    assert!(
+        line.contains("started ") && line.ends_with(", under way, incomplete"),
+        "{line}"
+    );
+}
+
+#[test]
+fn technical_pause_is_separate() {
+    let project = Project::new(&AUTOMATIC.replace("review:", "review:\n  - - limit_usage: null"));
+    let run = project.run(10);
+    let text = report(&project, &run);
+    assert!(text.contains("Waiting for a person\n  none"));
+    assert!(text.contains("not ended (incomplete): review: usage limit"));
+    assert!(text.contains("did not succeed: usage limit reached"));
+    assert_eq!(project.cli(&["resume", &run]).code, 0);
+    let text = report(&project, &run);
+    let pause = text
+        .split_once("Pauses for technical reasons\n")
+        .unwrap()
+        .1
+        .lines()
+        .next()
+        .unwrap();
+    assert!(pause.contains(" to ") && pause.contains("s: review: usage limit"));
+}
+
+#[test]
+fn findings_rulings_and_decisions() {
+    let project = Project::new(include_str!("../examples/greeting/dispute.yaml"));
+    let run = project.run(11);
+    let text = report(&project, &run);
+    for expected in [
+        "1 [High] Fixed",
+        "2 [High] Allowed",
+        "Ruling in attempt 13: Uncertain",
+        "chose Proceed",
+        "About finding 2: Does a script depend",
+    ] {
+        assert!(text.contains(expected), "{text}");
+    }
+    project.decide(&run, "cancel", 12);
+    let text = report(&project, &run);
+    assert!(text.contains(": stopped\n  Reason: a person cancelled the run"));
+    assert!(text.contains("cancel, in answer to: approval"));
+}
+
+#[test]
+fn readable_with_other_rules_and_a_missing_record() {
+    let project = Project::new(AUTOMATIC);
+    let run = project.run(0);
+    let db = database(&project);
+    db.execute_batch("DROP TRIGGER events_keep; UPDATE events SET rules=99;")
+        .unwrap();
+    assert!(report(&project, &run).contains("other rules (99)"));
+    let inspected = project.inspect(&run);
+    let plan = inspected["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["content"]["Output"]["work"]["attempt"] == 1)
+        .unwrap();
+    let digest = plan["artifact"].as_str().unwrap();
+    fs::remove_file(project.home().join(format!("artifacts/{digest}.json"))).unwrap();
+    assert!(report(&project, &run).contains("attempt 1 (plan, record unreadable)"));
+    assert_eq!(
+        project.cli(&["report", "nobody"]).code,
+        project.cli(&["inspect", "nobody"]).code
+    );
+}

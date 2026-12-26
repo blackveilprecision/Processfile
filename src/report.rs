@@ -1,17 +1,20 @@
-//! What `status` and `inspect` show.
+//! What `status`, `inspect` and `report` show.
+
+mod one_run;
+pub use one_run::one_run;
 
 use processfile::artifact::{
     Agent, Body, Checkout, Ending, Files, Log, Output, Research, Resolution, Side, Usage,
 };
 use processfile::engine::{
-    Action, End, Event, Next, PauseReason, Refresh, Run, StageResult, Status, Subject,
-    TrackedFinding, Wait,
+    Action, End, Event, Next, PauseReason, ProvisionalDecision, Refresh, Run, StageResult, Status,
+    Subject, TrackedFinding, Wait,
 };
 use processfile::executor::{self, Outside};
 use processfile::git::Failure;
 use processfile::model::{
     Assessment, Finding, FindingId, Judgment, PathReason, PlanRuling, Raised, Recheck, Reference,
-    Relation, Stage,
+    Relation, Ruling, Stage,
 };
 use processfile::policy::ApprovalReason;
 use processfile::provenance::Kind;
@@ -80,8 +83,8 @@ fn commands(run: &Run, busy: bool) -> Vec<String> {
 }
 
 /// The rules that a run was decided by, if this program has others.
-fn other_rules(history: &[Recorded]) -> Option<u32> {
-    let rules = history.last()?.rules;
+fn other_rules(last: Option<&Recorded>) -> Option<u32> {
+    let rules = last?.rules;
     (rules != processfile::engine::RULES).then_some(rules)
 }
 
@@ -95,6 +98,14 @@ fn state(run: &Run, home: &Path, busy: bool) -> (&'static str, String) {
         Status::Running => ("running", occupied()),
         Status::Completed => ("completed", String::new()),
         Status::Stopped => ("stopped", occupied()),
+        Status::Paused { .. } => ("paused", why(run.status())),
+        Status::AwaitingHuman(_) => ("awaiting_human", why(run.status())),
+    }
+}
+
+fn why(status: &Status) -> String {
+    match status {
+        Status::Running | Status::Completed | Status::Stopped => String::new(),
         Status::Paused { stage, reason } => {
             let reason = match reason {
                 PauseReason::Blocked(reason) => reason.clone(),
@@ -104,27 +115,24 @@ fn state(run: &Run, home: &Path, busy: bool) -> (&'static str, String) {
                     None => "usage limit, and it is not known until when".into(),
                 },
             };
-            ("paused", format!("{}: {reason}", stage.name()))
+            format!("{}: {reason}", stage.name())
         }
-        Status::AwaitingHuman(wait) => {
-            let reason = match wait {
-                Wait::Approval(reasons) => {
-                    let reasons: Vec<_> = reasons.iter().map(explain).collect();
-                    format!("approval of the merge, because {}", reasons.join("; "))
-                }
-                Wait::MissingInformation(what) => format!("missing information: {what}"),
-                Wait::PlanDeadlock(points) => {
-                    format!("the plan is still disputed: {}", points.join("; "))
-                }
-                Wait::Limit(limit) => format!("a limit is used up: {limit:?}"),
-                Wait::UnknownMergeOutcome => {
-                    "it is unknown whether the merge happened. Look at the target, and say what you know: `merged`, \
-                     even if it was undone, or `not-merged`. `retry` only looks again"
-                        .into()
-                }
-            };
-            ("awaiting_human", reason)
-        }
+        Status::AwaitingHuman(wait) => match wait {
+            Wait::Approval(reasons) => {
+                let reasons: Vec<_> = reasons.iter().map(explain).collect();
+                format!("approval of the merge, because {}", reasons.join("; "))
+            }
+            Wait::MissingInformation(what) => format!("missing information: {what}"),
+            Wait::PlanDeadlock(points) => {
+                format!("the plan is still disputed: {}", points.join("; "))
+            }
+            Wait::Limit(limit) => format!("a limit is used up: {limit:?}"),
+            Wait::UnknownMergeOutcome => {
+                "it is unknown whether the merge happened. Look at the target, and say what you know: `merged`, \
+                 even if it was undone, or `not-merged`. `retry` only looks again"
+                    .into()
+            }
+        },
     }
 }
 
@@ -187,7 +195,7 @@ pub fn status_json(store: &Store, home: &Path, run: &Run) -> Result<Value, Failu
         Next::Run(work) => Some(work.stage.name()),
         _ => None,
     };
-    let other_rules = other_rules(&facts.history);
+    let other_rules = other_rules(facts.history.last());
     let resets_at = match run.status() {
         Status::Paused {
             reason: PauseReason::UsageLimited { resets_at },
@@ -273,7 +281,7 @@ pub fn status(store: &Store, home: &Path, run: &Run) -> Result<(), Failure> {
             }
         );
     }
-    if let Some(rules) = other_rules(&facts.history) {
+    if let Some(rules) = other_rules(facts.history.last()) {
         println!(
             "  Decided by rules {rules}, but this program has rules {}. It can only be inspected.",
             processfile::engine::RULES
@@ -360,33 +368,7 @@ pub fn inspect(store: &Store, home: &Path, id: &str, as_json: bool) -> Result<()
         println!("\nProvisional decisions");
     }
     for decision in run.decisions() {
-        let judgment = &decision.judgment;
-        let about = match &decision.subject {
-            Subject::Finding(id) => format!("finding {}", id.0),
-            Subject::Plan(_) => "a plan".into(),
-        };
-        println!(
-            "  About {about}: {} -> {}",
-            judgment.question, judgment.selected
-        );
-        println!(
-            "    confidence {:?}, lasting consequences: {}",
-            judgment.confidence, judgment.lasting_consequences
-        );
-        if !judgment.alternatives.is_empty() {
-            println!("    instead of: {}", judgment.alternatives.join("; "));
-        }
-        for (what, text) in [
-            ("consequences", &judgment.consequences),
-            ("correction", &judgment.correction),
-        ] {
-            if let Some(text) = text {
-                println!("    {what}: {text}");
-            }
-        }
-        for reference in &decision.evidence {
-            println!("    evidence: {}", cite(reference));
-        }
+        show_provisional(decision);
     }
     if !defects.is_empty() {
         println!("\nDefects found after the merge");
@@ -452,6 +434,36 @@ pub fn inspect(store: &Store, home: &Path, id: &str, as_json: bool) -> Result<()
         }
     }
     Ok(())
+}
+
+fn show_provisional(decision: &ProvisionalDecision) {
+    let judgment = &decision.judgment;
+    let about = match &decision.subject {
+        Subject::Finding(id) => format!("finding {}", id.0),
+        Subject::Plan(_) => "a plan".into(),
+    };
+    println!(
+        "  About {about}: {} -> {}",
+        judgment.question, judgment.selected
+    );
+    println!(
+        "    confidence {:?}, lasting consequences: {}",
+        judgment.confidence, judgment.lasting_consequences
+    );
+    if !judgment.alternatives.is_empty() {
+        println!("    instead of: {}", judgment.alternatives.join("; "));
+    }
+    for (what, text) in [
+        ("consequences", &judgment.consequences),
+        ("correction", &judgment.correction),
+    ] {
+        if let Some(text) = text {
+            println!("    {what}: {text}");
+        }
+    }
+    for reference in &decision.evidence {
+        println!("    evidence: {}", cite(reference));
+    }
 }
 
 fn show_finding(id: FindingId, tracked: &TrackedFinding) {
@@ -644,16 +656,30 @@ fn show_files(files: &Files) {
     }
 }
 
+fn because(evidence: &[Reference]) -> String {
+    let evidence: Vec<_> = evidence.iter().map(cite).collect();
+    match evidence.is_empty() {
+        true => " (NO EVIDENCE)".into(),
+        false => format!(" ({})", evidence.join(", ")),
+    }
+}
+
+fn judged(judgment: &Judgment) -> String {
+    format!("{} -> {}", judgment.question, judgment.selected)
+}
+
+fn explain_ruling(ruling: &Ruling) -> String {
+    format!(
+        "{:?}{}, chose {:?}: {}",
+        ruling.answer.conclusion,
+        because(&ruling.answer.evidence),
+        ruling.choice,
+        judged(&ruling.judgment)
+    )
+}
+
 /// What a stage came to, with everything that it bases that on.
 fn explain_result(result: &StageResult) -> Vec<String> {
-    let because = |evidence: &[Reference]| {
-        let evidence: Vec<_> = evidence.iter().map(cite).collect();
-        match evidence.is_empty() {
-            true => " (NO EVIDENCE)".into(),
-            false => format!(" ({})", evidence.join(", ")),
-        }
-    };
-    let judged = |judgment: &Judgment| format!("{} -> {}", judgment.question, judgment.selected);
     let missing = |what: &Option<String>| what.iter().map(|m| format!("missing: {m}")).collect();
     match result {
         StageResult::Plan(plan) => {
@@ -745,16 +771,9 @@ fn explain_result(result: &StageResult) -> Vec<String> {
             answers.collect()
         }
         StageResult::Arbitrate(rulings) => {
-            let rulings = rulings.iter().map(|(id, ruling)| {
-                format!(
-                    "finding {}: {:?}{}, chose {:?}: {}",
-                    id.0,
-                    ruling.answer.conclusion,
-                    because(&ruling.answer.evidence),
-                    ruling.choice,
-                    judged(&ruling.judgment)
-                )
-            });
+            let rulings = rulings
+                .iter()
+                .map(|(id, ruling)| format!("finding {}: {}", id.0, explain_ruling(ruling)));
             rulings.collect()
         }
         // The engine decides these, so they are among the decisions.

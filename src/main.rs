@@ -63,6 +63,8 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Show what a run achieved, and what it took
+    Report { run: String },
     /// Continue a run that is paused, or that no process works on
     Resume {
         run: String,
@@ -233,6 +235,12 @@ fn execute(command: Command) -> Result<u8, Trouble> {
             let home = home()?;
             let store = Store::open(&home)?;
             report::inspect(&store, &home, &run, json)?;
+            Ok(0)
+        }
+        Command::Report { run } => {
+            let home = home()?;
+            let store = Store::open(&home)?;
+            report::one_run(&store, &home, &run)?;
             Ok(0)
         }
         Command::Resume { run, ignore_group } => resume(&run, ignore_group),

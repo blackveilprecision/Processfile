@@ -1034,6 +1034,14 @@ fn merge_that_was_cut_off_happens_exactly_once() {
         let (project, old, run) = cut_off(point);
         let moved = project.main();
         assert_eq!(moved != old, n >= 5, "{point}");
+        if point == "merge-moved" {
+            assert!(
+                project
+                    .cli(&["report", &run])
+                    .text
+                    .contains("Merge: unknown")
+            );
+        }
         // Neither does it matter if the recovery is cut off as well.
         let again = ["lock-released", "files-updated", "attempt-ended"][n % 3];
         let mut command = project.command(&["resume", &run]);
@@ -1301,6 +1309,8 @@ fn merge_that_cannot_be_established_is_left_to_a_person() {
     each(cases, |(before, elsewhere)| {
         let start = || cut_off_in_git(before, elsewhere);
         let (project, _, run) = start();
+        let report = project.cli(&["report", &run]).text;
+        assert!(report.contains("Merge: unknown") && !report.contains("Merge: not merged"));
         let target = project.main();
         let status = project.status(&run);
         let reason = status["reason"].to_string();
@@ -1312,6 +1322,12 @@ fn merge_that_cannot_be_established_is_left_to_a_person() {
         assert_eq!(project.main(), target);
         // Whoever knows that it did not happen can stop the run with that.
         project.decide(&run, "not-merged", 12);
+        assert!(
+            project
+                .cli(&["report", &run])
+                .text
+                .contains("Merge: not merged")
+        );
         assert_eq!(project.main(), target);
 
         // It happened, and somebody has undone it. The word may be recorded without anybody acting on it.
