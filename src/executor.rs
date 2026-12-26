@@ -4,11 +4,12 @@
 //! whatever was launched is waited for and collected instead of launched a second time, and the workspace is only prepared
 //! for something that was not launched yet. So nothing here may depend on what only this process remembers.
 
-use crate::artifact::{Agent, Body, Ending, Execution, Files, Output, Timings};
+use crate::artifact::{Agent, Body, Ending, Execution, Files, Output, Timings, Usage};
 use crate::boundary::{self, Boundary};
 use crate::briefing::{self, Briefing};
 use crate::cli;
 use crate::config::{Config, Role, RunOn, RuntimeKind, Snapshot};
+use crate::diagnostics;
 use crate::engine::{
     AttemptState, Cause, End, Event, MergeFound, MergeResult, Next, Refresh, Run, StageResult,
     Status, Work,
@@ -527,6 +528,7 @@ impl Executor<'_> {
     /// Carries out an attempt whose start is recorded, and records its end.
     fn conclude(&mut self, work: &Work, report: &mut dyn FnMut(&str)) -> Result<(), Failure> {
         let (end, output) = self.attempt(work)?;
+        let kind = failure(&end);
         let name = work.stage.name();
         report(&format!("{} {name}: {}", work.attempt, summary(&end)));
         let id = format!("{}/{}/finished", self.run.id(), work.attempt);
@@ -536,9 +538,30 @@ impl Executor<'_> {
             flags: output.iter().flat_map(|o| o.flags.clone()).collect(),
         };
         fault::point("attempt-ended");
-        self.deliver(id, finished, output)?;
+        let new = self.deliver(id, finished, output)?;
         fault::point("attempt-recorded");
+        // An answer can be complete in its form, and still leave open what it had to say.
+        let rejected = self.run.failures().contains_key(&work.attempt);
+        if let Some(kind) = kind.or(rejected.then_some("unanswered")).filter(|_| new) {
+            self.note(work, kind);
+        }
         Ok(())
+    }
+
+    /// Notes that a turn of an agent has failed, for whoever improves the program.
+    fn note(&self, work: &Work, kind: &str) {
+        if matches!(work.stage, Stage::Test | Stage::PreMerge | Stage::Merge) {
+            return;
+        }
+        let (_, role) = self.role(work.stage);
+        let version = attempt_directory(self.home, self.run.id(), work.attempt).join(CLI_VERSION);
+        let failed = diagnostics::Turn {
+            kind,
+            runtime: self.config.runtimes[&role.runtime].kind,
+            runtime_version: fs::read_to_string(version).ok(),
+            stage: work.stage.name(),
+        };
+        diagnostics::failed(self.home, failed, self.run.id(), work.attempt);
     }
 
     /// Whether this process is still to go on. Fails if another one has taken over.
@@ -833,8 +856,9 @@ impl Executor<'_> {
             Stage::Implement => &self.workspace.work,
             _ => &self.workspace.check,
         };
+        let continues = self.cut_off(work)?;
         if !directory.join(name).exists() {
-            if let Err(e) = self.instruct(work, directory) {
+            if let Err(e) = self.instruct(work, directory, continues.is_some()) {
                 return Ok(Err(End::FailedToStart(e.to_string())));
             }
             // The login can have changed since the run was started, and the CLI as well.
@@ -858,6 +882,7 @@ impl Executor<'_> {
                 number: self.turn(work.stage)?,
                 model: definition.model.as_deref(),
                 research: self.config.research,
+                continues: continues.as_deref(),
                 prompt: &directory.join(briefing::PROMPT),
                 schema: &directory.join(briefing::SCHEMA),
                 script: &directory.join(SCRIPT),
@@ -891,23 +916,36 @@ impl Executor<'_> {
         let read = runtime::read(kind, &returned, work.stage, execution.code);
         output.flags.extend(read.flags);
         output.notes.add(read.notes, self.config.limits.feedback);
+        let session = read.session.or(continues.clone());
         output.agent = Some(Agent {
             runtime: role.runtime.clone(),
             model: read.model.or(definition.model.clone()),
             version: read
                 .version
                 .or_else(|| fs::read_to_string(directory.join(CLI_VERSION)).ok()),
-            session: read.session,
-            usage: read.usage,
+            usage: match &session {
+                Some(session) => self.unreported(session, read.usage)?,
+                None => read.usage,
+            },
+            session,
         });
         let logs = [&execution.stdout.file, &execution.stderr.file].map(String::from);
         let ending = execution.ending;
         output.executions.push(execution);
+        let lost = |reason: &String| {
+            let complained = fs::read(&logs[1]).unwrap_or_default();
+            continues.is_some()
+                && (cli::lacks_session(reason)
+                    || cli::lacks_session(&String::from_utf8_lossy(&complained)))
+        };
         let answer = match (ending, read.answer) {
             (Ending::Cancelled | Ending::Unseen, _) => Err(End::Interrupted),
             (_, Err(Failed::UsageLimited { resets_at })) => Err(End::UsageLimited { resets_at }),
             (Ending::TimedOut, _) => Err(End::Incomplete("the time limit was reached".into())),
             (Ending::Exited, Err(Failed::Incomplete(reason))) => Err(End::Incomplete(reason)),
+            (Ending::Exited, Err(Failed::Unknown(reason))) if lost(&reason) => Err(
+                End::Incomplete("the session that was cut off could not be continued".into()),
+            ),
             (Ending::Exited, Err(Failed::Unknown(reason))) => Err(End::Blocked(format!(
                 "`{}` {reason}. Its output is in {} and {}",
                 role.runtime, logs[0], logs[1]
@@ -921,8 +959,61 @@ impl Executor<'_> {
         Ok(answer)
     }
 
+    /// The outputs of ended attempts, the latest first. `None` if there is none, or if it is damaged.
+    fn ended(&self) -> Result<Vec<(End, Option<Output>)>, Failure> {
+        let history = self.store.history(self.run.id())?;
+        let ended = history.into_iter().rev().filter_map(|recorded| {
+            let Entry::Event(Event::Finished { end, .. }) = recorded.entry else {
+                return None;
+            };
+            let artifact = recorded.artifact.and_then(|d| self.store.artifact(&d).ok());
+            Some(match artifact.map(|artifact| artifact.body) {
+                Some(Body::Output(output)) => (end, Some(*output)),
+                _ => (end, None),
+            })
+        });
+        Ok(ended.collect())
+    }
+
+    /// The session in which exactly this work was cut off, by whatever ended the turn from outside or by a usage limit. A turn
+    /// that has failed by itself, or whose stage is asked for something else now, is not gone on with.
+    fn cut_off(&self, work: &Work) -> Result<Option<String>, Failure> {
+        for (end, output) in self.ended()? {
+            // No agent has begun.
+            let Some((output, agent)) = output.and_then(|mut o| o.agent.take().map(|a| (o, a)))
+            else {
+                continue;
+            };
+            let same = Work {
+                attempt: work.attempt,
+                ..output.work
+            };
+            let cut_off = matches!(end, End::Interrupted | End::UsageLimited { .. });
+            if !cut_off || same != *work || output.snapshot != self.run.process().snapshot {
+                return Ok(None);
+            }
+            // If it was cut off before it had a session, there may be an earlier one.
+            if agent.session.is_some() {
+                return Ok(agent.session);
+            }
+        }
+        Ok(None)
+    }
+
+    /// What a session has used beyond what earlier attempts have reported about it.
+    fn unreported(&self, session: &str, mut total: Usage) -> Result<Usage, Failure> {
+        for (_, output) in self.ended()? {
+            if let Some(agent) = output.and_then(|output| output.agent)
+                && agent.session.as_deref() == Some(session)
+            {
+                total = total.without(&agent.usage);
+            }
+        }
+        Ok(total)
+    }
+
     /// Writes down what the agent is told, and what the mock does.
-    fn instruct(&self, work: &Work, directory: &Path) -> Result<(), Failure> {
+    fn instruct(&self, work: &Work, directory: &Path, continues: bool) -> Result<(), Failure> {
         let (name, role) = self.role(work.stage);
         fs::create_dir_all(directory.join(RETURNED))?;
         let script = self.config.runtimes[&role.runtime].script.as_deref();
@@ -955,6 +1046,7 @@ impl Executor<'_> {
                     .map_or(self.commit(work.stage), |c| &c.commit),
                 stage => self.commit(stage),
             },
+            continues,
             prepared: prepared
                 .into_iter()
                 .filter(|(file, _)| file.exists())
@@ -1279,5 +1371,17 @@ pub fn summary(end: &End) -> String {
         End::FailedToStart(reason) => format!("not started: {reason}"),
         End::UsageLimited { .. } => "usage limit reached".into(),
         End::Blocked(reason) => format!("blocked: {reason}"),
+    }
+}
+
+/// The kind of a failure, without anything that somebody else has written.
+fn failure(end: &End) -> Option<&'static str> {
+    match end {
+        End::Completed(_) => None,
+        End::Incomplete(_) => Some("incomplete"),
+        End::Interrupted => Some("interrupted"),
+        End::FailedToStart(_) => Some("not_started"),
+        End::UsageLimited { .. } => Some("usage_limited"),
+        End::Blocked(_) => Some("blocked"),
     }
 }

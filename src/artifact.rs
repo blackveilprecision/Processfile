@@ -191,13 +191,13 @@ pub struct Agent {
     pub model: Option<String>,
     /// What the CLI says about itself.
     pub version: Option<String>,
-    /// Every attempt has a new one.
+    /// Every attempt has a new one, unless it goes on with one that was cut off.
     pub session: Option<String>,
     pub usage: Usage,
 }
 
-/// What a CLI reports about the use of an attempt. What it does not report is `None`, never zero. Its numbers are totals of a
-/// session, and the session is that of the attempt, so attempts can be added up.
+/// What a CLI reports about the use of an attempt. What it does not report is `None`, never zero. Attempts can be added up: its
+/// numbers are totals of a session, so what earlier attempts of the session have reported is taken off.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Usage {
@@ -208,6 +208,22 @@ pub struct Usage {
     pub output: Option<u64>,
     /// What the CLI estimates that this would cost, in millionths of a dollar. With a subscription, nobody pays it.
     pub estimated_cost: Option<u64>,
+}
+
+impl Usage {
+    /// What is left of these totals without what was `reported` before. If that was more, they are no totals, and nothing is
+    /// known.
+    pub fn without(self, reported: &Usage) -> Usage {
+        let rest = |total: Option<u64>, reported: Option<u64>| {
+            total.and_then(|total| total.checked_sub(reported.unwrap_or(0)))
+        };
+        Usage {
+            input: rest(self.input, reported.input),
+            cached: rest(self.cached, reported.cached),
+            output: rest(self.output, reported.output),
+            estimated_cost: rest(self.estimated_cost, reported.estimated_cost),
+        }
+    }
 }
 
 /// What an agent may add to its result, or leave behind without one. All of it is optional, and none of it ever reaches the

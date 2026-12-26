@@ -216,7 +216,7 @@ After the approved merge, the operator uses the merged software to check each cr
 
 - On macOS, a process that detaches itself unseen, or outlives a killed supervisor in a group of its own, is not found. It cannot write outside of the boundary, but could disturb a later stage of the same run. Checks are compared with the commit before and after, so a lasting change does not go unnoticed.
 - A tool that needs an unusual place to write fails until the place is added by hand.
-- An interrupted turn costs its usage again until 1b.5.
+- An interrupted turn costs its usage again if its session cannot be continued.
 - Only the CLI versions in use are tested.
 
 ## After 1b — considerations only

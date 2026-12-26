@@ -932,6 +932,12 @@ fn stored_form_does_not_change_unnoticed() {
         fs::read_to_string(file).unwrap() == stored,
         "the stored form changed"
     );
+    // A run of rules 10 did not count interruptions by themselves, and can still be read.
+    let mut earlier = json!(sim.run);
+    let counters = earlier["counters"].as_object_mut().unwrap();
+    counters.remove("interruptions_in_a_row").unwrap();
+    let read: Run = serde_json::from_value(earlier).unwrap();
+    assert_eq!(read, sim.run);
 }
 
 #[test]

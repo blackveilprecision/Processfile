@@ -36,6 +36,8 @@ pub struct Turn<'a> {
     pub prompt: &'a Path,
     /// The form of the answer.
     pub schema: &'a Path,
+    /// The session that this turn goes on with, instead of a new one.
+    pub continues: Option<&'a str>,
     /// What the mock does.
     pub script: &'a Path,
     /// Where the answer goes, in the one place where the agent can write there.

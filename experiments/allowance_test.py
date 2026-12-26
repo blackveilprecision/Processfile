@@ -11,7 +11,8 @@ case "$*" in
 "auth status") echo '{{"loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty"}}'; exit ;;
 "login status") echo "Logged in using ChatGPT"; exit ;;
 esac
-mktemp "{launched}/XXXXXXXX" >/dev/null
+echo "$*" >"$(mktemp "{launched}/XXXXXXXX")"
+echo '{{"type": "system", "subtype": "init", "session_id": "the-session"}}'
 n=0; while [ "$(cat "{mode}")" = slow ] && [ $n -lt 300 ]; do sleep 0.1; n=$((n + 1)); done
 exit 1
 """
@@ -56,7 +57,8 @@ for pid in {engine.pid, *processes()}:
     try: os.kill(pid, signal.SIGKILL)
     except ProcessLookupError: pass
 engine.wait(); open(mode, "w").write("fail"); check("a turn counts from its launch", count() == used() == 2)
-r = sh(*guarded, "resume", run, cwd=project); check("an interrupted turn stays counted, and so does its repetition", r.returncode == 10 and count() == used() == 3, r.stdout + r.stderr)
+continued = lambda: sum("--resume the-session" in open(f"{launched}/{f}").read() for f in os.listdir(launched)); check("each of them was a new session", continued() == 0)
+r = sh(*guarded, "resume", run, cwd=project); check("an interrupted turn stays counted, and so does its continuation", r.returncode == 10 and count() == used() == 3 and continued() == 1, r.stdout + r.stderr)
 for n in (4, 5): sh(*guarded, "resume", run, cwd=project)
 check("resumed runs go on counting", count() == used() == 5)
 for n in range(3): r = sh(*guarded, "resume", run, cwd=project)

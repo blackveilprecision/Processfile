@@ -50,6 +50,9 @@ pub fn invocation(kind: RuntimeKind, turn: &Turn) -> Invocation {
         arguments.extend(["".into(), "--settings".into(), settings]);
         arguments.extend(["--disallowedTools".into(), forbidden]);
         arguments.extend(["--json-schema".into(), schema]);
+        if let Some(session) = turn.continues {
+            arguments.extend(["--resume".into(), session.into()]);
+        }
         // Otherwise it reads what an earlier turn has noted about the same directory.
         environment.insert("CLAUDE_CODE_DISABLE_AUTO_MEMORY".into(), "1".into());
     } else {
@@ -68,6 +71,9 @@ pub fn invocation(kind: RuntimeKind, turn: &Turn) -> Invocation {
         arguments.extend(["--model".into(), model.into()]);
     }
     if kind == RuntimeKind::Codex {
+        if let Some(session) = turn.continues {
+            arguments.extend(["resume".into(), session.into()]);
+        }
         arguments.push("-".into());
     }
     Invocation {
@@ -77,6 +83,15 @@ pub fn invocation(kind: RuntimeKind, turn: &Turn) -> Invocation {
         input: Some(turn.prompt.into()),
         output: Some(turn.output.into()),
     }
+}
+
+/// Whether a CLI says that it does not have the session that it was to go on with. It has asked no model then.
+pub fn lacks_session(said: &str) -> bool {
+    let sayings = [
+        "No conversation found with session ID",
+        "no rollout found for thread id",
+    ];
+    sayings.iter().any(|saying| said.contains(saying))
 }
 
 /// What a CLI says about itself and its login within this boundary: its version, or why it is not used. No model is asked.

@@ -646,6 +646,50 @@ fn interruptions_are_retried_and_counted_apart() {
     assert_eq!(sim.run.counters().interruptions, 1);
     assert_eq!(sim.run.counters().attempts, 8);
 
+    // Neither uses up what the other may, and each has its own bound: two retries here.
+    let incomplete = || End::Incomplete("no commit".into());
+    let interrupted = || End::Interrupted;
+    let pause = |reason: &str| Status::Paused {
+        stage: Implement,
+        reason: PauseReason::RetriesExhausted(reason.into()),
+    };
+    for (ends, status, counted) in [
+        (
+            vec![interrupted(), incomplete(), interrupted(), incomplete()],
+            Status::Completed,
+            (0, 0),
+        ),
+        (
+            vec![incomplete(), interrupted(), interrupted(), interrupted()],
+            pause("interrupted"),
+            (1, 3),
+        ),
+        (
+            vec![interrupted(), incomplete(), incomplete(), incomplete()],
+            pause("no commit"),
+            (3, 1),
+        ),
+    ] {
+        let mut sim = Sim::new();
+        for end in ends {
+            sim.then(Implement, end);
+        }
+        sim.drive();
+        assert_eq!(sim.run.status(), &status);
+        let counters = sim.run.counters();
+        let in_a_row = (counters.failures_in_a_row, counters.interruptions_in_a_row);
+        assert_eq!(in_a_row, counted);
+        if status != Status::Completed {
+            // Both have as many retries as before, once a person has looked at it.
+            for end in [interrupted(), incomplete(), interrupted(), incomplete()] {
+                sim.then(Implement, end);
+            }
+            sim.resume().unwrap();
+            sim.drive();
+            assert_eq!(sim.run.status(), &Status::Completed);
+        }
+    }
+
     let mut sim = Sim::new();
     for _ in 0..3 {
         sim.then(Implement, End::FailedToStart("no such program".into()));

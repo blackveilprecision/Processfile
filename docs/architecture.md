@@ -19,7 +19,7 @@ A run is an ordered list of **obligations**. Each needs **evidence**: a recorded
 | `approve`: approval | candidate, base, policy, digest of all evidence above |
 | `merge`: merge commit | everything above, and the target still equals the base |
 
-Inputs are compared by content digest, without run, attempt or time, so an unchanged plan keeps the implementation, and a changed review outdates what is based on it. A rejection, or a person repeating a valid stage, adds a numbered **request** that names its cause and supersedes older evidence.
+Inputs are compared by content digest, without run, attempt or time, so an unchanged plan keeps the implementation. A rejection, or a person repeating a valid stage, adds a numbered **request** that names its cause and supersedes older evidence.
 
 A stage's **definition** is the digest of its role, prompt, runtime and output schema. New planner and implementer definitions apply from the next turn and discard nothing.
 
@@ -48,7 +48,7 @@ A run is **`running`** while a process holds it and works. A technical interrupt
 | Required check failed, or verdict `fix` | Fix request; at its limit, plan request |
 | Replan returns the same plan | Candidate stays; open problems become a fix request |
 | Another limit exhausted; unclear merge (§11); missing information prevents any reasonable plan, as checker or arbiter agrees | `awaiting_human` |
-| Attempt interrupted, incomplete or not started | No evidence; at most two retries, then `paused` |
+| Attempt incomplete or not started, or, counted separately, interrupted | No evidence; at most two retries, then `paused` |
 | Usage limit | `paused`, no retry used |
 
 **Limits.** A new base resets plan corrections (2) and reconciliations (2), passing checks reset validation repairs (3), a passing verdict resets review rejections (2), and a replan resets all four. Refreshes (2) count until a person is asked to approve. Replans (2) and stage attempts (40) never reset. `retry` allows 5 more stage attempts, or 1 more of anything else, beyond what was used, until the count resets.
@@ -57,7 +57,7 @@ A run is **`running`** while a process holds it and works. A technical interrupt
 
 ## 5. Runtimes and supervision
 
-The CLIs are used as installed, with their login, which reaches no other process, record or log. An agent never writes to the login keychain of macOS. The engine switches off what they load by themselves: hooks, MCP servers, skills, memories, personal instructions and shell settings. Without a switch, the prompt gives the role precedence. Every attempt is a new session, unless it continues an interrupted turn of the same run, stage and role. The attempt records session, model, CLI version and usage, each only if the CLI shows it completely. A reported cost is an estimate, not an expense. A login that is paid for by use is refused. A failure of the CLI that the engine does not understand pauses the run at once.
+The CLIs are used as installed, with their login, which reaches no other process, record or log. An agent never writes to the login keychain of macOS. The engine switches off what they load by themselves: hooks, MCP servers, skills, memories, personal instructions and shell settings. Without a switch, the prompt gives the role precedence. Every attempt is a new session, unless it continues a turn of the same run, stage, role and inputs that was interrupted or met a usage limit. If the CLI has lost the session, that attempt is incomplete, and the next begins anew. The attempt records session, model, CLI version and its own usage, each only if the CLI shows it completely. A reported cost is an estimate, not an expense. A login that is paid for by use is refused. A failure of the CLI that the engine does not understand pauses the run at once.
 
 Each agent and check gets a **supervisor** process that outlives the engine. It holds a lock, records how to recognize the command's process group before that begins, enforces timeout and cancellation, ends what is left, and writes the exit record once nothing is known to be. On Linux, the kernel ends every process of the boundary (§6), also when the supervisor is killed. On macOS, the supervisor ends all descendants it has seen, in any group. Only what certainly belongs to the command is signalled.
 
@@ -65,7 +65,7 @@ After an engine restart, an exit record means "collect the result", a held lock 
 
 ## 6. Workspaces
 
-The engine has its own bare clone. Every workspace is a separate repository, for free use of Git, without a remote, a file shared with the clone, or anything of another run. The implementer writes in **`work`**. All other stages use **`check`**. Before every stage, and after every check that did not pass, it is made anew and compared with the commit, ignored files included, so no leftover can make a check pass. If that fails, nothing is examined.
+The engine has its own bare clone. Every workspace is a separate repository, without a remote, a file shared with the clone, or anything of another run. The implementer writes in **`work`**. All other stages use **`check`**. Before every stage, and after every check that did not pass, it is made anew and compared with the commit, ignored files included, so no leftover can make a check pass. If that fails, nothing is examined.
 
 **Candidates** are the engine's commits of the files in `work`, whatever was committed there. Ignored files are build output, unless staged or listed by the implementer. The reviewer sees where the implementer's list of changed files differs, and what was ignored, for every candidate since the last completed review. Commits carry the engine's name, unless an agent names an author. If no candidate can be made, the attempt is incomplete, and the next continues from there.
 
@@ -110,7 +110,7 @@ A decision cannot replace evidence, pass a failed check or grant approval. A val
 
 Only exit 0 passes a required check. A missing command, timeout or skipped check is *no result*, with its reason. Failures create a fix request that names only them. Once none is left, checks without a result pause the run, and `resume` repeats them. Advisory checks never block.
 
-`post_implementation` checks run at `test`, `pre_merge` checks between verdict and approval, so the approver sees them. Within a stage, checks see only the ignored output of those that passed.
+`post_implementation` checks run at `test`, `pre_merge` checks between verdict and approval. Within a stage, checks see only the ignored output of those that passed.
 
 **Shared files.** A check's `shared_files`, such as a manifest, are both process and product. If a candidate changes one, the check may no longer mean the same: the file is assessed like a test, and a person must approve.
 
@@ -149,10 +149,10 @@ The database holds each run's state, snapshots, append-only history of events an
 
 **One event, one transaction.** An accepted event is recorded with decisions, artifact and new state, or not at all. Its identifier makes repeated delivery harmless. An attempt is recorded before its launch, one at a time per run. A later owner continues it, but launches none of its commands again. Its outcome is accepted once; after a newer request, only a completed merge still counts.
 
-**Artifacts** are JSON files with the complete result, its inputs, what was executed, and optional notes (feedback, checkable judgments, research) that never reach the engine. Every completed agent turn, check stage and merge must have one, and a failed attempt one without a result. They include how long preparing workspaces and making the candidate took. Each is named by its digest and complete before a record refers to it. No decision depends on them; flaws are reported.
+**Artifacts** are JSON files with the complete result, its inputs, what was executed, how long preparing workspaces and candidate took, and optional notes (feedback, checkable judgments, research) that never reach the engine. Every completed agent turn, check stage and merge must have one, and a failed attempt one without a result. Each is named by its digest and complete before a record refers to it. No decision depends on them; flaws are reported.
 
 **Provenance.** Decisions are stored with their evidence, outcome and reason, and events with their snapshot and the version of the engine's rules. A run recorded under other rules can only be inspected, and only if this version can read its stored format. A **defect** found after the merge is recorded with its run and merge commit, and changes nothing else.
 
-**Recovery.** Branch moves are conditional and recorded first, so each can be finished, repeated or left to a person. A run is owned through a lock, which the engine's Git commands share, and an **epoch** that every acquisition raises. Older owners are refused. A person's decision names its purpose instead.
+**Recovery.** Every branch move can be finished, repeated or left to a person (§11). A run is owned through a lock, which the engine's Git commands share, and an **epoch** that every acquisition raises. Older owners are refused. A person's decision names its purpose instead.
 
 **Limitations.** The boundary prevents accidents, not tampering, and has [known gaps](isolation-research.md#8-limitations). On macOS, a process that detaches unseen, or outlives a killed supervisor in another group, can survive, still within the boundary. Only instructions keep agents from using logins, as for `git push`. Edits saved during a checkout update can be lost. Unusual test layouts go unnoticed. Submodules, named filters (such as LFS) and nested repositories outside ignored output are refused.

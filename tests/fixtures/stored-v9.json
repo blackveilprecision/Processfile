@@ -857,6 +857,7 @@
       "attempts": 16,
       "failures_in_a_row": 1,
       "interruptions": 0,
+      "interruptions_in_a_row": 0,
       "plan_corrections": 0,
       "pre_merge_repairs": 0,
       "reconciliations": 0,

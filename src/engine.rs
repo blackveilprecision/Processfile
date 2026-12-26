@@ -31,7 +31,7 @@ pub enum Input {
 
 /// The version of the decision rules. Raise it with every change that could make recorded events lead to other decisions,
 /// so that a run is only replayed by the rules that it was decided by.
-pub const RULES: u32 = 10;
+pub const RULES: u32 = 11;
 
 pub type Inputs = BTreeMap<Input, Digest>;
 
@@ -561,6 +561,10 @@ pub struct Counters {
     /// Attempts cut short from outside. They use up no limit.
     pub interruptions: u32,
     pub failures_in_a_row: u32,
+    /// Attempts cut short without a result in between. Nobody's work has failed then, so they are bounded by themselves, as
+    /// strictly as failures.
+    #[serde(default)]
+    pub interruptions_in_a_row: u32,
     /// All refreshes, for measurement only.
     pub refreshes: u32,
 }
@@ -923,7 +927,7 @@ impl Run {
                 if self.validity(stage) == Validity::Valid {
                     self.request(stage, Cause::ChecksWithoutResult(stage));
                 }
-                self.counters.failures_in_a_row = 0;
+                self.start_counting_anew();
                 self.status = Status::Running;
             }
             Event::Decided { at, action } => self.decide(&at, action)?,
@@ -972,6 +976,7 @@ impl Run {
         self.flags.extend(flags);
         let stage = work.stage;
         let current = self.is_current(&work);
+        let interrupted = end == End::Interrupted;
         if matches!(end, End::Completed(_) | End::Incomplete(_)) {
             self.counters.attempts += 1;
         } else {
@@ -985,7 +990,7 @@ impl Run {
                 }
                 match self.record(work, result) {
                     Ok(()) => {
-                        self.counters.failures_in_a_row = 0;
+                        self.start_counting_anew();
                         return Ok(());
                     }
                     Err(Incomplete(reason)) => reason,
@@ -1016,7 +1021,11 @@ impl Run {
         self.failures.insert(attempt, failure.clone());
         // What went wrong with work that is no longer wanted decides nothing.
         if current {
-            self.counters.failures_in_a_row += 1;
+            let in_a_row = match interrupted {
+                true => &mut self.counters.interruptions_in_a_row,
+                false => &mut self.counters.failures_in_a_row,
+            };
+            *in_a_row += 1;
             self.pause_after_failures(stage, failure);
         }
         self.stop_if_cancelled();
@@ -1024,9 +1033,19 @@ impl Run {
     }
 
     fn pause_after_failures(&mut self, stage: Stage, failure: String) {
-        if self.counters.failures_in_a_row > self.process.limits.retries {
+        let Counters {
+            failures_in_a_row,
+            interruptions_in_a_row,
+            ..
+        } = self.counters;
+        if failures_in_a_row.max(interruptions_in_a_row) > self.process.limits.retries {
             self.pause(stage, PauseReason::RetriesExhausted(failure));
         }
+    }
+
+    fn start_counting_anew(&mut self) {
+        self.counters.failures_in_a_row = 0;
+        self.counters.interruptions_in_a_row = 0;
     }
 
     // What happened to the target is a fact, even if a person asked for something else meanwhile.
@@ -1044,7 +1063,7 @@ impl Run {
                 self.status = Status::Completed;
             }
             MergeResult::TargetMoved => {
-                self.counters.failures_in_a_row = 0;
+                self.start_counting_anew();
                 self.target_moved = true;
                 self.stop_if_cancelled();
             }
@@ -1704,7 +1723,7 @@ impl Run {
                 _ => return Err(Refused::NothingToRetry),
             },
         }
-        self.counters.failures_in_a_row = 0;
+        self.start_counting_anew();
         self.status = Status::Running;
         Ok(())
     }

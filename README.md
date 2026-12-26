@@ -66,9 +66,16 @@ processfile decide <run> approve --for <id>
 sh greet.sh Ada
 ```
 
-### With real agents
+## With real agents
 
-This uses Claude Code and Codex as they are installed, with your login, and **turns of your subscriptions**. A login that is paid for by use is refused. In the directory of Processfile, with `processfile` and `PROCESSFILE_HOME` as above:
+This uses Claude Code and Codex as they are installed, with your login, and **turns of your subscriptions**. You need the CLIs that your process names, each logged in with a subscription. One that is paid for by use is refused, and variables such as `ANTHROPIC_API_KEY` are not passed on.
+
+| CLI | Log in with | See the login with |
+|---|---|---|
+| [Claude Code](https://code.claude.com/docs/en/setup) | `claude auth login`, or for a machine without a browser a token of `claude setup-token` in the variable `CLAUDE_CODE_OAUTH_TOKEN` | `claude auth status` |
+| [Codex](https://learn.chatgpt.com/docs/codex/cli) | `codex login` | `codex login status` |
+
+In the directory of Processfile, with `processfile` and `PROCESSFILE_HOME` as in the steps above:
 
 ```sh
 task="$PWD/examples/greeting/approval.md"
@@ -84,7 +91,29 @@ processfile run --input "$task"
 
 [real.yaml](examples/greeting/real.yaml) says which CLI has which role, and with which model. `processfile inspect` shows what every turn used, as far as the CLI says so. A person has to approve every merge in which real agents took part.
 
-For a project of your own, start with this [Processfile.yaml](examples/rust-project/Processfile.yaml) and copy the [prompts](examples/prompts) to `.processfile/`. They say what matters in each role. Processfile itself adds the task, the evidence and the form of the answer.
+### Your own project
+
+1. Install the program with `cargo install --locked --path .` in the directory of Processfile, and remove the alias and `PROCESSFILE_HOME` from above.
+2. In your repository, start with this [Processfile.yaml](examples/rust-project/Processfile.yaml). Name the `target` branch, a runtime for each role, and the `checks`: the commands that must pass before a merge, with the files that decide what they examine.
+3. Copy the [prompts](examples/prompts) to `.processfile/`. They say what matters in each role. Processfile itself adds the task, the evidence and the form of the answer.
+4. `processfile validate --worktree` checks what is on disk. Commit it to the target: a run only ever uses what is committed there. `processfile validate` checks that.
+5. Write the task into a file, with what has to be true afterwards, and give it to `processfile run --input`.
+
+[Configuration](docs/architecture.md#3-configuration) lists all settings and their defaults, such as `limits`, `timeout` and `blocking_severity`.
+
+### While it runs
+
+`run` works in the foreground, for minutes or hours. It can be killed at any time, and so can the computer: `processfile status` says where the run stands, and `processfile resume <run>` goes on. Completed results are never repeated. An agent that is still at work then is waited for.
+
+| What happened | What the run does |
+|---|---|
+| An agent's turn was cut off, by a crash or by whoever killed it | The turn continues in its session. If the CLI cannot do that, a new session begins with the files as they are. After two repetitions in a row, the run pauses |
+| An agent gave no usable answer, or reached its time limit | A new session tries again. After two repetitions in a row, the run pauses |
+| The subscription has no usage left | The run pauses and shows the reset time, if the CLI names it. `resume` after that continues the session |
+| A CLI failed in a way that Processfile does not know, or has no login | The run pauses at once and says where the output is. Look at it before you use `resume` |
+| Work needs your approval, or a limit is used up | The run waits, and lists what you can decide |
+
+`limits.retries` changes the number of repetitions. Being cut off never uses up the retries of failures, or the other way round, but every start of a CLI uses your subscription.
 
 ## Commands
 
@@ -114,7 +143,7 @@ writable:
   - ~/.cache/our-tool
 ```
 
-`diagnostics.jsonl` in the same directory notes which commands and options were used, never their values. Nothing is sent anywhere.
+`diagnostics.jsonl` in the same directory notes which commands and options were used, never their values. For a turn of an agent that failed, it notes the kind of failure, the stage, and the CLI with its version, but not what was said. Nothing is sent anywhere.
 
 ## More
 

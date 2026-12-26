@@ -5,8 +5,10 @@
 mod cli;
 use cli::*;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 
 const PAID: &str = r#"{"loggedIn": true, "authMethod": "api_key", "apiProvider": "firstParty", "apiKeySource": "ANTHROPIC_API_KEY"}"#;
 const SUBSCRIBED: &str = r#"{"loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "max"}"#;
@@ -521,13 +523,478 @@ fn failures_of_a_cli_are_told_apart() {
                     "{context}"
                 );
             }
-            // Then it goes on, in a new session.
+            // Then it goes on, and in a new session unless it only waited for more usage.
             let next = format!("plan-{}", agents.calls().len() + 1);
             agents.turn(cli, &next, "", Turn::Answers(plan()));
             let result = agents.cli(&["resume", &run], &[]);
             assert!(result.text.contains("plan: completed"), "{}", result.text);
+            assert_eq!(
+                agents.continued(&next).as_deref(),
+                resets.map(|_| "s"),
+                "{context}"
+            );
         },
     );
+}
+
+/// The options with which a CLI goes on with a session.
+fn continued(arguments: &str) -> Option<&str> {
+    let lines: Vec<_> = arguments.lines().collect();
+    let at = lines
+        .iter()
+        .position(|line| ["--resume", "resume"].contains(line))?;
+    Some(lines[at + 1])
+}
+
+impl Agents {
+    /// The session that a turn was told to go on with.
+    fn continued(&self, turn: &str) -> Option<String> {
+        continued(&self.call(turn, "arguments")).map(String::from)
+    }
+
+    /// Starts or resumes a run, and kills the program and its supervisor as soon as this turn is under way.
+    fn cut_off(&self, arguments: &[&str], turn: &str, role: &str) -> String {
+        let path = format!("{}:{}", self.place("bin").display(), path());
+        let mut engine = self.project.command(arguments);
+        engine.env("PATH", path).stdout(Stdio::null());
+        let mut engine = engine.spawn().unwrap();
+        let begun = self.place("calls").join(turn).join("begun");
+        until(turn, || begun.exists());
+        let run = self.project.latest().unwrap();
+        let attempt = self.project.status(&run)["under_way"]["attempt"].to_string();
+        engine.kill().unwrap();
+        engine.wait().unwrap();
+        let place = format!("runs/{run}/attempts/{attempt}/{role}/child");
+        let child = fs::read(self.project.home().join(place)).unwrap();
+        let child: Value = serde_json::from_slice(&child).unwrap();
+        let kill = format!("kill -s KILL {}", child["supervisor"]);
+        let killed = Command::new("sh").args(["-c", &kill]).status();
+        assert!(killed.unwrap().success());
+        run
+    }
+
+    /// This turn has begun its session and a file, and does not come to an end.
+    fn never_ends(&self, cli: &str, turn: &str, session: &str) {
+        let begun = &match cli {
+            "claude" => claude(session, plan()),
+            _ => codex(session, "{}"),
+        }[0];
+        self.write(&format!("turns/{turn}.out"), "");
+        let script = format!("echo '{begun}'\ntouch half-done \"$call/begun\"\nsleep 100");
+        self.write(&format!("turns/{turn}.sh"), &script);
+    }
+
+    /// What is noted about failed turns: the stage, the attempt and the kind.
+    fn noted(&self) -> Vec<String> {
+        let text = fs::read_to_string(self.project.home().join("diagnostics.jsonl")).unwrap();
+        let lines = text
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap());
+        lines
+            .filter(|line| !line["failed_turn"].is_null())
+            .map(|line| {
+                let turn = &line["failed_turn"];
+                let words = [
+                    &turn["stage"],
+                    &turn["kind"],
+                    &turn["runtime"],
+                    &turn["runtime_version"],
+                ];
+                let words = words.map(|word| word.as_str().unwrap_or("-"));
+                format!("{} {}", line["attempt"], words.join(" "))
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn turn_that_was_cut_off_continues_in_its_session() {
+    each(["claude", "codex"], |cli| {
+        let agents = Agents::new([cli; 6]);
+        let project = &agents.project;
+        // The second time, it is the usage that is at an end. Only Claude Code then says what was used so far.
+        agents.never_ends(cli, "plan-1", "A");
+        let limited = match cli {
+            "claude" => {
+                let mut events = claude("A", plan());
+                events[1]["rate_limit_info"]["status"] = "rejected".into();
+                events[3]["is_error"] = true.into();
+                events
+            }
+            _ => {
+                let mut events = failed("codex", LIMIT);
+                events[0]["thread_id"] = "A".into();
+                events
+            }
+        };
+        // Nobody else gets the files of a planner, but the implementer goes on with its own.
+        agents.turn(
+            cli,
+            "plan-2",
+            "[ ! -e half-done ]",
+            Turn::Prints(limited, 1),
+        );
+        // The last one says what the session has used in all.
+        let events = match cli {
+            "claude" => {
+                let mut events = claude("A", plan());
+                let used = &mut events[3]["modelUsage"]["claude-sonnet-5-6"];
+                used["inputTokens"] = 105.into();
+                used["outputTokens"] = 70.into();
+                events[3]["total_cost_usd"] = 0.02.into();
+                events
+            }
+            _ => codex("A", &plan().to_string()),
+        };
+        agents.turn(cli, "plan-3", "", Turn::Prints(events, 0));
+
+        let run = agents.cut_off(&RUN, "plan-1", "planner");
+        let result = agents.cli(&["resume", &run], &[]);
+        assert_eq!(result.code, 10, "{}", result.text);
+        assert!(result.text.contains("1 plan: interrupted"));
+        assert!(result.text.contains("usage limit"), "{}", result.text);
+        agents.never_ends(cli, "check_plan-1", "B");
+        agents.cut_off(&["resume", &run], "check_plan-1", "plan_checker");
+        let objections = json!({ "objections": [] });
+        let events = match cli {
+            "claude" => claude("B", objections),
+            _ => codex("B", &objections.to_string()),
+        };
+        agents.turn(cli, "check_plan-2", "", Turn::Prints(events, 0));
+        agents.never_ends(cli, "implement-1", "C");
+        agents.cut_off(&["resume", &run], "implement-1", "implementer");
+        agents.turn(
+            cli,
+            "implement-2",
+            "[ -e half-done ]",
+            Turn::Prints(failed(cli, "Stop here"), 1),
+        );
+        let result = agents.cli(&["resume", &run], &[]);
+        assert_eq!(result.code, 10, "{}", result.text);
+        assert!(result.text.contains("Stop here"), "{}", result.text);
+
+        // Each role goes on with its own session, and nobody with a turn that has ended.
+        let turns = [
+            ("check_plan-1", None),
+            ("check_plan-2", Some("B")),
+            ("implement-1", None),
+            ("implement-2", Some("C")),
+            ("plan-1", None),
+            ("plan-2", Some("A")),
+            ("plan-3", Some("A")),
+        ];
+        assert_eq!(agents.calls(), turns.map(|(turn, _)| turn));
+        for (turn, session) in turns {
+            assert_eq!(agents.continued(turn).as_deref(), session, "{cli} {turn}");
+            let prompt = agents.call(turn, "prompt");
+            assert_eq!(prompt.contains("This is a new session"), session.is_none());
+            assert_eq!(
+                prompt.contains("cut off before you had answered"),
+                session.is_some()
+            );
+            for (place, stays) in [("is still here", true), ("was made anew", false)] {
+                let expected = session.is_some() && stays == (turn == "implement-2");
+                assert_eq!(prompt.contains(place), expected, "{turn}: {place}");
+            }
+        }
+        let agent: Vec<_> = agents
+            .outputs(&run)
+            .iter()
+            .map(|output| output["agent"].clone())
+            .collect();
+        let sessions: Vec<_> = agent.iter().map(|agent| agent["session"].clone()).collect();
+        assert_eq!(sessions, ["A", "A", "A", "B", "B", "C", "s"]);
+        let unknown =
+            json!({ "input": null, "cached": null, "output": null, "estimated_cost": null });
+        let used = |input, cached, output, cost| json!({ "input": input, "cached": cached, "output": output, "estimated_cost": cost });
+        assert_eq!(agent[0]["usage"], unknown);
+        let (second, third) = match cli {
+            "claude" => (
+                used(1206, 1000, 52, Some(12500)),
+                used(100, 0, 20, Some(7500)),
+            ),
+            _ => (unknown, used(900, 700, 40, None)),
+        };
+        assert_eq!(
+            (&agent[1]["usage"], &agent[2]["usage"]),
+            (&second, &third),
+            "{cli}"
+        );
+        // What was cut off is told apart from what has failed, and none of it has used up a retry.
+        let counters = &project.status(&run)["counters"];
+        assert_eq!(counters["failures_in_a_row"], 0);
+        // Only what has happened since the last result counts.
+        assert_eq!(counters["interruptions_in_a_row"], 1);
+        assert_eq!(counters["attempts"], 2);
+        let (kind, version) = match cli {
+            "claude" => ("claude-code", "2.1.358"),
+            _ => ("codex", "0.179.0"),
+        };
+        let noted = [
+            "1 plan interrupted",
+            "2 plan usage_limited",
+            "4 check_plan interrupted",
+            "6 implement interrupted",
+            "7 implement blocked",
+        ];
+        let noted = noted.map(|noted| format!("{noted} {kind} {version}"));
+        assert_eq!(agents.noted(), noted);
+    });
+}
+
+#[test]
+fn new_session_begins_if_the_old_one_is_gone_or_the_work_is_another() {
+    each(["claude", "codex"], |cli| {
+        let agents = Agents::new([cli; 6]);
+        let project = &agents.project;
+        agents.never_ends(cli, "plan-1", "A");
+        // As the CLIs say it. Codex prints nothing else, and Claude Code names a session that does not exist.
+        let (complaint, events) = match cli {
+            "claude" => (
+                "",
+                vec![
+                    json!({ "type": "result", "subtype": "error_during_execution", "is_error": true, "session_id": "A",
+                              "modelUsage": {}, "errors": ["No conversation found with session ID: A"] }),
+                ],
+            ),
+            _ => (
+                "echo 'Error: thread/resume: thread/resume failed: no rollout found for thread id A' >&2",
+                vec![],
+            ),
+        };
+        agents.turn(cli, "plan-2", complaint, Turn::Prints(events, 1));
+        let limited = || {
+            let events = match cli {
+                "claude" => {
+                    let mut events = failed("claude", "limit");
+                    events[1]["error"] = "rate_limit".into();
+                    events
+                }
+                _ => failed("codex", LIMIT),
+            };
+            Turn::Prints(events, 1)
+        };
+        agents.turn(cli, "plan-3", "", limited());
+        let run = agents.cut_off(&RUN, "plan-1", "planner");
+        let result = agents.cli(&["resume", &run], &[]);
+        assert_eq!(result.code, 10, "{}", result.text);
+        assert_eq!(
+            agents.calls(),
+            ["plan-1", "plan-2", "plan-3"],
+            "{}",
+            result.text
+        );
+        assert!(
+            result.text.contains("could not be continued"),
+            "{}",
+            result.text
+        );
+        assert_eq!(agents.continued("plan-2").as_deref(), Some("A"));
+        assert_eq!(agents.continued("plan-3"), None);
+
+        // Another plan than the one that was cut off is asked for now.
+        agents.turn(cli, "plan-4", "", limited());
+        let point = project.status(&run)["decide_for"].clone();
+        let point = point.as_str().unwrap();
+        let replan = ["decide", &run, "replan", "--for", point, "--message", "X"];
+        assert_eq!(agents.cli(&replan, &[]).code, 10);
+        assert_eq!(agents.continued("plan-4"), None);
+        // And then it is the same again. What else can happen to a continued turn is not understood, and stops the run.
+        let unknown = Turn::Prints(failed(cli, "Something new"), 1);
+        agents.turn(cli, "plan-5", "", unknown);
+        let result = agents.cli(&["resume", &run], &[]);
+        assert_eq!(result.code, 10, "{}", result.text);
+        assert!(result.text.contains("Something new"), "{}", result.text);
+        assert_eq!(agents.continued("plan-5").as_deref(), Some("s"));
+        assert_eq!(agents.calls().len(), 5);
+        // Whatever it was, nobody goes on with that session.
+        agents.turn(cli, "plan-6", "", limited());
+        assert_eq!(agents.cli(&["resume", &run], &[]).code, 10);
+        assert_eq!(agents.continued("plan-6"), None);
+    });
+}
+
+/// It is cut off again and again. That has an end as well.
+#[test]
+fn turn_that_is_always_cut_off_pauses_the_run() {
+    let agents = Agents::new(["claude"; 6]);
+    for turn in 1..=3 {
+        agents.never_ends("claude", &format!("plan-{turn}"), "A");
+    }
+    let run = agents.cut_off(&RUN, "plan-1", "planner");
+    for turn in ["plan-2", "plan-3"] {
+        agents.cut_off(&["resume", &run], turn, "planner");
+    }
+    let result = agents.cli(&["resume", &run], &[]);
+    assert_eq!(result.code, 10, "{}", result.text);
+    assert!(
+        result.text.contains("no retries left: interrupted"),
+        "{}",
+        result.text
+    );
+    assert_eq!(agents.calls().len(), 3);
+    let counters = &agents.project.status(&run)["counters"];
+    assert_eq!(counters["interruptions_in_a_row"], 3);
+    assert_eq!(counters["failures_in_a_row"], 0);
+    // A person has seen to it, so the session goes on.
+    agents.turn("claude", "plan-4", "", Turn::Answers(plan()));
+    let result = agents.cli(&["resume", &run], &[]);
+    assert!(result.text.contains("plan: completed"), "{}", result.text);
+    assert_eq!(agents.continued("plan-4").as_deref(), Some("A"));
+}
+
+/// What a prompt demands of the answer, line by line.
+fn demanded(prompt: &str) -> Vec<String> {
+    let demands = prompt.split_once("your answer does not count:\n\n");
+    let lines = demands.map_or("", |(_, rest)| rest.split_once("\n\n").unwrap().0);
+    let lines = lines.lines().map(|line| line.strip_prefix("- ").unwrap());
+    lines.map(String::from).collect()
+}
+
+/// An answer to exactly these demands, by somebody who knows nothing else.
+fn answer_to(stage: &str, turn: u32, demands: &[String]) -> Value {
+    let numbers = |text: &str| -> Vec<u32> {
+        let words = text.split(|c: char| !c.is_ascii_digit());
+        words.filter_map(|word| word.parse().ok()).collect()
+    };
+    let find = |start: &str| demands.iter().find(|line| line.starts_with(start));
+    let about = |line: Option<&String>| {
+        let named = line.and_then(|line| line.split_once("the findings "));
+        // The rest of the line explains the answers.
+        numbers(named.map_or("", |(_, rest)| rest.split([':', 'w']).next().unwrap()))
+    };
+    let refuted = json!({ "conclusion": "Refuted", "evidence": [lines()] });
+    match stage {
+        "arbitrate_plan" => {
+            let count = find("`rulings`").map_or(0, |line| numbers(line)[0]);
+            let rulings: Vec<_> = (0..count)
+                .map(|_| json!({ "Proceed": judgment() }))
+                .collect();
+            json!({ "rulings": rulings, "missing_information": null })
+        }
+        "review" => {
+            let items = find("`assessments`").map_or("", |line| line.split_once(" of ").unwrap().1);
+            let items = items.split('`').skip(1).step_by(2);
+            let assessments: Vec<_> = items
+                .map(|path| json!({ "path": path, "assessment": "Sound" }))
+                .collect();
+            let unfixed = about(find("no `Fixed`"));
+            let rechecks: Vec<_> = about(find("`rechecks`"))
+                .iter()
+                .map(|id| {
+                    // Whoever is not told that this is impossible may well say it.
+                    let answer = match unfixed.contains(id) {
+                        true => "Holds",
+                        false => "Fixed",
+                    };
+                    json!({ "finding": id, "recheck": { answer: { "evidence": [lines()] } } })
+                })
+                .collect();
+            let mut raised = finding();
+            raised["finding"]["summary"] = format!("Seen in turn {turn}.").into();
+            if find("a `relation`").is_some() {
+                raised["relation"] = "New".into();
+            }
+            json!({ "findings": [raised], "assessments": assessments, "rechecks": rechecks })
+        }
+        "challenge" => {
+            let answers = about(find("`answers`"));
+            let answers: Vec<_> = answers
+                .iter()
+                .map(|id| json!({ "finding": id, "answer": refuted }))
+                .collect();
+            json!({ "answers": answers })
+        }
+        "arbitrate" => {
+            let ruling = json!({ "answer": refuted, "choice": "Proceed", "judgment": judgment() });
+            let rulings = about(find("`rulings`"));
+            let rulings: Vec<_> = rulings
+                .iter()
+                .map(|id| json!({ "finding": id, "ruling": ruling }))
+                .collect();
+            json!({ "rulings": rulings })
+        }
+        _ => panic!("{stage} demands {demands:?}"),
+    }
+}
+
+/// Every agent answers what it was told to answer, and nothing else. The engine accepts that, and refuses it if anything
+/// is left out. So it is told everything that is demanded, and nothing that is not.
+#[test]
+fn agents_are_told_what_the_engine_demands() {
+    let agents = Agents::new(["claude"; 6]);
+    let project = &agents.project;
+    let definition = project.read("Processfile.yaml") + "limits: { plan_corrections: 0 }\n";
+    project.write("Processfile.yaml", &definition);
+    project.commit("No corrections");
+    let turn = |turn: &str, script: &str, answer: Value| {
+        agents.turn("claude", turn, script, Turn::Answers(answer));
+    };
+    turn("plan-1", "", plan());
+    let objection = json!({ "kind": "Preference", "summary": "No." });
+    let objections = json!({ "objections": [objection, objection] });
+    turn("check_plan-1", "", objections);
+    turn("implement-1", IMPLEMENT, implemented());
+    let more = "echo 'sh greet.sh' >>tests/name.sh";
+    turn("implement-2", more, implemented());
+    // Without an answer that was prepared, a turn fails, and the run waits.
+    let run = agents.run(10);
+    let mut turns = BTreeMap::<String, u32>::new();
+    let resume = || agents.cli(&["resume", &run], &[]);
+    let decide = |arguments: &[&str]| {
+        let point = project.status(&run)["decide_for"].clone();
+        let options = ["--for", point.as_str().unwrap(), "--message", "Again."];
+        agents.cli(&[&["decide", &run], arguments, &options].concat(), &[])
+    };
+    let again = &["repeat", "--stage", "review"][..];
+    for (stage, expected, then) in [
+        ("arbitrate_plan", 1, None),
+        ("review", 1, None),
+        ("challenge", 1, Some(again)),
+        // On the same candidate, so nothing can have been fixed.
+        ("review", 4, None),
+        ("challenge", 1, Some(&["fix"][..])),
+        ("review", 3, None),
+        ("challenge", 1, None),
+    ] {
+        let number = turns.entry(stage.into()).or_default();
+        *number += 1;
+        let prompt = agents.call(&format!("{stage}-{number}"), "prompt");
+        let demanded = demanded(&prompt);
+        assert_eq!(demanded.len(), expected, "{stage}: {demanded:#?}");
+        for without in 0..demanded.len() {
+            let mut rest = demanded.clone();
+            let line = rest.remove(without);
+            *number += 1;
+            let name = format!("{stage}-{number}");
+            turn(&name, "", answer_to(stage, *number, &rest));
+            // It is refused, so the next turn is of the same stage, and fails.
+            let result = resume();
+            assert_eq!(result.code, 10, "{line}: {}", result.text);
+            *number += 1;
+            let again = agents.place("calls").join(format!("{stage}-{number}"));
+            assert!(again.exists(), "not needed: {line}\n{}", result.text);
+            let noted = agents.noted();
+            let noted = noted[noted.len() - 2].split_once(' ').unwrap().1;
+            assert_eq!(noted, format!("{stage} unanswered claude-code 2.1.358"));
+        }
+        *number += 1;
+        turn(
+            &format!("{stage}-{number}"),
+            "",
+            answer_to(stage, *number, &demanded),
+        );
+        let result = resume();
+        let next = agents
+            .place("calls")
+            .join(format!("{stage}-{}", *number + 1));
+        assert!(!next.exists(), "{stage} {demanded:#?}\n{}", result.text);
+        if let Some(decision) = then {
+            assert_eq!(result.code, 11, "{}", result.text);
+            let result = decide(decision);
+            assert_eq!(result.code, 10, "{}", result.text);
+        }
+    }
 }
 
 /// A login that is paid for by use, or none, and nothing starts: neither a run nor the next turn of one.
