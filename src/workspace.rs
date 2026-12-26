@@ -645,7 +645,10 @@ impl Workspace {
 
     /// The merge of the base into an earlier candidate that conflicted with it, as Git leaves it. This uses `check`.
     fn conflict<'a>(&'a self, earlier: &'a str) -> Result<Conflict<'a>, Failure> {
-        let merged = self.merge(earlier)?;
+        let (_, conflicts) = self.merge(earlier)?;
+        // A newer Git may write a different tree. Use the one kept for the implementer.
+        let kept = self.own(&format!("conflict-{}", self.base));
+        let merged = (self.clone.tree(&kept)?, conflicts);
         Conflict::of(&self.clone, merged, earlier, &self.base)
     }
 
@@ -2515,5 +2518,33 @@ mod tests {
             place.show(&workspace.kept(1).unwrap()["1-y"], "test.sh"),
             "true"
         );
+    }
+
+    #[test]
+    fn comparison_of_a_resolution_survives_garbage_collection() {
+        let place = Place::new(|user| write(user, "list.txt", "1\n"));
+        place.write("list.txt", "ours\n");
+        let last = place.made();
+        write(&place.user, "list.txt", "theirs\n");
+        let next = place.at(&commit(&place.user, "Theirs"));
+        next.refresh(&place.user, &last, &place.base)
+            .unwrap()
+            .unwrap();
+        next.repair_work(&last, "2-work", &mut Vec::new()).unwrap();
+        let kept = next
+            .clone
+            .tree(&next.own(&format!("conflict-{}", next.base)))
+            .unwrap();
+        // Simulate a newer Git writing different conflict markers during review.
+        next.clone
+            .run(&["config", "merge.conflictStyle", "diff3"])
+            .unwrap();
+        assert_ne!(next.merge(&last).unwrap().0, kept);
+        place.write("list.txt", "both\n");
+        let candidate = place.candidate(&next, Some(&last), None).unwrap().0.commit;
+        let merged = next.resolution(&last, &candidate).unwrap().merged;
+        next.clone.run(&["gc", "--quiet", "--prune=now"]).unwrap();
+        next.clone.run(&["diff", &merged, &candidate]).unwrap();
+        assert_eq!(merged, kept);
     }
 }

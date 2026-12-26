@@ -343,6 +343,28 @@ fn conflict_is_resolved_by_the_implementer_of_the_new_base() {
     assert!(text.contains("conflicts with the candidate"), "{text}");
     // The new line takes the place of both.
     assert!(text.contains("resolves a conflict between"), "{text}");
+    // The command from inspect must show the same conflict after garbage collection.
+    let command = text.split_once("what the implementer decided: ").unwrap().1;
+    let command = command.lines().next().unwrap();
+    let compare = || {
+        let output = std::process::Command::new("sh")
+            .args(["-c", command])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let before = compare();
+    assert!(
+        before.contains("-<<<<<<< ") && before.contains("-Hello, you\n"),
+        "{before}"
+    );
+    project.clone(&["gc", "--quiet", "--prune=now"]);
+    assert_eq!(compare(), before);
 }
 
 #[test]
