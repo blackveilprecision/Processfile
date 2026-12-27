@@ -9,6 +9,7 @@ use crate::config::{Problem, Snapshot};
 use crate::engine::{self, End, Event, MergeFound, MergeResult, Refused, Run, StageResult};
 use crate::model::{Digest, Process, Severity};
 use crate::provenance::{self, Decision};
+use crate::settings::{Grant, Settings};
 use rusqlite::{
     Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior, params,
 };
@@ -50,6 +51,8 @@ const MIGRATIONS: [&str; 5] = [
 
 pub struct Store {
     db: Connection,
+    /// Where the settings are too.
+    directory: PathBuf,
     artifacts: PathBuf,
     /// Whether everything is flushed to the device.
     flush: bool,
@@ -61,7 +64,7 @@ pub struct Delivery {
     pub run: String,
     /// Chosen by the sender, and never used for anything else. Repeating a delivery with the same identifier is safe.
     pub id: String,
-    /// The epoch in which the sender took over the run (§12). Only a person's decision needs none.
+    /// The epoch in which the sender took over the run (§12). Only a decision of a person or a delegate needs none.
     pub epoch: Option<u32>,
     pub event: Event,
     /// The complete result. Every completed attempt has one, whether an agent, a check or a merge, even if its success was
@@ -134,6 +137,10 @@ pub enum Error {
     Refused(Refused),
     /// The sender does not own the run, or no longer.
     NotOwner,
+    /// The settings of the machine do not let this delegate do that.
+    NotGranted(String),
+    /// The settings of the machine are not valid.
+    Settings(String),
     /// Another event has this identifier.
     IdReused(String),
     RunExists(String),
@@ -175,6 +182,11 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             Self::Refused(why) => write!(f, "the event was refused: {why:?}"),
+            Self::NotGranted(delegate) => write!(
+                f,
+                "the settings of this machine do not let `{delegate}` approve the merge of this run"
+            ),
+            Self::Settings(problem) => f.write_str(problem),
             Self::NotOwner => write!(f, "another process has taken over the run"),
             Self::IdReused(id) => write!(f, "another event has the identifier `{id}`"),
             Self::RunExists(id) => write!(f, "run `{id}` exists already"),
@@ -260,6 +272,7 @@ impl Store {
         db.pragma_update(None, "foreign_keys", true)?;
         Ok(Store {
             db,
+            directory: directory.into(),
             artifacts,
             flush,
         })
@@ -335,9 +348,12 @@ impl Store {
     /// A run with its repository, and the number of its last event.
     pub fn open_run(&self, run: &str) -> Result<(Run, Option<String>, u32), Error> {
         let (state, sequence) = read_run(&self.db, run)?;
-        let repository = "SELECT repository FROM runs WHERE id = ?1";
-        let repository = self.db.query_row(repository, [run], |row| row.get(0))?;
-        Ok((state, repository, sequence))
+        Ok((state, read_repository(&self.db, run)?, sequence))
+    }
+
+    /// What the settings of the machine say now about who may approve the merge of this run in the user's place.
+    pub fn grants(&self, run: &Run) -> Result<Vec<Grant>, Error> {
+        grants(&self.db, &self.directory, run)
     }
 
     pub fn load(&self, run: &str) -> Result<Run, Error> {
@@ -373,7 +389,10 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let decision = matches!(delivery.event, Event::Decided { .. });
+        let decision = matches!(
+            delivery.event,
+            Event::Decided { .. } | Event::Delegated { .. }
+        );
         match delivery.epoch {
             Some(epoch) if epoch != read_epoch(&tx, run)? => return Err(Error::NotOwner),
             None if !decision => return Err(Error::NotOwner),
@@ -402,6 +421,11 @@ impl Store {
         }
         // A run is only continued by the rules that it was decided by so far. It can still be read.
         check_rules(&tx, run, last)?;
+        if let Event::Delegated { grant, .. } = &delivery.event
+            && !grants(&tx, &self.directory, &before)?.contains(grant)
+        {
+            return Err(Error::NotGranted(grant.delegate.clone()));
+        }
         let mut after = before.clone();
         after.apply(run, delivery.event.clone())?;
         check_output(&before, &delivery.event, delivery.output.as_ref())?;
@@ -699,6 +723,22 @@ fn read_snapshot(db: &Connection, id: &Digest) -> Result<Snapshot, Error> {
 }
 
 /// A run only ever follows a stored snapshot.
+fn read_repository(db: &Connection, run: &str) -> Result<Option<String>, Error> {
+    let repository = "SELECT repository FROM runs WHERE id = ?1";
+    Ok(db.query_row(repository, [run], |row| row.get(0))?)
+}
+
+fn grants(db: &Connection, state: &Path, run: &Run) -> Result<Vec<Grant>, Error> {
+    let Some(repository) = read_repository(db, run.id())? else {
+        return Ok(Vec::new());
+    };
+    let target = read_snapshot(db, &run.process().snapshot)?.config()?.target;
+    let settings = Settings::read(state).map_err(Error::Settings)?;
+    settings
+        .grants(&repository, &target)
+        .map_err(Error::Settings)
+}
+
 fn check_process(db: &Connection, process: &Process) -> Result<(), Error> {
     let snapshot = read_snapshot(db, &process.snapshot)?;
     if snapshot.process(&process.base, process.environment.clone())? != *process {

@@ -7,8 +7,8 @@ use processfile::artifact::{
     Agent, Body, Checkout, Ending, Files, Log, Output, Research, Resolution, Side, Usage,
 };
 use processfile::engine::{
-    Action, End, Event, Next, PauseReason, ProvisionalDecision, Refresh, Run, StageResult, Status,
-    Subject, TrackedFinding, Wait,
+    Action, ApprovedBy, End, Event, Next, PauseReason, ProvisionalDecision, Refresh, Run,
+    StageResult, Status, Subject, TrackedFinding, Validity, Wait,
 };
 use processfile::executor::{self, Outside};
 use processfile::git::Failure;
@@ -18,6 +18,7 @@ use processfile::model::{
 };
 use processfile::policy::ApprovalReason;
 use processfile::provenance::Kind;
+use processfile::settings::Grant;
 use processfile::store::{Entry, Recorded, Store};
 use processfile::workspace::clone_directory;
 use serde_json::{Value, json};
@@ -57,7 +58,7 @@ fn possible(run: &Run) -> Vec<&'static str> {
     possible
 }
 
-fn commands(run: &Run, busy: bool) -> Vec<String> {
+fn commands(run: &Run, busy: bool, grants: &[Grant]) -> Vec<String> {
     let mut commands = Vec::new();
     let abandoned = match run.status() {
         Status::Running => !busy,
@@ -79,7 +80,45 @@ fn commands(run: &Run, busy: bool) -> Vec<String> {
             run.id()
         ));
     }
+    let at = run.decision_point();
+    for grant in grants {
+        let (at, grant) = (at.clone(), grant.clone());
+        let (id, name) = (at.id_for(&grant), grant.delegate.clone());
+        let approved = Event::Delegated { at, grant };
+        if run.clone().apply(run.id(), approved).is_ok() {
+            commands.push(format!(
+                "processfile decide {} approve --for {id} --as {name}",
+                run.id()
+            ));
+        }
+    }
     commands
+}
+
+/// Who approved the merge last, and whether that still counts. Only the rules that decided it can tell.
+fn approval(run: &Run, other_rules: Option<u32>) -> Option<(&ApprovedBy, Option<bool>)> {
+    let StageResult::Approve(approval) = &run.latest(Stage::Approve)?.result else {
+        return None;
+    };
+    let counts = || run.validity(Stage::Approve) == Validity::Valid;
+    Some((&approval.by, other_rules.is_none().then(counts)))
+}
+
+fn explain_approval((by, counts): (&ApprovedBy, Option<bool>)) -> String {
+    let by = match by {
+        ApprovedBy::ByPerson(true) => "by a person".into(),
+        ApprovedBy::ByPerson(false) => "by policy, which needed nobody for it".into(),
+        ApprovedBy::ByDelegate(grant) => {
+            format!(
+                "by the delegate `{}` for {}",
+                grant.delegate, grant.granted_by
+            )
+        }
+    };
+    match counts {
+        Some(false) => format!("{by}, which does not count any more"),
+        _ => by,
+    }
 }
 
 /// The rules that a run was decided by, if this program has others.
@@ -162,7 +201,7 @@ fn explain(reason: &ApprovalReason) -> String {
             "a provisional decision of the plan has lasting consequences".into()
         }
         ApprovalReason::RealRuntime => {
-            "real agents took part, whose work a person has to approve for now".into()
+            "real agents took part, whose work is never merged without it".into()
         }
         ApprovalReason::NoRequiredChecks => {
             "NO REQUIRED CHECK has validated the candidate, which the process allows".into()
@@ -175,6 +214,8 @@ struct Facts {
     history: Vec<Recorded>,
     busy: bool,
     outside: Option<Outside>,
+    /// Who may approve in the user's place, or what is wrong with the settings that say so.
+    grants: Result<Vec<Grant>, String>,
 }
 
 fn facts(store: &Store, home: &Path, run: &Run) -> Result<Facts, Failure> {
@@ -185,6 +226,12 @@ fn facts(store: &Store, home: &Path, run: &Run) -> Result<Facts, Failure> {
         history: store.history(run.id())?,
         busy: executor::is_held(home, run.id()),
         outside: executor::outside(home, run),
+        grants: match run.status() {
+            Status::AwaitingHuman(Wait::Approval(_)) => {
+                store.grants(run).map_err(|problem| problem.to_string())
+            }
+            _ => Ok(Vec::new()),
+        },
     })
 }
 
@@ -196,6 +243,7 @@ pub fn status_json(store: &Store, home: &Path, run: &Run) -> Result<Value, Failu
         _ => None,
     };
     let other_rules = other_rules(facts.history.last());
+    let grants = facts.grants.as_deref().unwrap_or_default();
     let resets_at = match run.status() {
         Status::Paused {
             reason: PauseReason::UsageLimited { resets_at },
@@ -203,7 +251,7 @@ pub fn status_json(store: &Store, home: &Path, run: &Run) -> Result<Value, Failu
         } => resets_at.as_ref(),
         _ => None,
     };
-    Ok(json!({
+    let mut status = json!({
         "run": run.id(),
         "state": state,
         "reason": reason,
@@ -220,9 +268,17 @@ pub fn status_json(store: &Store, home: &Path, run: &Run) -> Result<Value, Failu
         "process_works_on_it": facts.busy,
         "decided_by_other_rules": other_rules,
         "decide_for": run.decision_point().id(),
-        "commands": if other_rules.is_none() { commands(run, facts.busy) } else { Vec::new() },
+        "commands": if other_rules.is_none() { commands(run, facts.busy, grants) } else { Vec::new() },
         "counters": run.counters(),
-    }))
+    });
+    if let Some((by, counts)) = approval(run, other_rules) {
+        status["approval"] = json!(by);
+        status["approval"]["counts"] = json!(counts);
+    }
+    if let Err(problem) = &facts.grants {
+        status["delegates_problem"] = json!(problem);
+    }
+    Ok(status)
 }
 
 pub fn status(store: &Store, home: &Path, run: &Run) -> Result<(), Failure> {
@@ -244,6 +300,9 @@ pub fn status(store: &Store, home: &Path, run: &Run) -> Result<(), Failure> {
                 candidate.commit
             );
         }
+    }
+    if let Some(approval) = approval(run, other_rules(facts.history.last())) {
+        println!("  Approval:  {}", explain_approval(approval));
     }
     for evidence in run.evidence() {
         if let StageResult::Merge(result) = &evidence.result {
@@ -288,7 +347,11 @@ pub fn status(store: &Store, home: &Path, run: &Run) -> Result<(), Failure> {
         );
         return Ok(());
     }
-    let commands = commands(run, facts.busy);
+    if let Err(problem) = &facts.grants {
+        println!("  Delegates: none can approve, because of {problem}");
+    }
+    let grants = facts.grants.as_deref().unwrap_or_default();
+    let commands = commands(run, facts.busy, grants);
     if !commands.is_empty() {
         println!("  Possible now:");
         for command in commands {
@@ -857,5 +920,9 @@ fn describe(entry: &Entry) -> String {
         }
         Entry::Event(Event::Resumed { .. }) => "resumed".into(),
         Entry::Event(Event::Decided { action, .. }) => format!("a person decided: {action:?}"),
+        Entry::Event(Event::Delegated { grant, .. }) => {
+            let (delegate, person) = (&grant.delegate, &grant.granted_by);
+            format!("the delegate `{delegate}` of {person} approved the merge")
+        }
     }
 }

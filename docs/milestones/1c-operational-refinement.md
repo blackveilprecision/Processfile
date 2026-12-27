@@ -29,7 +29,7 @@ Each is built only if real runs show that it is needed. The [reconciliation of 1
 
 **Is the full workflow worth its cost on small changes?** List what each stage cost and what it found that mattered. Introduce a lighter workflow only if several small runs show stages that found nothing. Set the attempt limit from the attempts recorded.
 
-**Can some merges be automatic?** Only if the engine's risk decision agreed with the person's on every eligible change.
+**Can some merges be automatic?** Only if the engine's risk decision agreed with the person's on every eligible change. What a [delegate](../architecture.md#10-approval) decided is counted separately, and is no substitute for the person's assessment.
 
 **What do cold builds and repeated reviews cost?** Use the answers to order Milestone 3.
 

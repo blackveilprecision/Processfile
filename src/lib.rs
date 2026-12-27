@@ -26,6 +26,7 @@ pub mod policy;
 pub mod provenance;
 pub mod resolution;
 pub mod runtime;
+pub mod settings;
 pub mod store;
 pub mod supervisor;
 pub mod workspace;

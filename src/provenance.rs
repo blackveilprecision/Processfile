@@ -161,7 +161,7 @@ pub fn decisions(before: Option<&Run>, after: &Run) -> Vec<Decision> {
                 add(Kind::Verdict, json!(verdict), reason, evidence);
             }
             StageResult::Approve(approval) => {
-                let outcome = json!({ "by_person": approval.by_person });
+                let outcome = json!(approval.by);
                 let evidence = basis(&Stage::ORDER[..10], *position);
                 add(Kind::Approval, outcome, json!(approval.reasons), evidence);
             }

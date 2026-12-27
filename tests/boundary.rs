@@ -4,8 +4,9 @@
 #[path = "common/cli.rs"]
 mod cli;
 use cli::{AUTOMATIC, Project, RUN, completed, each, until};
-use processfile::boundary::{Boundary, SETTINGS, Stage, Variables};
+use processfile::boundary::{Boundary, Stage, Variables};
 use processfile::config::RuntimeKind::{self, ClaudeCode, Codex, Mock};
+use processfile::settings::SETTINGS;
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;

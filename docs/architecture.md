@@ -31,7 +31,7 @@ One Rust executable, no daemon. `engine` and `policy` make every decision, witho
 
 `Processfile.yaml` sets the format `version`, the `target` branch, named `runtimes` (`type: codex` or `claude-code`, optionally its `model`), the `runtime` and `prompt` of all `roles` (`planner`, `plan_checker`, `implementer`, `reviewer`, `challenger`, `arbiter`), and the `checks`, each with its `command`, `run_on` (§9) and whether it is `required`. Optional are `research`, `tests`, `review`, `approval`, `limits` (§4) and every `timeout` ([example](../examples/rust-project/Processfile.yaml)).
 
-**Machine settings**, in `settings.yaml` next to the engine's state, belong to the user, never to the repository: more places to write (§6), as `writable`.
+**Machine settings**, in `settings.yaml` next to the engine's state, belong to the user, never to the repository: more places to write (§6), as `writable`, and who may approve merges in the user's place (§10), as `delegates`.
 
 Unknown or repeated settings are errors. Without `allow_no_required_checks`, at least one check must be required. Limits go to 100 (`stage_attempts` 1000), timeouts to 24h (default 30m). `blocking_severity` is `high` by default, and `feedback`, the feedback items kept per attempt, 3.
 
@@ -53,7 +53,7 @@ A run is **`running`** while a process holds it and works. A technical interrupt
 
 **Limits.** A new base resets plan corrections (2) and reconciliations (2), passing checks reset validation repairs (3), a passing verdict resets review rejections (2), and a replan resets all four. Refreshes (2) count until a person is asked to approve. Replans (2) and stage attempts (40) never reset. `retry` allows 5 more stage attempts, or 1 more of anything else, beyond what was used, until the count resets.
 
-**Human decisions** are `approve`, `fix`, `replan`, `repeat` (a stage), `retry` (extend an exhausted limit, or re-examine an unclear merge), `merged` or `not-merged` (what became of one), and `cancel`. Each names, by one identifier that `status` shows, the run, its revision, the evidence and what the run waits for. It is refused, with the reason, if any of these differs or it comes from inside a stage.
+**Human decisions** are `approve`, `fix`, `replan`, `repeat` (a stage), `retry` (extend an exhausted limit, or re-examine an unclear merge), `merged` or `not-merged` (what became of one), and `cancel`. Each names, by one identifier that `status` shows, the run, its revision, the evidence and what the run waits for. It is refused, with the reason, if any of these differs or it comes from inside a stage. Only `approve` can be delegated (§10).
 
 ## 5. Runtimes and supervision
 
@@ -120,9 +120,13 @@ Approval is automatic only if **every** changed path matches `automatic_paths` a
 
 - a change to a file in the trusted snapshot, a shared file, or anything in `human_paths`;
 - a validation finding settled without a fix, or a blocking one provisionally allowed;
-- any role had a real runtime at any time in the run (throughout 1b);
+- any role had a real runtime at any time in the run;
 - no required check, or a provisional plan decision whose consequences outlast reverting the code;
 - an *authorization flag* from any agent, even in a failed attempt, for security, data loss or compatibility.
+
+Otherwise a person approves, or a **delegate** in their place, such as an agent outside the run. For that, a person adds a grant to the machine settings: the names of the `delegate` and of the person (`granted_by`), the `repository` (its main checkout or Git common directory) and the `target`. Nobody grants to themselves, and neither a repository nor a stage can grant anything. A delegate may approve if the only reasons are paths outside both lists and real runtimes. Every other reason needs a person.
+
+A delegate's identifier (§4) also covers the grant. The engine compares that with the settings when it records the approval, and refuses a changed, withdrawn or ambiguous one. Withdrawing it later undoes no recorded approval; until the merge, `cancel` stops the run. The record keeps the grant, and shows such an approval neither as a person's nor as automatic. Under Trusted Local, all these names are declarations: the engine cannot verify who gives a command or wrote a grant.
 
 ## 11. Base movement and merge
 

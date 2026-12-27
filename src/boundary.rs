@@ -7,16 +7,12 @@
 //! open.
 
 use crate::config::RuntimeKind;
+use crate::settings::{SETTINGS, Settings};
 use regex::Regex;
-use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-
-/// What the user has set for this machine, in the state directory. That is hidden from agents and checks, wherever it is.
-pub const SETTINGS: &str = "settings.yaml";
 
 /// Caches and packages of common tools, below the home directory. The toolchains of Rust are not among them: `rustup` would
 /// change or remove those that the user builds with, and building only reads them.
@@ -547,19 +543,7 @@ impl Rules {
 
 /// What the user has added to the places that can be written.
 fn additions(state: &Path, home: &Path) -> Result<Vec<PathBuf>, String> {
-    #[derive(Default, Deserialize)]
-    #[serde(default, deny_unknown_fields)]
-    struct Settings {
-        writable: Vec<String>,
-    }
     let file = state.join(SETTINGS);
-    let content = match fs::read_to_string(&file) {
-        Ok(content) => content,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(format!("{}: {e}", file.display())),
-    };
-    let settings = serde_saphyr::from_str::<Option<Settings>>(&content);
-    let settings = settings.map_err(|e| format!("{}: {e}", file.display()))?;
     let complete = |place: &String| match place.strip_prefix("~/") {
         Some(rest) => Ok(real(&home.join(rest))),
         None if place.starts_with('/') => Ok(real(Path::new(place))),
@@ -568,7 +552,7 @@ fn additions(state: &Path, home: &Path) -> Result<Vec<PathBuf>, String> {
             file.display()
         )),
     };
-    let places = settings.unwrap_or_default().writable;
+    let places = Settings::read(state)?.writable;
     places.iter().map(complete).collect()
 }
 
@@ -632,7 +616,7 @@ fn environment(
 }
 
 /// The path without symbolic links, as far as it exists.
-fn real(path: &Path) -> PathBuf {
+pub fn real(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| beside(path))
 }
 

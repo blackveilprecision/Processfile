@@ -31,6 +31,10 @@ pub fn one_run(store: &Store, home: &Path, id: &str) -> Result<(), Failure> {
     } else {
         println!("  Merge: not merged");
     }
+    let rules = other_rules(history.last().map(|(event, _)| event));
+    if let Some(approval) = approval(&run, rules) {
+        println!("  Approval: {}", explain_approval(approval));
+    }
     let unfinished = !matches!(run.status(), Status::Completed | Status::Stopped);
     if unfinished {
         println!("  This run has not ended.");
@@ -38,7 +42,7 @@ pub fn one_run(store: &Store, home: &Path, id: &str) -> Result<(), Failure> {
             println!("  No process works on the run.");
         }
     }
-    if let Some(rules) = other_rules(history.last().map(|(event, _)| event)) {
+    if let Some(rules) = rules {
         println!("  Decided by other rules ({rules}).");
     }
     let (first, start) = &history[0];
@@ -283,6 +287,23 @@ fn decisions(history: &[Timed], run: &Run) {
     }
     if !any {
         println!("  none");
+    }
+    let mut delegated = history.iter().filter_map(|(event, _)| match &event.entry {
+        Entry::Event(Event::Delegated { at, grant }) => Some((event, at, grant)),
+        _ => None,
+    });
+    if let Some(first) = delegated.next() {
+        println!("\nApprovals by delegates");
+        for (event, at, grant) in std::iter::once(first).chain(delegated) {
+            println!(
+                "  {} `{}` for {}, on `{}`, in answer to: {}",
+                event.recorded_at,
+                grant.delegate,
+                grant.granted_by,
+                grant.target,
+                why(&at.status)
+            );
+        }
     }
     println!("\nProvisional decisions");
     if run.decisions().is_empty() {

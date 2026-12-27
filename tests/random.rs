@@ -627,6 +627,7 @@ impl World {
             }
             Event::NotRefreshed { .. } => {}
             Event::MergeChecked { found, .. } => self.unclear = *found == MergeFound::Unknown,
+            Event::Delegated { .. } => unreachable!("nothing here is delegated"),
             Event::Decided { action, .. } => {
                 if *action == Action::Approve {
                     self.approved.extend(self.needs_approval());
@@ -1316,7 +1317,7 @@ fn check_findings(run: &Run) {
                 StageResult::Approve(approval) => Some(approval),
                 _ => None,
             });
-            assert!(approval.unwrap().by_person);
+            assert_eq!(approval.unwrap().by, ApprovedBy::ByPerson(true));
         }
     }
 }

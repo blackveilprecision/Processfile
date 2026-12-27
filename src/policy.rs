@@ -1,4 +1,4 @@
-//! Policy decisions that need no knowledge of the run: what an answer means, and who must approve.
+//! Policy decisions that need no knowledge of the run: what an answer means, and who may approve.
 
 use crate::model::*;
 use serde::{Deserialize, Serialize};
@@ -82,7 +82,7 @@ pub fn overrules(objection: &Objection, ruling: &PlanRuling) -> bool {
     }
 }
 
-/// Why a person must approve (§10). No reason means that approval is automatic.
+/// Why a person must approve, or a delegate if they may (§10). No reason means that approval is automatic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum ApprovalReason {
     Path(PathReason),
@@ -95,8 +95,25 @@ pub enum ApprovalReason {
     LastingConsequences,
     /// The process explicitly allows candidates that no required check has validated.
     NoRequiredChecks,
-    /// A real agent took part, or could have. Throughout milestone 1b, no configuration changes that.
+    /// A real agent took part, or could have. No configuration changes that.
     RealRuntime,
+}
+
+impl ApprovalReason {
+    /// Whether a delegate may answer it, or only a person.
+    pub fn delegable(&self) -> bool {
+        match self {
+            Self::Path(PathReason::Unclassified) | Self::RealRuntime => true,
+            Self::Path(
+                PathReason::HumanPath | PathReason::TrustedFile | PathReason::SharedFile,
+            )
+            | Self::Flag(_)
+            | Self::ValidationDisputed(_)
+            | Self::ProvisionallyAllowed(_)
+            | Self::LastingConsequences
+            | Self::NoRequiredChecks => false,
+        }
+    }
 }
 
 pub fn finding_reason(

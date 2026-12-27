@@ -89,7 +89,7 @@ git init --initial-branch=main && git add --all && git commit -m Initial
 processfile run --input "$task"
 ```
 
-[real.yaml](examples/greeting/real.yaml) says which CLI has which role, and with which model. `processfile inspect` shows what every turn used, as far as the CLI says so. A person has to approve every merge in which real agents took part.
+[real.yaml](examples/greeting/real.yaml) says which CLI has which role, and with which model. `processfile inspect` shows what every turn used, as far as the CLI says so. No merge in which real agents took part is automatic: you approve it, or [a delegate](#let-somebody-else-approve) that you named.
 
 ### Your own project
 
@@ -117,6 +117,22 @@ An implementer that is started again finds its files as they were, in the same s
 
 `limits.retries` changes the number of repetitions. Being cut off never uses up the retries of failures, or the other way round, but every start of a CLI uses your subscription.
 
+### Let somebody else approve
+
+You can let somebody else, such as an agent that reviews the result, approve merges in your place. Say so in `settings.yaml` in the directory of the runs, which no repository and no stage can change:
+
+```yaml
+delegates:
+  - delegate: reviewer
+    granted_by: Ada
+    repository: /home/ada/project
+    target: main
+```
+
+`repository` is the full path of the main checkout, also if you work in another worktree. `processfile status` then also shows the command for the delegate, `processfile decide <run> approve --for <id> --as reviewer`, with an identifier of its own. What was approved this way is recorded as the delegate's decision, not as yours. Whoever acts for you must use `--as`: Processfile cannot see who gives a command.
+
+A delegate can do nothing else, and cannot approve everything: changes in `human_paths`, of the process definition or of shared files, warnings about security, data loss or compatibility, and doubts about the validation [stay with you](docs/architecture.md#10-approval). Remove the entry to end it.
+
 ## Commands
 
 | Command | Purpose |
@@ -127,7 +143,7 @@ An implementer that is started again finds its files as they were, in the same s
 | `processfile report <run>` | What one run achieved and took, including time, waiting, attempts, findings, decisions and usage. It only reads. |
 | `processfile inspect <run>` | Everything that is recorded: evidence, findings, decisions, defects and events |
 | `processfile resume <run>` | Continue a run that is paused, or whose process was killed |
-| `processfile decide <run> <action> --for <id>` | Answer what a run waits for |
+| `processfile decide <run> <action> --for <id>` | Answer what a run waits for, with `--as <delegate>` to approve in the user's place |
 | `processfile defect add <run> --message <text>` | Record a defect that was found after the merge, with `--severity` low, medium, high or critical if it is known |
 
 `report` marks unfinished durations as incomplete and unreported usage as unknown. Costs are runtime estimates, not charges.

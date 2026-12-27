@@ -8,6 +8,7 @@
 
 use crate::model::*;
 use crate::policy::{self, ApprovalReason, Disposition};
+use crate::settings::Grant;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -121,8 +122,18 @@ pub enum Verdict {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Approval {
-    pub by_person: bool,
+    #[serde(flatten)]
+    pub by: ApprovedBy,
     pub reasons: BTreeSet<ApprovalReason>,
+}
+
+/// Programs that know no delegates find no `by_person` then, and refuse the run instead of misreading it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovedBy {
+    /// If not, policy needed nobody.
+    ByPerson(bool),
+    ByDelegate(Grant),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -442,6 +453,11 @@ pub enum Event {
         at: DecisionPoint,
         action: Action,
     },
+    /// A delegate approved the merge in a person's place. Whether the grant exists is for the store to check.
+    Delegated {
+        at: DecisionPoint,
+        grant: Grant,
+    },
 }
 
 /// What came of merging a new base into the candidate.
@@ -467,6 +483,11 @@ impl DecisionPoint {
     /// A short form for people to copy.
     pub fn id(&self) -> String {
         Digest::of(self).as_str()[..12].into()
+    }
+
+    /// The same for a delegate, who decides by this grant and no other.
+    pub fn id_for(&self, grant: &Grant) -> String {
+        Digest::of(&(self, grant)).as_str()[..12].into()
     }
 }
 
@@ -512,6 +533,8 @@ pub enum Refused {
     Answered,
     /// The run does not wait for anything that a retry could change.
     NothingToRetry,
+    /// Something here asks for approval that no delegate can give.
+    OnlyByPerson,
     NotApplicable,
 }
 
@@ -857,7 +880,10 @@ impl Run {
         if ended && !matches!(event, Event::Finished { .. }) {
             return Err(Refused::NotApplicable);
         }
-        let command = matches!(event, Event::Resumed { .. } | Event::Decided { .. });
+        let command = matches!(
+            event,
+            Event::Resumed { .. } | Event::Decided { .. } | Event::Delegated { .. }
+        );
         match event {
             Event::Started(work) => {
                 if self.next() != Next::Run(work.clone()) {
@@ -930,7 +956,8 @@ impl Run {
                 self.start_counting_anew();
                 self.status = Status::Running;
             }
-            Event::Decided { at, action } => self.decide(&at, action)?,
+            Event::Decided { at, action } => self.decide(&at, action, None)?,
+            Event::Delegated { at, grant } => self.decide(&at, Action::Approve, Some(grant))?,
         }
         self.advance();
         // Nothing but a command is accepted while the run waits, so a run that waits now has only just begun to.
@@ -1661,7 +1688,12 @@ impl Run {
         }
     }
 
-    fn decide(&mut self, at: &DecisionPoint, action: Action) -> Result<(), Refused> {
+    fn decide(
+        &mut self,
+        at: &DecisionPoint,
+        action: Action,
+        delegated: Option<Grant>,
+    ) -> Result<(), Refused> {
         self.check_point(at)?;
         if self.cancelled && !matches!(action, Action::Cancel | Action::Retry | Action::Merged(_)) {
             return Err(Refused::NotApplicable);
@@ -1684,8 +1716,11 @@ impl Run {
                 let Status::AwaitingHuman(Wait::Approval(reasons)) = &self.status else {
                     return Err(Refused::NotApplicable);
                 };
+                if delegated.is_some() && !reasons.iter().all(ApprovalReason::delegable) {
+                    return Err(Refused::OnlyByPerson);
+                }
                 let approval = Approval {
-                    by_person: true,
+                    by: delegated.map_or(ApprovedBy::ByPerson(true), ApprovedBy::ByDelegate),
                     reasons: reasons.clone(),
                 };
                 self.compute(StageResult::Approve(approval));
@@ -1779,7 +1814,7 @@ impl Run {
                     let reasons = self.approval_reasons();
                     if reasons.is_empty() {
                         self.compute(StageResult::Approve(Approval {
-                            by_person: false,
+                            by: ApprovedBy::ByPerson(false),
                             reasons,
                         }));
                     } else {

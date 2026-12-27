@@ -6,6 +6,7 @@ use common::*;
 use processfile::engine::*;
 use processfile::model::*;
 use processfile::policy::ApprovalReason;
+use processfile::settings::Grant;
 use std::collections::{BTreeMap, BTreeSet};
 
 fn needing_approval(commit: &str) -> StageResult {
@@ -160,6 +161,70 @@ fn changed_plan_invalidates_what_depends_on_it_and_nothing_else() {
     // The implementer finds nothing to change. The checks stay valid; the review does not.
     sim.returns(Implement, needing_approval("c"));
     assert_eq!(sim.drive(), [CheckPlan, Implement, Review]);
+}
+
+#[test]
+fn delegates_approve_only_what_no_person_has_to() {
+    let grant = Grant {
+        delegate: "reviewer".into(),
+        granted_by: "Ada".into(),
+        repository: "/project".into(),
+        target: "main".into(),
+    };
+    let mut sim = Sim::new();
+    sim.returns(Implement, needing_approval("c"));
+    let early = sim.run.decision_point();
+    let delegated = |at: DecisionPoint| Event::Delegated {
+        at,
+        grant: grant.clone(),
+    };
+    assert_eq!(
+        sim.apply(delegated(early.clone())),
+        Err(Refused::NotApplicable)
+    );
+    sim.drive();
+    assert_eq!(sim.apply(delegated(early)), Err(Refused::Stale));
+    let finding = FindingId(1);
+    let reasons = [
+        (ApprovalReason::Path(PathReason::Unclassified), true),
+        (ApprovalReason::RealRuntime, true),
+        (ApprovalReason::Path(PathReason::HumanPath), false),
+        (ApprovalReason::Path(PathReason::TrustedFile), false),
+        (ApprovalReason::Path(PathReason::SharedFile), false),
+        (ApprovalReason::Flag(Flag::Security), false),
+        (ApprovalReason::Flag(Flag::DataLoss), false),
+        (ApprovalReason::Flag(Flag::BrokenCompatibility), false),
+        (ApprovalReason::ValidationDisputed(finding), false),
+        (ApprovalReason::ProvisionallyAllowed(finding), false),
+        (ApprovalReason::LastingConsequences, false),
+        (ApprovalReason::NoRequiredChecks, false),
+    ];
+    for (reason, delegable) in reasons {
+        // One reason for a person is enough, whatever else there is.
+        for others in [vec![], vec![ApprovalReason::RealRuntime]] {
+            let mut reasons: BTreeSet<_> = others.into_iter().collect();
+            reasons.insert(reason);
+            let mut run = serde_json::to_value(&sim.run).unwrap();
+            let status = Status::AwaitingHuman(Wait::Approval(reasons.clone()));
+            run["status"] = serde_json::to_value(status).unwrap();
+            let waiting: Run = serde_json::from_value(run).unwrap();
+            let mut run = waiting.clone();
+            let result = run.apply("run", delegated(run.decision_point()));
+            if !delegable {
+                assert_eq!(result, Err(Refused::OnlyByPerson), "{reason:?}");
+                assert_eq!(run, waiting);
+                continue;
+            }
+            assert_eq!(result, Ok(()), "{reason:?}");
+            let by = ApprovedBy::ByDelegate(grant.clone());
+            let approval = StageResult::Approve(Approval { by, reasons });
+            assert_eq!(run.evidence().last().unwrap().result, approval);
+        }
+    }
+    // Once cancelled, nothing is approved any more.
+    let point = sim.run.decision_point();
+    sim.decide(Action::Cancel).unwrap();
+    assert!(sim.apply(delegated(point)).is_err());
 }
 
 #[test]

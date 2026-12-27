@@ -3,7 +3,7 @@ mod report;
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use processfile::config;
 use processfile::diagnostics;
-use processfile::engine::{Action, Event, Run, Status};
+use processfile::engine::{Action, Event, Refused, Run, Status};
 use processfile::executor;
 use processfile::git::{self, Definition, Failure, Git};
 use processfile::model::{Digest, Severity, Stage};
@@ -79,6 +79,9 @@ enum Command {
         /// What the decision is about, as `status` shows it. It is refused if anything has changed since
         #[arg(long = "for")]
         point: String,
+        /// Approve in the user's place, as this delegate in the settings of the machine
+        #[arg(long = "as", value_name = "DELEGATE")]
+        delegate: Option<String>,
         /// The stage to repeat
         #[arg(long)]
         stage: Option<String>,
@@ -248,9 +251,10 @@ fn execute(command: Command) -> Result<u8, Trouble> {
             run,
             action,
             point,
+            delegate,
             stage,
             message,
-        } => decide(&run, choice(action, stage, message)?, &point),
+        } => decide(&run, choice(action, stage, message)?, &point, delegate),
         Command::Defect {
             command:
                 DefectCommand::Add {
@@ -505,13 +509,40 @@ fn choice(
     })
 }
 
-fn decide(id: &str, action: Action, point: &str) -> Result<u8, Trouble> {
+/// It is up to the user what the settings say, so what is wrong with them is no internal error.
+fn not_granted(error: Error) -> Trouble {
+    match error {
+        Error::NotGranted(_) | Error::Settings(_) => Invalid(format!("refused: {error}")).into(),
+        error => error.into(),
+    }
+}
+
+fn decide(id: &str, action: Action, point: &str, delegate: Option<String>) -> Result<u8, Trouble> {
     outside_of_stages()?;
     let home = home()?;
     let mut store = Store::open(&home)?;
     let run = store.load(id)?;
     let at = run.decision_point();
-    if at.id() != point {
+    let key = Digest::of(&action);
+    let (current, event) = match delegate {
+        None => (at.id(), Event::Decided { at, action }),
+        Some(_) if action != Action::Approve => {
+            return Err(Invalid("a delegate can only `approve`".into()).into());
+        }
+        Some(name) => {
+            let grants = store.grants(&run).map_err(not_granted)?;
+            let grant = grants.into_iter().find(|g| g.delegate == name);
+            let grant = grant.ok_or(Error::NotGranted(name)).map_err(not_granted)?;
+            (at.id_for(&grant), Event::Delegated { at, grant })
+        }
+    };
+    // This says more than that no command for it is shown.
+    if run.clone().apply(id, event.clone()) == Err(Refused::OnlyByPerson) {
+        let message =
+            "refused: only a person can approve this merge, because of what `status` says";
+        return Err(Invalid(message.into()).into());
+    }
+    if current != point {
         let message = format!(
             "refused: `{point}` is not what run {id} waits for now. See `processfile status {id}`"
         );
@@ -519,9 +550,9 @@ fn decide(id: &str, action: Action, point: &str) -> Result<u8, Trouble> {
     }
     let delivery = Delivery {
         run: id.into(),
-        id: format!("{id}/{}/{}", at.id(), &Digest::of(&action).as_str()[..12]),
+        id: format!("{id}/{point}/{}", &key.as_str()[..12]),
         epoch: None,
-        event: Event::Decided { at, action },
+        event,
         output: None,
     };
     match store.apply(&delivery) {
@@ -529,7 +560,7 @@ fn decide(id: &str, action: Action, point: &str) -> Result<u8, Trouble> {
         Err(Error::Refused(why)) => {
             return Err(Invalid(format!("refused: {why:?}. See `processfile status {id}`")).into());
         }
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(not_granted(e)),
     }
     match executor::hold(&home, id)? {
         Some(hold) => proceed(&mut store, &home, id, hold, None),
