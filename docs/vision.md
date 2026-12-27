@@ -2,17 +2,27 @@
 
 ## The problem
 
-AI-assisted development works, but the process around it lives in people's heads and in chat histories. Prompts are rewritten, worktrees and agents are coordinated by hand, and progress is lost when a session ends, a usage limit is reached or a question waits overnight. Review quality varies. Agents rebuild code that already exists, weaken tests to make a change pass, and introduce new defects while fixing old ones. Nobody can say which way of working is better, because neither the work nor its cost is recorded.
+AI-assisted development works, but the process around it lives in people's heads and in chat histories. People repeat instructions and coordinate agents by hand. Agents skip steps, weaken tests to make a change pass, and introduce new defects while fixing old ones. Review quality varies, and progress can be lost when a session ends or a question waits overnight.
+
+Even a well-designed process has limited value if participants follow it inconsistently. Without a reliable record of which steps they followed and what the work cost, it is difficult to tell whether a change to the process improved the outcome.
 
 ## The product
 
-Processfile implements Development Process as Code. A repository describes how it is developed in a version-controlled `Processfile.yaml`, and a local engine executes that description, from plan to merge.
+Processfile implements Development Process as Code. **Its primary purpose is to define and consistently enforce a development process.**
 
-Coding agents, scripts, compilers, test runners and people are all participants. They supply work and judgment. The engine owns state, policy, verdicts, limits and authorization, in ordinary code. The process can then be reviewed, measured and improved like the software it produces.
+A repository describes how it is developed in a version-controlled `Processfile.yaml`. A local engine executes that description, from plan to merge.
+
+Coding agents, scripts, compilers, test runners and people supply work and judgment. The engine owns state, policy, verdicts, limits and authorization, in ordinary code. It enforces the same rules even when participants change. Individual engineering decisions and outcomes may vary.
+
+## Continuous improvement
+
+A consistently enforced process gives us a baseline for comparing alternatives. From the first run, we record the work, the reasons for decisions, the results and any reported costs.
+
+Once we can reliably follow the process, we can experiment with different workflows, agents, models, prompts and validation strategies. We can version, review, test and improve the process itself like the software it produces.
 
 ## Working while the owner is away
 
-The goal is to complete as much useful, verified work as possible without a person present. **The owner should return to completed work, a concise account of important decisions, and a small number of genuine authorization requests, not a queue of ordinary engineering questions.**
+With the process in place, the goal is to complete as much useful, verified work as possible without a person present. **The owner should return to completed work, a concise account of important decisions, and a small number of genuine authorization requests, not a queue of ordinary engineering questions.**
 
 - **Authorization** can be mandatory. Policy says when, and no agent can grant it.
 - **Engineering judgment** is automated. Agents settle disagreements through evidence, reproduction, research and independent arbitration. If uncertainty remains, they choose the best-supported option, record it as provisional and continue.
@@ -22,6 +32,8 @@ We accept occasional rework in exchange for progress, but never failed validatio
 
 ## Guiding principles
 
+- **Consistency before optimization.** Establish that the prescribed process is followed reliably before evaluating alternatives.
+- **Measure before changing.** Preserve enough evidence to judge whether a change improved the outcome and what it cost.
 - **Explicit and deterministic.** The same recorded inputs lead to the same decision, and the engine can explain it.
 - **Software checks what software can.** Prefer deterministic verification wherever a reliable executable rule exists. Use agent judgment for interpretation, investigation and tradeoffs, and never trade correctness for determinism.
 - **Evidence over assertion.** A finished stage is not a passing one. Missing or malformed evidence never counts as success.
