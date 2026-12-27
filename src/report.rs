@@ -10,7 +10,7 @@ use processfile::artifact::{
     Agent, Body, Checkout, Ending, Files, Log, Output, Research, Resolution, Side, Usage,
 };
 use processfile::engine::{
-    Action, ApprovedBy, End, Event, Next, PauseReason, ProvisionalDecision, Refresh, Run,
+    Action, ApprovedBy, Cause, End, Event, Next, PauseReason, ProvisionalDecision, Refresh, Run,
     StageResult, Status, Subject, TrackedFinding, Validity, Wait,
 };
 use processfile::executor::{self, Outside};
@@ -123,15 +123,38 @@ fn commands(run: &Run, busy: bool, grants: &[Grant]) -> Vec<String> {
     for grant in grants {
         let (at, grant) = (at.clone(), grant.clone());
         let (id, name) = (at.id_for(&grant), grant.delegate.clone());
-        let approved = Event::Delegated { at, grant };
+        let approved = Event::Delegated {
+            at: at.clone(),
+            grant: grant.clone(),
+        };
         if run.clone().apply(run.id(), approved).is_ok() {
             commands.push(format!(
                 "processfile decide {} approve --for {id} --as {name}",
                 run.id()
             ));
         }
+        let fix = Event::DelegatedFix {
+            at: Box::new(at),
+            grant,
+            message: "text".into(),
+        };
+        if run.clone().apply(run.id(), fix).is_ok() {
+            commands.push(format!(
+                "processfile decide {} fix --for {id} --as {name} --message <text>",
+                run.id()
+            ));
+        }
     }
     commands
+}
+
+fn corrections(run: &Run) -> impl Iterator<Item = (u32, &Grant)> {
+    run.requests()
+        .iter()
+        .filter_map(|request| match &request.cause {
+            Cause::Delegated { grant, .. } => Some((request.number, grant)),
+            _ => None,
+        })
 }
 
 /// Who approved the merge last, and whether that still counts. Only the rules that decided it can tell.
@@ -325,6 +348,12 @@ pub fn status_json(store: &Store, home: &Path, run: &Run) -> Result<Value, Failu
     if let Err(problem) = &facts.grants {
         status["delegates_problem"] = json!(problem);
     }
+    let corrections: Vec<_> = corrections(run)
+        .map(|(number, grant)| json!({"request":number,"by_delegate":grant}))
+        .collect();
+    if !corrections.is_empty() {
+        status["delegated_corrections"] = Value::Array(corrections);
+    }
     Ok(status)
 }
 
@@ -356,6 +385,13 @@ pub fn status(out: &mut dyn Write, store: &Store, home: &Path, run: &Run) -> Res
     }
     if let Some(approval) = approval(run, other_rules(facts.history.last())) {
         writeln!(out, "  Approval:  {}", explain_approval(approval))?;
+    }
+    for (number, grant) in corrections(run) {
+        writeln!(
+            out,
+            "  Correction: request {number}, asked for by the delegate `{}` for {}",
+            grant.delegate, grant.granted_by
+        )?;
     }
     for evidence in run.evidence() {
         if let StageResult::Merge(result) = &evidence.result {
@@ -477,12 +513,18 @@ pub fn inspect(
         writeln!(out, "\nRequests to repeat a stage")?;
     }
     for request in run.requests() {
+        let cause = match &request.cause {
+            Cause::Delegated { grant, message } => format!(
+                "the delegate `{}` of {}: {message:?}",
+                grant.delegate, grant.granted_by
+            ),
+            other => format!("{other:?}"),
+        };
         writeln!(
             out,
-            "  {} {}: {:?}",
+            "  {} {}: {cause}",
             request.number,
-            request.stage.name(),
-            request.cause
+            request.stage.name()
         )?;
     }
     if !run.findings().is_empty() {
@@ -1036,6 +1078,10 @@ fn describe(entry: &Entry) -> String {
         }
         Entry::Event(Event::Resumed { .. }) => "resumed".into(),
         Entry::Event(Event::Decided { action, .. }) => format!("a person decided: {action:?}"),
+        Entry::Event(Event::DelegatedFix { grant, message, .. }) => format!(
+            "the delegate `{}` of {} asked for a correction: {message:?}",
+            grant.delegate, grant.granted_by
+        ),
         Entry::Event(Event::Delegated { grant, .. }) => {
             let (delegate, person) = (&grant.delegate, &grant.granted_by);
             format!("the delegate `{delegate}` of {person} approved the merge")

@@ -8,7 +8,7 @@
 
 use crate::model::*;
 use crate::policy::{self, ApprovalReason, Disposition};
-use crate::settings::Grant;
+use crate::settings::{Grant, Permission};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -133,7 +133,7 @@ pub struct Approval {
 pub enum ApprovedBy {
     /// If not, policy needed nobody.
     ByPerson(bool),
-    ByDelegate(Grant),
+    ByDelegate(Box<Grant>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -205,6 +205,11 @@ pub enum Cause {
         paths: BTreeSet<String>,
     },
     Person(String),
+    /// A separate cause makes older programs refuse the stored state.
+    Delegated {
+        grant: Grant,
+        message: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -458,6 +463,12 @@ pub enum Event {
         at: DecisionPoint,
         grant: Grant,
     },
+    /// Older programs must refuse replay, never read this as an approval.
+    DelegatedFix {
+        at: Box<DecisionPoint>,
+        grant: Grant,
+        message: String,
+    },
 }
 
 /// What came of merging a new base into the candidate.
@@ -535,6 +546,8 @@ pub enum Refused {
     NothingToRetry,
     /// Something here asks for approval that no delegate can give.
     OnlyByPerson,
+    NotPermitted,
+    NoMessage,
     NotApplicable,
 }
 
@@ -882,7 +895,10 @@ impl Run {
         }
         let command = matches!(
             event,
-            Event::Resumed { .. } | Event::Decided { .. } | Event::Delegated { .. }
+            Event::Resumed { .. }
+                | Event::Decided { .. }
+                | Event::Delegated { .. }
+                | Event::DelegatedFix { .. }
         );
         match event {
             Event::Started(work) => {
@@ -957,6 +973,9 @@ impl Run {
                 self.status = Status::Running;
             }
             Event::Decided { at, action } => self.decide(&at, action, None)?,
+            Event::DelegatedFix { at, grant, message } => {
+                self.decide(&at, Action::Fix(message), Some(grant))?
+            }
             Event::Delegated { at, grant } => self.decide(&at, Action::Approve, Some(grant))?,
         }
         self.advance();
@@ -1698,6 +1717,25 @@ impl Run {
         if self.cancelled && !matches!(action, Action::Cancel | Action::Retry | Action::Merged(_)) {
             return Err(Refused::NotApplicable);
         }
+        if let Some(grant) = &delegated {
+            let permission = match action {
+                Action::Approve => Permission::Approve,
+                Action::Fix(_) => Permission::Fix,
+                _ => return Err(Refused::NotPermitted),
+            };
+            if !grant.may.contains(&permission) {
+                return Err(Refused::NotPermitted);
+            }
+            let Status::AwaitingHuman(Wait::Approval(reasons)) = &self.status else {
+                return Err(Refused::NotApplicable);
+            };
+            if !reasons.iter().all(ApprovalReason::delegable) {
+                return Err(Refused::OnlyByPerson);
+            }
+            if matches!(&action, Action::Fix(message) if message.trim().is_empty()) {
+                return Err(Refused::NoMessage);
+            }
+        }
         match action {
             Action::Cancel => {
                 let merging = self
@@ -1716,11 +1754,10 @@ impl Run {
                 let Status::AwaitingHuman(Wait::Approval(reasons)) = &self.status else {
                     return Err(Refused::NotApplicable);
                 };
-                if delegated.is_some() && !reasons.iter().all(ApprovalReason::delegable) {
-                    return Err(Refused::OnlyByPerson);
-                }
                 let approval = Approval {
-                    by: delegated.map_or(ApprovedBy::ByPerson(true), ApprovedBy::ByDelegate),
+                    by: delegated
+                        .map(Box::new)
+                        .map_or(ApprovedBy::ByPerson(true), ApprovedBy::ByDelegate),
                     reasons: reasons.clone(),
                 };
                 self.compute(StageResult::Approve(approval));
@@ -1729,7 +1766,11 @@ impl Run {
                 if self.candidate.is_none() {
                     return Err(Refused::NotApplicable);
                 }
-                self.request(Stage::Implement, Cause::Person(message));
+                let cause = match delegated {
+                    Some(grant) => Cause::Delegated { grant, message },
+                    None => Cause::Person(message),
+                };
+                self.request(Stage::Implement, cause);
             }
             Action::Replan(message) => {
                 self.alternative = false;
@@ -1949,7 +1990,7 @@ impl Run {
             Cause::ChecksFailed { stage, .. } | Cause::ChecksWithoutResult(stage) => &[*stage],
             Cause::Findings => &[Stage::Verdict],
             Cause::EvidenceLost { .. } => &[Stage::Test, Stage::PreMerge],
-            Cause::Person(_) | Cause::BaseConflict { .. } => &[],
+            Cause::Person(_) | Cause::Delegated { .. } | Cause::BaseConflict { .. } => &[],
         };
         let evidence = self
             .evidence

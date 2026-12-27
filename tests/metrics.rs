@@ -281,7 +281,7 @@ fn percentiles_and_missing_attempts() {
 fn export_includes_no_contents() {
     let script=APPROVAL.replace("Let greet.sh","planMarker greet.sh").replace("A name with","findingMarker with")
         .replace("tests/name.sh","tests/pathMarker.sh")
-        .replace("review:\n","  - - write: { path: messages/greeting.txt, content: Hello }\n    - commit: fixMarkerCommit\n    - return: { summary: implementationMarker }\nreview:\n  - - exit: 73\n");
+        .replace("review:\n","  - - write: { path: messages/greeting.txt, content: Hello }\n    - commit: fixMarkerCommit\n    - return: { summary: implementationMarker }\n  - - return: { summary: Unchanged }\nreview:\n  - - exit: 73\n");
     let p = Project::new(&script);
     p.write("../task.md", "taskMarker");
     let definition = p
@@ -295,7 +295,18 @@ fn export_includes_no_contents() {
     p.git(&["branch", "-m", "branchMarker"]);
     let id = p.run(11);
     p.decide_with(&id, &["fix", "--message", "fixMarker"], 11);
-    fs::write(p.home().join(processfile::settings::SETTINGS),format!("delegates:\n  - {{ delegate: delegateMarker, granted_by: personMarker, repository: '{}', target: branchMarker }}\n",p.path("").display())).unwrap();
+    fs::write(p.home().join(processfile::settings::SETTINGS),format!("delegates:\n  - {{ delegate: delegateMarker, granted_by: personMarker, repository: '{}', target: branchMarker, may: [approve, fix] }}\n",p.path("").display())).unwrap();
+    let status = p.status(&id);
+    let fix = status["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .find(|c| c.contains("fix --for") && c.contains("--as delegateMarker"))
+        .unwrap()
+        .replace("<text>", "correctionMarker");
+    let result = p.cli(&fix.split_whitespace().skip(1).collect::<Vec<_>>());
+    assert_eq!(result.code, 11, "{}", result.text);
     let status = p.status(&id);
     let command = status["commands"]
         .as_array()
@@ -315,6 +326,7 @@ fn export_includes_no_contents() {
     for marker in [
         "exit code 73",
         "fixMarker",
+        "correctionMarker",
         "findingMarker",
         "personMarker",
         "delegateMarker",

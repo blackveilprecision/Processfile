@@ -127,11 +127,20 @@ delegates:
     granted_by: Ada
     repository: /home/ada/project
     target: main
+    may: [approve, fix]
 ```
 
 `repository` is the full path of the main checkout, also if you work in another worktree. `processfile status` then also shows the command for the delegate, `processfile decide <run> approve --for <id> --as reviewer`, with an identifier of its own. What was approved this way is recorded as the delegate's decision, not as yours. Whoever acts for you must use `--as`: Processfile cannot see who gives a command.
 
-A delegate can do nothing else, and cannot approve everything: changes in `human_paths`, of the process definition or of shared files, warnings about security, data loss or compatibility, and doubts about the validation [stay with you](docs/architecture.md#10-approval). Remove the entry to end it.
+Without `may`, a delegate can only approve. Use `may: [fix]` for corrections alone. With both permissions, `status` offers both commands while a reviewed candidate awaits approval and every reason allows delegation. To request a correction, give a nonblank message.
+
+```sh
+processfile decide <run> fix --for <id> --as reviewer --message "Cover empty names in the test."
+```
+
+The implementer gets the message and the new candidate goes through checks, review and approval again. This grants no extra attempts. Earlier versions refuse settings containing `may` and runs with decisions under grants that allow `fix`.
+
+Changes in `human_paths`, of the process definition or of shared files, warnings about security, data loss or compatibility, and doubts about the validation [stay with you](docs/architecture.md#10-approval). Remove the entry to end it.
 
 ## Commands
 
@@ -144,7 +153,7 @@ A delegate can do nothing else, and cannot approve everything: changes in `human
 | `processfile metrics [run]` | [Measure runs](#measuring-runs), combine exports and compare with a baseline |
 | `processfile inspect <run>` | Everything that is recorded: evidence, findings, decisions, defects and events |
 | `processfile resume <run>` | Continue a run that is paused, or whose process was killed |
-| `processfile decide <run> <action> --for <id>` | Answer what a run waits for, with `--as <delegate>` to approve in the user's place |
+| `processfile decide <run> <action> --for <id>` | Answer what a run waits for, with `--as <delegate>` to approve or ask for a correction in the user's place |
 | `processfile defect add <run> --message <text>` | Record a defect that was found after the merge, with `--severity` low, medium, high or critical if it is known |
 
 `report` marks unfinished durations as incomplete and unreported usage as unknown. Costs are runtime estimates, not charges. It shows whether each completed plan check accepted or rejected the plan and how many objections a rejecting check raised. `report` and the text of `inspect` label each provisional decision about a plan as applying to the latest plan or a superseded one. The latest plan need not have been accepted.
@@ -200,6 +209,14 @@ The export omits contents and sessions. Only a version word is kept from CLI ver
 A readable copy supersedes an unreadable one. For each run ID the longest event history and longest defect list win independently. Shorter lists must be prefixes. Records with equal event counts must otherwise agree, except that known approval validity fills in unknown validity. Contradictions fail the command.
 
 The summary counts readable runs, unreadable IDs, merges, remaining runs by state, cancellations and runs per snapshot and rules version. Its `measures` cover merged runs only. They include elapsed and adjusted time, attempts, repeats beyond the first per stage, rejected plans, repairs, review rejections, replans, findings and defects by severity and overall, tokens and cost. Each row gives contributing `runs`, the median (mean of the middle pair for even counts) and nearest-rank `p90` from ten values on. Usage rows include only complete totals for that field and count `missing_attempts` across all merged runs.
+
+The JSON keys and measure names are listed below.
+
+| Object | Names |
+| --- | --- |
+| `counters` | `plan_corrections`, `reconciliations`, `test_repairs`, `pre_merge_repairs`, `review_rejections`, `replans`, `refreshes`, `interruptions` |
+| `summary` | `runs`, `unreadable`, `merged`, `states`, `cancelled`, `versions`, `measures` |
+| `measure` | `time_to_merge_ms`, `time_without_waits_and_pauses_ms`, `attempts`, `repeated_attempts`, `rejected_plans`, `repairs`, `review_rejections`, `replans`, `findings`, `defects`, `findings_low`, `defects_low`, `findings_medium`, `defects_medium`, `findings_high`, `defects_high`, `findings_critical`, `defects_critical`, `defects_unspecified`, `input_tokens`, `cached_tokens`, `output_tokens`, `estimated_cost` |
 
 ## More
 

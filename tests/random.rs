@@ -7,6 +7,7 @@ use processfile::config::Snapshot;
 use processfile::engine::*;
 use processfile::model::*;
 use processfile::policy::Disposition;
+use processfile::settings::{Grant, Permission};
 use processfile::store::Store;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -627,7 +628,8 @@ impl World {
             }
             Event::NotRefreshed { .. } => {}
             Event::MergeChecked { found, .. } => self.unclear = *found == MergeFound::Unknown,
-            Event::Delegated { .. } => unreachable!("nothing here is delegated"),
+            Event::Delegated { .. } => unreachable!("only stale approvals are sent"),
+            Event::DelegatedFix { .. } => self.approved.clear(),
             Event::Decided { action, .. } => {
                 if *action == Action::Approve {
                     self.approved.extend(self.needs_approval());
@@ -708,6 +710,31 @@ impl World {
 /// How often each interesting situation occurred. The walk is only meaningful if it reaches all of them.
 type Tally = BTreeMap<&'static str, u32>;
 
+fn grants() -> [Grant; 2] {
+    let approver = Grant {
+        delegate: "approver".into(),
+        granted_by: "Ada".into(),
+        repository: "/project".into(),
+        target: "main".into(),
+        may: [Permission::Approve].into(),
+    };
+    [
+        Grant {
+            delegate: "fixer".into(),
+            may: [Permission::Approve, Permission::Fix].into(),
+            ..approver.clone()
+        },
+        approver,
+    ]
+}
+
+#[derive(Debug, PartialEq)]
+enum Correction {
+    Allowed,
+    Finding,
+    Other,
+}
+
 struct Walk {
     random: Random,
     run: Run,
@@ -727,7 +754,8 @@ impl Walk {
         // Some runs are stored too, and loaded again for every event. Each thread gets its share of them.
         let stored = (seed / THREADS).is_multiple_of(40);
         let open = Store::open_without_flush;
-        let mirror = stored.then(|| Mirror::new("run", &snapshot, "base", open).0);
+        let mirror =
+            stored.then(|| Mirror::with_grants("run", &snapshot, "base", open, &grants()).0);
         let walk = Walk {
             patience: random.below(8),
             random,
@@ -744,10 +772,89 @@ impl Walk {
         *self.tally.entry(what).or_default() += 1;
     }
 
+    fn correction(&self, grant: &Grant, message: &str) -> Correction {
+        use Disposition::*;
+        if !matches!(self.run.status(), Status::AwaitingHuman(Wait::Approval(_)))
+            || !grant.may.contains(&Permission::Fix)
+            || message.trim().is_empty()
+            || !self.world.flags.is_empty()
+            || self
+                .world
+                .candidate
+                .as_ref()
+                .unwrap()
+                .path_reasons
+                .iter()
+                .any(|p| *p != PathReason::Unclassified)
+            || !self.world.process.checks.values().any(|c| c.required)
+            || self.run.decisions().iter().any(|d| {
+                d.judgment.lasting_consequences
+                    && d.subject == Subject::Plan(Digest::of(&self.run.plan()))
+            })
+        {
+            return Correction::Other;
+        }
+        if self.run.findings().values().any(|t| {
+            t.disposition == Allowed
+                || (t.finding.kind == FindingKind::Validation
+                    && matches!(
+                        t.disposition,
+                        Rejected | PreExisting | Nonblocking | Allowed
+                    ))
+        }) {
+            return Correction::Finding;
+        }
+        Correction::Allowed
+    }
+
     /// Applies an event. A refused one must change nothing.
     fn apply(&mut self, event: Event) -> Result<(), Refused> {
         let before = self.run.clone();
+        let expected = match &event {
+            Event::DelegatedFix { at, grant, message } if **at == before.decision_point() => {
+                self.correction(grant, message)
+            }
+            _ => Correction::Other,
+        };
         let result = self.run.apply("run", event.clone());
+        if let Event::DelegatedFix { grant, message, .. } = &event {
+            assert_eq!(
+                result.is_ok(),
+                expected == Correction::Allowed,
+                "{event:?}: {result:?}"
+            );
+            if result.is_ok() {
+                self.count("delegated correction");
+                assert_eq!(self.run.requests().len(), before.requests().len() + 1);
+                let request = self.run.requests().last().unwrap();
+                assert_eq!(request.stage, Stage::Implement);
+                assert_eq!(
+                    request.cause,
+                    Cause::Delegated {
+                        grant: grant.clone(),
+                        message: message.clone()
+                    }
+                );
+                assert_eq!(self.run.evidence(), before.evidence());
+                for limit in [
+                    Limit::StageAttempts,
+                    Limit::Reconciliations,
+                    Limit::Replans,
+                    Limit::Refreshes,
+                ] {
+                    assert_eq!(self.run.allowance(limit), before.allowance(limit));
+                }
+                assert!(matches!(
+                    self.run.status(),
+                    Status::Running | Status::AwaitingHuman(Wait::Limit(Limit::StageAttempts))
+                ));
+            } else {
+                self.count("delegated correction refused");
+                if expected == Correction::Finding {
+                    self.count("refused only because of a finding");
+                }
+            }
+        }
         if let Some(mirror) = &mut self.mirror {
             mirror.follow(&before, &event, result, &self.run);
         }
@@ -857,6 +964,19 @@ impl Walk {
             if restated(&self.run) > restated(&before) {
                 self.count("restated");
             }
+            if matches!(
+                event,
+                Event::Decided {
+                    action: Action::Approve,
+                    ..
+                }
+            ) && before
+                .requests()
+                .iter()
+                .any(|r| matches!(r.cause, Cause::Delegated { .. }))
+            {
+                self.count("approval after a correction");
+            }
             self.events.push(event);
         } else {
             assert_eq!(self.run, before, "a refused event changed the run");
@@ -901,6 +1021,26 @@ impl Walk {
 
     /// Delivers an event that must be refused.
     fn disturb(&mut self) {
+        if self.random.one_in(3)
+            && let Some(Event::DelegatedFix { at, grant, .. }) = self
+                .events
+                .iter()
+                .rev()
+                .find(|e| matches!(e, Event::DelegatedFix { .. }))
+        {
+            let (at, grant) = (at.clone(), grant.clone());
+            let stale = if self.random.one_in(2) {
+                Event::Delegated { at: *at, grant }
+            } else {
+                Event::DelegatedFix {
+                    at,
+                    grant,
+                    message: "again".into(),
+                }
+            };
+            assert!(self.apply(stale).is_err());
+            return;
+        }
         let merged = || done(StageResult::Merge(MergeResult::Merged("not real".into())));
         let found = || MergeFound::Merged("not real".into());
         let evidence = self.run.evidence_id();
@@ -970,6 +1110,21 @@ impl Walk {
 
     /// A person asks for something, whether or not work is under way.
     fn intervene(&mut self) {
+        if self.random.one_in(4) {
+            let grant = self.random.pick(&grants());
+            let message = self.random.pick(&["fix", " "]).into();
+            if self
+                .apply(Event::DelegatedFix {
+                    at: Box::new(self.run.decision_point()),
+                    grant,
+                    message,
+                })
+                .is_ok()
+            {
+                self.patience -= 1;
+            }
+            return;
+        }
         let action = self.random.action();
         let busy = self.world.flight.is_some();
         if self.decide(action.clone()).is_ok() {
@@ -1110,6 +1265,23 @@ impl Walk {
                     if !matches!(wait, Wait::Approval(_)) {
                         return None;
                     }
+                    let [grant, _] = grants();
+                    let fix = Event::DelegatedFix {
+                        at: Box::new(self.run.decision_point()),
+                        grant: grant.clone(),
+                        message: "fix".into(),
+                    };
+                    if self.correction(&grant, "fix") != Correction::Allowed {
+                        assert!(self.apply(fix).is_err());
+                    } else if !self
+                        .run
+                        .requests()
+                        .iter()
+                        .any(|r| matches!(r.cause, Cause::Delegated { .. }))
+                        && !self.random.one_in(6)
+                    {
+                        return Some(fix);
+                    }
                     Event::Decided {
                         at: self.run.decision_point(),
                         action: Action::Approve,
@@ -1215,6 +1387,10 @@ fn random_runs_never_break_the_rules() {
     });
     println!("{total:#?}");
     for what in [
+        "delegated correction",
+        "delegated correction refused",
+        "refused only because of a finding",
+        "approval after a correction",
         "alternative plan",
         "approval",
         "cancelled during a merge",

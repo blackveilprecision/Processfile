@@ -134,11 +134,30 @@ impl Mirror {
         base: &str,
         open: fn(&Path) -> Result<Store, Error>,
     ) -> (Self, Run) {
+        Self::with_grants(run, snapshot, base, open, &[])
+    }
+
+    pub fn with_grants(
+        run: &str,
+        snapshot: &Snapshot,
+        base: &str,
+        open: fn(&Path) -> Result<Store, Error>,
+        grants: &[processfile::settings::Grant],
+    ) -> (Self, Run) {
         let directory = tempfile::tempdir().unwrap();
+        let repository = grants.first().map(|g| g.repository.as_str());
+        if repository.is_some() {
+            let settings = format!("delegates: {}\n", serde_json::to_string(grants).unwrap());
+            std::fs::write(
+                directory.path().join(processfile::settings::SETTINGS),
+                settings,
+            )
+            .unwrap();
+        }
         let mut store = open(directory.path()).unwrap();
         store.save_snapshot(snapshot).unwrap();
         let process = snapshot.process(base, environment()).unwrap();
-        let created = store.create(run, "task", process, None).unwrap();
+        let created = store.create(run, "task", process, repository).unwrap();
         let mirror = Mirror {
             directory,
             store,

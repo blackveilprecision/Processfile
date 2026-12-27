@@ -198,6 +198,7 @@ fn store_compares_the_grant_with_the_settings() {
         granted_by: "Ada".into(),
         repository: project.path("").to_str().unwrap().into(),
         target: "main".into(),
+        may: [processfile::settings::Permission::Approve].into(),
     };
     let delivery = Delivery {
         run: run.clone(),
@@ -210,10 +211,10 @@ fn store_compares_the_grant_with_the_settings() {
         output: None,
     };
     let result = store.apply(&delivery);
-    assert!(matches!(result, Err(Error::NotGranted(_))), "{result:?}");
+    assert!(matches!(result, Err(Error::NotGranted(..))), "{result:?}");
     set(&project, &[grant(&project).replace("Ada", "Grace")]);
     let result = store.apply(&delivery);
-    assert!(matches!(result, Err(Error::NotGranted(_))), "{result:?}");
+    assert!(matches!(result, Err(Error::NotGranted(..))), "{result:?}");
     set(&project, &[grant(&project).replace("Ada", "reviewer")]);
     let result = store.apply(&delivery);
     assert!(matches!(result, Err(Error::Settings(_))), "{result:?}");
@@ -263,6 +264,13 @@ fn settings_that_do_not_say_clearly_who_may_approve_are_an_error() {
             "duplicate",
         ),
         (good.clone() + &good, "several grants"),
+        (
+            good.clone() + &permitting(&project, "fix"),
+            "several grants",
+        ),
+        (permitting(&project, ""), "may"),
+        (permitting(&project, "").replace("may: []", "may:"), "may"),
+        (permitting(&project, "replan"), "replan"),
     ] {
         set(&project, std::slice::from_ref(&settings));
         let status = project.status(&run);
@@ -350,6 +358,9 @@ fn what_only_a_person_may_approve_is_not_offered_to_a_delegate() {
     set(&project, &[grant(&project)]);
     assert_eq!(offered(&project, &run), None);
     refused(&project, &run, "x", "only a person can approve this merge");
+    set(&project, &[permitting(&project, "approve, fix")]);
+    assert!(commands(&project, &run).is_empty());
+    reject_fix(&project, &run, "x", "only a person");
     project.decide(&run, "approve", 0);
 }
 
@@ -371,4 +382,416 @@ fn delegated_approval_survives_a_crash() {
         assert_eq!(result.code, 0, "{point}: {}", result.text);
         assert_eq!(approved_by(&project, &run), before);
     }
+}
+
+#[test]
+fn published_grant_records_and_identifier() {
+    use processfile::engine::Approval;
+    let grant =
+        json!({"delegate":"reviewer","granted_by":"Ada","repository":"/project","target":"main"});
+    let at = json!({"run":"run","revision":2,"evidence":"0".repeat(64),"status":{"AwaitingHuman":{"Approval":["RealRuntime"]}}});
+    let event = json!({"Delegated":{"at":at,"grant":grant}});
+    let approval = json!({"by_delegate":grant,"reasons":["RealRuntime"]});
+    let recorded: Event = serde_json::from_value(event.clone()).unwrap();
+    assert_eq!(json!(recorded), event);
+    assert_eq!(
+        json!(serde_json::from_value::<Approval>(approval.clone()).unwrap()),
+        approval
+    );
+    let Event::Delegated { at, grant } = recorded else {
+        unreachable!()
+    };
+    assert_eq!(at.id_for(&grant), "e2cbc0f8aa00");
+}
+
+fn permitting(project: &Project, may: &str) -> String {
+    grant(project).replace("target: main", &format!("target: main, may: [{may}]"))
+}
+
+fn commands(p: &Project, id: &str) -> Vec<String> {
+    p.status(id)["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|s| s.contains("--as reviewer"))
+        .map(String::from)
+        .collect()
+}
+
+fn fix<'a>(id: &'a str, point: &'a str) -> [&'a str; 9] {
+    [
+        "decide",
+        id,
+        "fix",
+        "--for",
+        point,
+        "--as",
+        "reviewer",
+        "--message",
+        "Add a comment.",
+    ]
+}
+
+fn reject_fix(p: &Project, id: &str, point: &str, reason: &str) {
+    let before = p.inspect(id);
+    let result = p.cli(&fix(id, point));
+    assert_eq!(result.code, 2, "{}", result.text);
+    assert!(result.text.contains(reason), "{}", result.text);
+    assert_eq!(before, p.inspect(id));
+}
+
+#[test]
+fn correction_permission_is_explicit_and_bound_to_the_grant() {
+    let (p, id) = waiting();
+    set(&p, &[grant(&p)]);
+    let point = offered(&p, &id).unwrap();
+    assert_eq!(commands(&p, &id).len(), 1);
+    assert!(p.status(&id).get("delegated_corrections").is_none());
+    assert!(!p.cli(&["status", &id]).text.contains("Correction:"));
+    reject_fix(&p, &id, &point, "ask for a correction");
+    set(&p, &[permitting(&p, "approve")]);
+    assert_eq!(offered(&p, &id).unwrap(), point);
+    set(&p, &[permitting(&p, "fix")]);
+    let only = commands(&p, &id);
+    assert_eq!(only.len(), 1);
+    let key = only[0].split_whitespace().nth(5).unwrap();
+    assert_eq!(
+        only[0],
+        format!("processfile decide {id} fix --for {key} --as reviewer --message <text>")
+    );
+    refused(&p, &id, key, "approve the merge");
+    reject_fix(&p, &id, &point, "is not what run");
+    let both = permitting(&p, "approve, fix");
+    set(&p, std::slice::from_ref(&both));
+    reject_fix(&p, &id, key, "is not what run");
+    let point = offered(&p, &id).unwrap();
+    assert_eq!(
+        commands(&p, &id),
+        [
+            format!("processfile decide {id} approve --for {point} --as reviewer"),
+            only[0].replace(key, &point)
+        ]
+    );
+    let before = p.inspect(&id);
+    let args = fix(&id, &point);
+    for msg in ["", "  "] {
+        let mut blank = args;
+        blank[8] = msg;
+        assert_eq!(p.cli(&blank).code, 2);
+    }
+    assert_eq!(p.cli(&args[..7]).code, 2);
+    assert_eq!(p.cli(&[&args[..5], &args[7..]].concat()).code, 2);
+    assert!(
+        p.cli_with(&args, &[("PROCESSFILE_RUN", &id)])
+            .text
+            .contains("inside a stage")
+    );
+    for action in [
+        "replan",
+        "repeat",
+        "retry",
+        "merged",
+        "not-merged",
+        "cancel",
+    ] {
+        let mut other = args[..7].to_vec();
+        other[2] = action;
+        if matches!(action, "repeat" | "replan") {
+            other.extend(&args[7..]);
+        }
+        if action == "repeat" {
+            other.extend(["--stage", "test"]);
+        }
+        let result = p.cli(&other);
+        assert_eq!(result.code, 2);
+        assert!(result.text.contains("can only"), "{}", result.text);
+    }
+    assert_eq!(before, p.inspect(&id));
+    reject_fix(
+        &p,
+        &id,
+        p.status(&id)["decide_for"].as_str().unwrap(),
+        "is not what run",
+    );
+    set(&p, &[both.clone(), both.replace("reviewer", "other")]);
+    let mut wrong = args;
+    wrong[6] = "other";
+    assert!(p.cli(&wrong).text.contains("is not what run"));
+    set(&p, &[both.replace("Ada", "Grace")]);
+    reject_fix(&p, &id, &point, "is not what run");
+    set(&p, &[both, grant(&p)]);
+    reject_fix(&p, &id, &point, "several grants");
+    fs::remove_file(p.home().join(SETTINGS)).unwrap();
+    reject_fix(&p, &id, &point, "ask for a correction");
+    set(&p, &[permitting(&p, "approve, fix")]);
+    assert_eq!(before, p.inspect(&id));
+}
+
+fn correcting(change: bool) -> (Project, String, String) {
+    let mut script = APPROVAL.to_string();
+    if change {
+        let implement = APPROVAL
+            .split_once("implement:\n")
+            .unwrap()
+            .1
+            .split_once("review:\n")
+            .unwrap()
+            .0;
+        let write = implement
+            .split_once("    - write:")
+            .unwrap()
+            .0
+            .replace("          fi", "          fi\n          # End");
+        script = script.replace(
+            "review:\n",
+            &format!(
+                "{write}    - commit: Comment\n    - return: {{ summary: Commented }}\nreview:\n"
+            ),
+        );
+    } else {
+        script = script.replace(
+            "review:\n",
+            "  - - return: { summary: Unchanged }\nreview:\n",
+        );
+    }
+    let p = Project::new(&script);
+    let id = p.run(11);
+    set(&p, &[permitting(&p, "approve, fix")]);
+    let point = offered(&p, &id).unwrap();
+    (p, id, point)
+}
+
+fn recorded_correction(record: &Value) -> &Value {
+    let mut fixes = record["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["entry"]["Event"].get("DelegatedFix"));
+    let fix = fixes.next().unwrap();
+    assert!(fixes.next().is_none());
+    fix
+}
+
+#[test]
+fn correction_returns_to_review_and_requires_fresh_approval() {
+    let (p, id, point) = correcting(true);
+    let before = p.status(&id);
+    let main = p.main();
+    let result = p.cli(&fix(&id, &point));
+    assert_eq!(result.code, 11, "{}", result.text);
+    assert_eq!(p.main(), main);
+    let status = p.status(&id);
+    assert_ne!(status["candidate"], before["candidate"]);
+    assert!(status.get("approval").is_none());
+    let record = p.inspect(&id);
+    let requests = record["run"]["requests"].as_array().unwrap();
+    assert_eq!(requests.len(), 1);
+    let cause = &requests[0]["cause"]["Delegated"];
+    assert_eq!(cause["message"], "Add a comment.");
+    assert_eq!(cause["grant"]["may"], json!(["approve", "fix"]));
+    assert_eq!(
+        status["delegated_corrections"],
+        json!([{"request":requests[0]["number"],"by_delegate":cause["grant"]}])
+    );
+    let events = record["events"].as_array().unwrap();
+    let event = recorded_correction(&record);
+    assert_eq!(event["grant"], cause["grant"]);
+    assert_eq!(event["message"], cause["message"]);
+    assert!(
+        events
+            .iter()
+            .all(|e| e["entry"]["Event"].get("Delegated").is_none())
+    );
+    assert!(
+        !events
+            .iter()
+            .flat_map(|e| e["decisions"].as_array().unwrap())
+            .any(|d| d["kind"] == "approval")
+    );
+    let evidence = record["run"]["evidence"].as_array().unwrap();
+    assert!(
+        evidence
+            .iter()
+            .all(|e| e["result"].get("Approve").is_none())
+    );
+    for stage in ["Implement", "Test", "Review"] {
+        assert_eq!(
+            evidence
+                .iter()
+                .filter(|e| e["result"].get(stage).is_some())
+                .count(),
+            2,
+            "{stage}"
+        );
+    }
+    let implement = evidence
+        .iter()
+        .rfind(|e| e["result"].get("Implement").is_some())
+        .unwrap();
+    let attempt = &implement["attempt"];
+    let prompt = fs::read_to_string(
+        p.home()
+            .join(format!("runs/{id}/attempts/{attempt}/prompt.md")),
+    )
+    .unwrap();
+    assert!(prompt.contains(
+        "the delegate `reviewer` asks for it in the place of Ada, and says: Add a comment."
+    ));
+    assert!(!prompt.contains("a person asks"));
+    for (command, words) in [
+        ("status", "asked for by the delegate `reviewer` for Ada"),
+        (
+            "inspect",
+            "the delegate `reviewer` of Ada asked for a correction",
+        ),
+        ("report", "Corrections asked for by delegates"),
+    ] {
+        let text = p.cli(&[command, &id]).text;
+        assert!(text.contains(words), "{text}");
+        if command != "status" {
+            assert!(text.contains("Add a comment."));
+        }
+        if command == "report" {
+            assert!(
+                text.contains("Decisions by people\n  none")
+                    && text.contains("`reviewer` for Ada, on `main`")
+                    && !text.contains("Approvals by delegates")
+            );
+        }
+    }
+    reject_fix(&p, &id, &point, "is not what run");
+    refused(&p, &id, &point, "is not what run");
+    assert_eq!(
+        p.cli(&[
+            "decide",
+            &id,
+            "approve",
+            "--for",
+            before["decide_for"].as_str().unwrap()
+        ])
+        .code,
+        2
+    );
+    assert_eq!(approve(&p, &id, &offered(&p, &id).unwrap()).code, 0);
+    assert_eq!(approved_by(&p, &id)["by_delegate"], cause["grant"]);
+}
+
+#[test]
+fn concurrent_corrections_count_once_even_if_the_candidate_stays() {
+    let (p, id, point) = correcting(false);
+    let before = p.status(&id);
+    let main = p.main();
+    let args = fix(&id, &point);
+    let children = [p.start(&args), p.start(&args)];
+    for child in children {
+        child.wait_with_output().unwrap();
+    }
+    let after = p.status(&id);
+    assert_eq!(after["candidate"], before["candidate"]);
+    assert_eq!(main, p.main());
+    assert_ne!(offered(&p, &id).unwrap(), point);
+    refused(&p, &id, &point, "is not what run");
+    let record = p.inspect(&id);
+    assert_eq!(record["run"]["requests"].as_array().unwrap().len(), 1);
+    assert_eq!(recorded_correction(&record)["message"], args[8]);
+    assert_eq!(
+        record["run"]["evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["result"].get("Implement").is_some())
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn correction_survives_crash_and_withdrawal() {
+    let (p, id, point) = correcting(true);
+    p.crash(&fix(&id, &point), "attempt-started");
+    fs::remove_file(p.home().join(SETTINGS)).unwrap();
+    let result = p.cli(&["resume", &id]);
+    assert_eq!(result.code, 11, "{}", result.text);
+    assert_eq!(
+        p.status(&id)["delegated_corrections"][0]["by_delegate"]["delegate"],
+        "reviewer"
+    );
+    Store::open(&p.home()).unwrap().replay(&id).unwrap();
+}
+
+#[test]
+fn correction_requires_an_approval_wait() {
+    let p = Project::new(APPROVAL);
+    p.write(
+        "Processfile.yaml",
+        &(p.read("Processfile.yaml") + "\nlimits: { stage_attempts: 1 }\n"),
+    );
+    p.commit("Limit");
+    let id = p.run(11);
+    set(&p, &[permitting(&p, "fix")]);
+    let store = Store::open(&p.home()).unwrap();
+    let state = store.load(&id).unwrap();
+    let point = state
+        .decision_point()
+        .id_for(&store.grants(&state).unwrap()[0]);
+    assert!(commands(&p, &id).is_empty());
+    reject_fix(&p, &id, &point, "waits for the approval");
+}
+
+#[test]
+fn store_checks_correction_grant_and_message_before_recording() {
+    let (p, id) = waiting();
+    let mut store = Store::open(&p.home()).unwrap();
+    let state = store.load(&id).unwrap();
+    let history = store.history(&id).unwrap();
+    let grant = permitting(&p, "fix");
+    set(&p, std::slice::from_ref(&grant));
+    let claimed = store.grants(&state).unwrap().remove(0);
+    let delivery = |grant: Grant, message: &str| Delivery {
+        run: id.clone(),
+        id: "correction".into(),
+        epoch: None,
+        output: None,
+        event: Event::DelegatedFix {
+            at: Box::new(state.decision_point()),
+            grant,
+            message: message.into(),
+        },
+    };
+    let valid = delivery(claimed.clone(), "fix it");
+    fs::remove_file(p.home().join(SETTINGS)).unwrap();
+    assert!(matches!(store.apply(&valid), Err(Error::NotGranted(..))));
+    set(&p, &[grant.replace("Ada", "Grace")]);
+    assert!(matches!(store.apply(&valid), Err(Error::NotGranted(..))));
+    set(&p, &[permitting(&p, "approve")]);
+    assert!(matches!(store.apply(&valid), Err(Error::NotGranted(..))));
+    let approver = store.grants(&state).unwrap().remove(0);
+    assert!(matches!(
+        store.apply(&delivery(approver, "fix it")),
+        Err(Error::Refused(Refused::NotPermitted))
+    ));
+    set(&p, &[grant.clone(), permitting(&p, "approve")]);
+    assert!(matches!(store.apply(&valid), Err(Error::Settings(_))));
+    set(&p, &[grant]);
+    for message in ["", " \n"] {
+        assert!(matches!(
+            store.apply(&delivery(claimed.clone(), message)),
+            Err(Error::Refused(Refused::NoMessage))
+        ));
+    }
+    assert_eq!(store.load(&id).unwrap(), state);
+    assert_eq!(store.history(&id).unwrap(), history);
+    let applied = store.apply(&valid).unwrap();
+    assert!(!applied.repeated);
+    assert!(matches!(
+        store.apply(&Delivery {
+            id: "another".into(),
+            ..valid.clone()
+        }),
+        Err(Error::Refused(Refused::Stale))
+    ));
+    fs::remove_file(p.home().join(SETTINGS)).unwrap();
+    assert!(store.apply(&valid).unwrap().repeated);
+    assert_eq!(store.replay(&id).unwrap(), applied.run);
 }

@@ -9,7 +9,7 @@ use crate::config::{Problem, Snapshot};
 use crate::engine::{self, End, Event, MergeFound, MergeResult, Refused, Run, StageResult};
 use crate::model::{Digest, Process, Severity};
 use crate::provenance::{self, Decision};
-use crate::settings::{Grant, Settings};
+use crate::settings::{Grant, Permission, Settings};
 use rusqlite::{
     Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior, params,
 };
@@ -138,7 +138,7 @@ pub enum Error {
     /// The sender does not own the run, or no longer.
     NotOwner,
     /// The settings of the machine do not let this delegate do that.
-    NotGranted(String),
+    NotGranted(String, Permission),
     /// The settings of the machine are not valid.
     Settings(String),
     /// Another event has this identifier.
@@ -182,7 +182,11 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             Self::Refused(why) => write!(f, "the event was refused: {why:?}"),
-            Self::NotGranted(delegate) => write!(
+            Self::NotGranted(delegate, Permission::Fix) => write!(
+                f,
+                "the settings of this machine do not let `{delegate}` ask for a correction of this run"
+            ),
+            Self::NotGranted(delegate, Permission::Approve) => write!(
                 f,
                 "the settings of this machine do not let `{delegate}` approve the merge of this run"
             ),
@@ -440,7 +444,7 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let decision = matches!(
             delivery.event,
-            Event::Decided { .. } | Event::Delegated { .. }
+            Event::Decided { .. } | Event::Delegated { .. } | Event::DelegatedFix { .. }
         );
         match delivery.epoch {
             Some(epoch) if epoch != read_epoch(&tx, run)? => return Err(Error::NotOwner),
@@ -470,10 +474,15 @@ impl Store {
         }
         // A run is only continued by the rules that it was decided by so far. It can still be read.
         check_rules(&tx, run, last)?;
-        if let Event::Delegated { grant, .. } = &delivery.event
+        let delegated = match &delivery.event {
+            Event::Delegated { grant, .. } => Some((grant, Permission::Approve)),
+            Event::DelegatedFix { grant, .. } => Some((grant, Permission::Fix)),
+            _ => None,
+        };
+        if let Some((grant, permission)) = delegated
             && !grants(&tx, &self.directory, &before)?.contains(grant)
         {
-            return Err(Error::NotGranted(grant.delegate.clone()));
+            return Err(Error::NotGranted(grant.delegate.clone(), permission));
         }
         let mut after = before.clone();
         after.apply(run, delivery.event.clone())?;
