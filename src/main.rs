@@ -131,6 +131,21 @@ enum Command {
 
 #[derive(Subcommand)]
 enum DefectCommand {
+    /// Correct the message or severity of a recorded defect
+    Update {
+        run: String,
+        number: u32,
+        #[arg(long)]
+        message: Option<String>,
+        #[arg(long)]
+        severity: Option<Severity>,
+    },
+    /// Show defects by run (newest first), then by defect number
+    List {
+        run: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Record a defect in what a run has merged. This changes nothing else
     Add {
         run: String,
@@ -192,6 +207,8 @@ impl From<Error> for Trouble {
     fn from(error: Error) -> Self {
         match error {
             Error::NoSuchRun(_)
+            | Error::NoSuchDefect(..)
+            | Error::Unchanged(..)
             | Error::NotMerged(_)
             | Error::OtherRules { .. }
             | Error::Unsupported(_) => Self::Invalid(error.to_string()),
@@ -284,14 +301,20 @@ fn execute(command: Command) -> Result<u8, Trouble> {
             stage,
             message,
         } => decide(&run, choice(action, stage, message)?, &point, delegate),
-        Command::Defect {
-            command:
-                DefectCommand::Add {
-                    run,
-                    message,
-                    severity,
-                },
-        } => add_defect(&run, &message, severity),
+        Command::Defect { command } => match command {
+            DefectCommand::Add {
+                run,
+                message,
+                severity,
+            } => add_defect(&run, &message, severity),
+            DefectCommand::Update {
+                run,
+                number,
+                message,
+                severity,
+            } => update_defect(&run, number, message.as_deref(), severity),
+            DefectCommand::List { run, json } => list_defects(run, json),
+        },
         Command::Supervise { directory } => {
             supervisor::supervise(&directory)?;
             Ok(0)
@@ -639,5 +662,58 @@ fn add_defect(run: &str, message: &str, severity: Option<Severity>) -> Result<u8
         "Defect {} of run {run} is recorded, which was merged as {}. See `processfile inspect {run}`",
         defect.number, defect.merge_commit
     );
+    Ok(0)
+}
+
+fn update_defect(
+    run: &str,
+    number: u32,
+    message: Option<&str>,
+    severity: Option<Severity>,
+) -> Result<u8, Trouble> {
+    outside_of_stages()?;
+    if message.is_some_and(|m| m.trim().is_empty()) {
+        return Err(Invalid("--message: say what is wrong".into()).into());
+    }
+    if message.is_none() && severity.is_none() {
+        return Err(Invalid("give --message, --severity or both".into()).into());
+    }
+    let home = home()?;
+    Store::open_read_only(&home)?
+        .ok_or_else(|| Error::NoSuchRun(run.into()))?
+        .check_correction(run, number, message, severity)?;
+    Store::open(&home)?.correct_defect(run, number, message, severity)?;
+    println!("Defect {number} of run {run} is corrected. See `processfile defect list {run}`");
+    Ok(0)
+}
+
+fn list_defects(run: Option<String>, json: bool) -> Result<u8, Trouble> {
+    let mut defects = vec![];
+    let mut unreadable = vec![];
+    if let Some(store) = Store::open_read_only(&home()?)? {
+        let ids = match &run {
+            Some(id) => vec![id.clone()],
+            None => store.run_ids()?,
+        };
+        for id in ids {
+            match store.load(&id).and_then(|_| store.defects(&id)) {
+                Ok(rows) => defects.extend(rows),
+                Err(e) if run.is_none() => {
+                    eprintln!("{id}: {e}");
+                    unreadable.push(id)
+                }
+                Err(e @ Error::NoSuchRun(_)) => return Err(e.into()),
+                Err(e @ Error::Unsupported(_)) => {
+                    return Err(Trouble::Invalid(format!("{id}: {e}")));
+                }
+                Err(e) => return Err(Trouble::Internal(format!("{id}: {e}").into())),
+            }
+        }
+    } else if let Some(id) = run {
+        return Err(Error::NoSuchRun(id).into());
+    }
+    let mut out = report::stdout();
+    report::defect_list(&mut out, &defects, &unreadable, json)?;
+    out.flush()?;
     Ok(0)
 }

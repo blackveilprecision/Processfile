@@ -322,6 +322,11 @@ fn export_includes_no_contents() {
             .code,
         0
     );
+    assert_eq!(
+        p.cli(&["defect", "update", &id, "1", "--message", "correctedMarker"])
+            .code,
+        0
+    );
     let report = p.cli(&["report", &id]).text;
     for marker in [
         "exit code 73",
@@ -353,4 +358,117 @@ fn export_includes_no_contents() {
             assert!(!text.contains(secret), "{secret}");
         }
     }
+}
+
+#[test]
+fn corrections_and_defects_are_one_history() {
+    let p = Project::new(AUTOMATIC);
+    let id = p.run(0);
+    assert_eq!(
+        p.cli(&[
+            "defect",
+            "add",
+            &id,
+            "--message",
+            "first",
+            "--severity",
+            "low"
+        ])
+        .code,
+        0
+    );
+    p.published();
+    let early = export(&p, &[]);
+    p.read_published();
+    assert_eq!(early["version"], 1);
+    assert!(early["runs"][0].get("corrections").is_none());
+    p.write("early", &early.to_string());
+    assert_eq!(export(&p, &["--from", "early"]), early);
+    assert_eq!(
+        p.cli(&["defect", "update", &id, "1", "--severity", "high"])
+            .code,
+        0
+    );
+    let corrected = export(&p, &[]);
+    assert_eq!(corrected["version"], 2);
+    let r = &corrected["runs"][0];
+    assert_eq!(r["defects"], early["runs"][0]["defects"]);
+    let at = &p.inspect(&id)["defects"][0]["corrections"][0]["recorded_at"];
+    assert_eq!(
+        r["corrections"],
+        json!([{"after_defects":1,"defect":1,"severity":"high","recorded_at":at}])
+    );
+    for (name, expected) in [("defects", 1.), ("defects_low", 0.), ("defects_high", 1.)] {
+        let row = corrected["summary"]["measures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["measure"] == name)
+            .unwrap();
+        assert_eq!(row["median"], expected);
+    }
+    let text = metrics(&p, &[&id], 0);
+    assert!(
+        text.contains("  1 high ")
+            && text.contains(&format!("corrected {} high", at.as_str().unwrap()))
+    );
+    assert_eq!(
+        p.cli(&["defect", "add", &id, "--message", "second"]).code,
+        0
+    );
+    let late = export(&p, &[]);
+    p.write("late", &late.to_string());
+    assert_eq!(export(&p, &["--from", "late"]), late);
+    for (a, b) in [("early", "late"), ("late", "early")] {
+        assert_eq!(export(&p, &["--from", a, "--from", b]), late);
+    }
+    for (field, value) in [
+        ("after_defects", json!(2)),
+        ("severity", json!("low")),
+        ("recorded_at", json!("2001-01-01T00:00:00.000Z")),
+    ] {
+        let mut bad = late.clone();
+        bad["runs"][0]["corrections"][0][field] = value;
+        p.write("other", &bad.to_string());
+        let error = metrics(&p, &["--from", "late", "--from", "other"], 2);
+        for part in ["late", "other", "leave out"] {
+            assert!(error.contains(part), "{error}");
+        }
+    }
+    for (field, value) in [
+        ("after_defects", json!(3)),
+        ("defect", json!(2)),
+        ("severity", json!("unknown")),
+    ] {
+        let mut bad = late.clone();
+        bad["runs"][0]["corrections"][0][field] = value;
+        p.write("invalid", &bad.to_string());
+        metrics(&p, &["--from", "invalid"], 2);
+    }
+    // Corrections of different defects stay in recording order, including text-only changes.
+    for number in ["2", "1"] {
+        assert_eq!(
+            p.cli(&["defect", "update", &id, number, "--message", "reworded"])
+                .code,
+            0
+        );
+    }
+    let latest = export(&p, &[]);
+    let corrections = latest["runs"][0]["corrections"].as_array().unwrap();
+    assert_eq!(corrections.len(), 3);
+    for (c, (defect, after, severity)) in
+        corrections
+            .iter()
+            .zip([(1, 1, "high"), (2, 2, "unspecified"), (1, 2, "high")])
+    {
+        assert_eq!(c["defect"], defect);
+        assert_eq!(c["after_defects"], after);
+        assert_eq!(c["severity"], severity);
+    }
+    p.write("latest", &latest.to_string());
+    assert_eq!(export(&p, &["--from", "latest", "--from", "late"]), latest);
+    let mut wrong = late;
+    wrong["version"] = json!(1);
+    p.write("wrong", &wrong.to_string());
+    metrics(&p, &["--from", "wrong"], 2);
 }

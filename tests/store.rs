@@ -686,8 +686,20 @@ fn snapshot_and_history_never_change() {
     sim.drive();
     let defect = sim.store().add_defect("run", "Wrong.", None).unwrap();
     assert_eq!((defect.number, &*defect.merge_commit), (1, "merge"));
+    sim.store()
+        .correct_defect("run", 1, Some("Still wrong."), None)
+        .unwrap();
+    let before = sim.store().defects("run").unwrap();
     let database = database(&mut sim);
+    database
+        .execute_batch("PRAGMA recursive_triggers=OFF")
+        .unwrap();
     for statement in [
+        "UPDATE corrections SET message='Other'",
+        "DELETE FROM corrections",
+        "INSERT OR REPLACE INTO corrections(run,number,defect,after_defects,message) VALUES('run',1,1,1,'Other')",
+        "INSERT OR REPLACE INTO defects(run,number,merge_commit,message) VALUES('run',1,'merge','Other')",
+        "REPLACE INTO defects(rowid,run,number,merge_commit,message) SELECT rowid,run,2,merge_commit,'Other' FROM defects",
         "UPDATE defects SET message = 'Fine.'",
         "UPDATE defects SET severity = 'Low'",
         "DELETE FROM defects",
@@ -701,6 +713,7 @@ fn snapshot_and_history_never_change() {
     ] {
         let error = database.execute(statement, []).unwrap_err().to_string();
         assert!(error.contains("never change"), "{statement}: {error}");
+        assert_eq!(sim.store().defects("run").unwrap(), before);
     }
 }
 
@@ -851,7 +864,7 @@ fn defects_of_the_previous_version_have_no_severity() {
     let unspecified = sim.store().add_defect("run", "Wrong.", None).unwrap();
     let database = database(&mut sim);
     // What version 4 of the schema looked like.
-    let earlier = "ALTER TABLE defects DROP COLUMN severity; PRAGMA user_version = 4;";
+    let earlier = "DROP TABLE corrections; DROP TRIGGER defects_once; ALTER TABLE defects DROP COLUMN severity; PRAGMA user_version = 4;";
     database.execute_batch(earlier).unwrap();
     restart(&mut sim);
     let kept = sim.store().defects("run").unwrap();

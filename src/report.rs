@@ -17,12 +17,12 @@ use processfile::executor::{self, Outside};
 use processfile::git::Failure;
 use processfile::model::{
     Assessment, Digest, Finding, FindingId, Judgment, PathReason, PlanRuling, Raised, Recheck,
-    Reference, Relation, Ruling, Stage,
+    Reference, Relation, Ruling, Severity, Stage,
 };
 use processfile::policy::ApprovalReason;
 use processfile::provenance::Kind;
 use processfile::settings::Grant;
-use processfile::store::{Entry, Recorded, Store};
+use processfile::store::{Defect, Entry, Recorded, Store};
 use processfile::workspace::clone_directory;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -543,16 +543,33 @@ pub fn inspect(
         writeln!(out, "\nDefects found after the merge")?;
     }
     for defect in &defects {
-        let severity = match defect.severity {
-            Some(severity) => format!("{severity:?}"),
-            None => "severity unspecified".into(),
-        };
+        let severity = defect_severity(defect.severity);
         writeln!(
             out,
             "  {} {} [{severity}]: {}",
             defect.number, defect.recorded_at, defect.message
         )?;
         writeln!(out, "    merged by run {id} as {}", defect.merge_commit)?;
+        if let Some(first) = &defect.first {
+            let mut message = first.message.as_str();
+            let mut severity = first.severity;
+            writeln!(
+                out,
+                "    first {} [{}]: {message}",
+                defect.recorded_at,
+                defect_severity(severity)
+            )?;
+            for c in &defect.corrections {
+                message = c.message.as_deref().unwrap_or(message);
+                severity = c.severity.or(severity);
+                writeln!(
+                    out,
+                    "    corrected {} [{}]: {message}",
+                    c.recorded_at,
+                    defect_severity(severity)
+                )?;
+            }
+        }
     }
     if let Ok(cleaned) = fs::read(executor::run_directory(home, id).join("cleaned.json")) {
         writeln!(out, "\nWorkspaces")?;
@@ -1087,6 +1104,54 @@ fn describe(entry: &Entry) -> String {
             format!("the delegate `{delegate}` of {person} approved the merge")
         }
     }
+}
+
+fn defect_severity(severity: Option<Severity>) -> String {
+    match severity {
+        Some(s) => format!("{s:?}"),
+        None => "severity unspecified".into(),
+    }
+}
+
+pub fn defect_list(
+    out: &mut impl Write,
+    defects: &[Defect],
+    unreadable: &[String],
+    json: bool,
+) -> io::Result<()> {
+    if json {
+        return writeln!(
+            out,
+            "{}",
+            json!({"defects":defects,"unreadable":unreadable})
+        );
+    }
+    for d in defects {
+        writeln!(
+            out,
+            "{} {} [{}] {}: {}",
+            d.run,
+            d.number,
+            defect_severity(d.severity),
+            d.recorded_at,
+            d.message
+        )?;
+        writeln!(out, "    merged as {}", d.merge_commit)?;
+        if !d.corrections.is_empty() {
+            let times = d
+                .corrections
+                .iter()
+                .map(|c| c.recorded_at.as_str())
+                .collect::<Vec<_>>();
+            writeln!(
+                out,
+                "    corrections: {}, at {}",
+                times.len(),
+                times.join(", ")
+            )?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

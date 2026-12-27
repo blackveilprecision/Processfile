@@ -400,3 +400,74 @@ pub fn with_slow_git(project: &Project, arguments: &str) -> Child {
 pub fn let_go(project: &Project) {
     fs::write(project.path("../go"), "").unwrap();
 }
+
+impl Project {
+    pub fn db(&self) -> rusqlite::Connection {
+        rusqlite::Connection::open(self.home().join("processfile.db")).unwrap()
+    }
+
+    pub fn published(&self) {
+        self.db()
+            .execute_batch(
+                "DROP TABLE corrections; DROP TRIGGER defects_once; PRAGMA user_version=5;",
+            )
+            .unwrap();
+    }
+
+    /// The published reader's version gate and run and defect queries.
+    pub fn read_published(&self) {
+        let db = self.db();
+        for (name, expected) in [("application_id", 0x50724669), ("user_version", 5)] {
+            assert_eq!(
+                db.pragma_query_value(None, name, |r| r.get::<_, i32>(0))
+                    .unwrap(),
+                expected
+            );
+        }
+        let mut runs = db.prepare("SELECT id FROM runs").unwrap();
+        for id in runs.query_map([], |r| r.get::<_, String>(0)).unwrap() {
+            let id = id.unwrap();
+            let (version, state): (u32, String) = db
+                .query_row(
+                    "SELECT state_version, sequence, state FROM runs WHERE id=?1",
+                    [&id],
+                    |r| Ok((r.get(0)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(version, 8);
+            serde_json::from_str::<processfile::engine::Run>(&state).unwrap();
+            let mut query=db.prepare("SELECT number, run, merge_commit, message, severity, recorded_at FROM defects WHERE run=?1 ORDER BY number").unwrap();
+            let mut rows = query.query([id]).unwrap();
+            while let Some(row) = rows.next().unwrap() {
+                row.get::<_, String>(3).unwrap();
+            }
+        }
+    }
+
+    pub fn dump(&self) -> std::collections::BTreeMap<String, Vec<Vec<rusqlite::types::Value>>> {
+        let db = self.db();
+        let mut dump = std::collections::BTreeMap::new();
+        let mut tables = db
+            .prepare("SELECT name FROM sqlite_schema WHERE type='table'")
+            .unwrap();
+        for table in tables
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(|row| row.unwrap())
+            .chain(["sqlite_schema".into(), "user_version".into()])
+        {
+            let sql = if table == "user_version" {
+                "PRAGMA user_version".into()
+            } else {
+                format!("SELECT * FROM {table}")
+            };
+            let mut query = db.prepare(&sql).unwrap();
+            let n = query.column_count();
+            let rows = query
+                .query_map([], |r| (0..n).map(|i| r.get(i)).collect())
+                .unwrap();
+            dump.insert(table, rows.map(|row| row.unwrap()).collect());
+        }
+        dump
+    }
+}

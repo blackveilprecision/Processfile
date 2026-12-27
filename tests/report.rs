@@ -249,8 +249,11 @@ fn gone() -> Stdio {
     Stdio::from(std::os::fd::OwnedFd::from(writer))
 }
 
-fn reports(run: &str) -> [Vec<&str>; 10] {
+fn reports(run: &str) -> [Vec<&str>; 13] {
     [
+        vec!["defect", "list"],
+        vec!["defect", "list", run],
+        vec!["defect", "list", "--json"],
         vec!["status"],
         vec!["status", "--json"],
         vec!["status", run],
@@ -268,6 +271,12 @@ fn reports(run: &str) -> [Vec<&str>; 10] {
 fn a_gone_reader_ends_quietly() {
     let project = Project::new(AUTOMATIC);
     let run = project.run(0);
+    assert_eq!(
+        project
+            .cli(&["defect", "add", &run, "--message", "wrong"])
+            .code,
+        0
+    );
     for args in reports(&run) {
         let output = project.command(&args).stdout(gone()).output().unwrap();
         assert_eq!(output.status.code(), Some(0), "{args:?}: {output:?}");
@@ -279,6 +288,12 @@ fn a_gone_reader_ends_quietly() {
 fn a_gone_reader_preserves_errors() {
     let project = Project::new(AUTOMATIC);
     let run = project.run(0);
+    assert_eq!(
+        project
+            .cli(&["defect", "add", &run, "--message", "wrong"])
+            .code,
+        0
+    );
     let check = |args: &[&str], code, message: &str| {
         for stdout in [Stdio::piped(), gone()] {
             let output = project.command(args).stdout(stdout).output().unwrap();
@@ -290,7 +305,7 @@ fn a_gone_reader_preserves_errors() {
         .into_iter()
         .filter(|args| args.contains(&"nobody"))
     {
-        if args[0] == "status" {
+        if matches!(args[0], "status" | "defect") {
             check(&args, 2, "there is no run `nobody`\n");
         } else {
             check(&args, 1, "error: there is no run `nobody`\n");
@@ -315,6 +330,12 @@ fn a_gone_reader_preserves_errors() {
 fn a_full_disk_is_reported() {
     let project = Project::new(AUTOMATIC);
     let run = project.run(0);
+    assert_eq!(
+        project
+            .cli(&["defect", "add", &run, "--message", "wrong"])
+            .code,
+        0
+    );
     for args in reports(&run) {
         let full = fs::OpenOptions::new()
             .write(true)
