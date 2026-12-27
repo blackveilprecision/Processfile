@@ -650,7 +650,10 @@ fn decide(id: &str, action: Action, point: &str, delegate: Option<String>) -> Re
                     grant,
                     message,
                 },
-                Action::Approve => Event::Delegated { at, grant },
+                Action::Approve => Event::Delegated {
+                    at: Box::new(at),
+                    grant,
+                },
                 _ => unreachable!(),
             };
             (current, event)
@@ -659,9 +662,9 @@ fn decide(id: &str, action: Action, point: &str, delegate: Option<String>) -> Re
     // This says more than that no command for it is shown.
     if run.clone().apply(id, event.clone()) == Err(Refused::OnlyByPerson) {
         let message = if matches!(event, Event::DelegatedFix { .. }) {
-            "refused: only a person can decide about this merge, because of what `status` says"
+            "refused: only a person can decide about this merge under this grant, because of what `status` says"
         } else {
-            "refused: only a person can approve this merge, because of what `status` says"
+            "refused: only a person can approve this merge under this grant, because of what `status` says"
         };
         return Err(Invalid(message.into()).into());
     }

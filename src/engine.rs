@@ -460,7 +460,7 @@ pub enum Event {
     },
     /// A delegate approved the merge in a person's place. Whether the grant exists is for the store to check.
     Delegated {
-        at: DecisionPoint,
+        at: Box<DecisionPoint>,
         grant: Grant,
     },
     /// Older programs must refuse replay, never read this as an approval.
@@ -544,7 +544,7 @@ pub enum Refused {
     Answered,
     /// The run does not wait for anything that a retry could change.
     NothingToRetry,
-    /// Something here asks for approval that no delegate can give.
+    /// Something here asks for approval this grant does not let a delegate give.
     OnlyByPerson,
     NotPermitted,
     NoMessage,
@@ -1729,7 +1729,7 @@ impl Run {
             let Status::AwaitingHuman(Wait::Approval(reasons)) = &self.status else {
                 return Err(Refused::NotApplicable);
             };
-            if !reasons.iter().all(ApprovalReason::delegable) {
+            if !reasons.iter().all(|r| r.delegable(&grant.allow_reasons)) {
                 return Err(Refused::OnlyByPerson);
             }
             if matches!(&action, Action::Fix(message) if message.trim().is_empty()) {

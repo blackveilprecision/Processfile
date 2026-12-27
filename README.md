@@ -138,9 +138,27 @@ Without `may`, a delegate can only approve. Use `may: [fix]` for corrections alo
 processfile decide <run> fix --for <id> --as reviewer --message "Cover empty names in the test."
 ```
 
-The implementer gets the message and the new candidate goes through checks, review and approval again. This grants no extra attempts. Earlier versions refuse settings containing `may` and runs with decisions under grants that allow `fix`.
+The implementer gets the message and the new candidate goes through checks, review and approval again. This grants no extra attempts.
 
-Changes in `human_paths`, of the process definition or of shared files, warnings about security, data loss or compatibility, and doubts about the validation [stay with you](docs/architecture.md#10-approval). Remove the entry to end it.
+By default, broken compatibility and lasting consequences of plan decisions [stay with you](docs/architecture.md#10-approval). To delegate either, list its name alone. To delegate both, use this grant in place of the first one.
+
+```yaml
+delegates:
+  - delegate: reviewer
+    granted_by: Ada
+    repository: /home/ada/project
+    target: main
+    may: [approve, fix]
+    allow_reasons: [broken_compatibility, lasting_consequences]
+```
+
+Every reason must be covered. Unclassified paths and real runtimes need no opt-in. Security, data loss, protected paths (including trusted and shared files), disputed validation, provisionally allowed findings and missing required checks always stay with you. `may` still limits the actions. Nothing becomes automatic.
+
+Before acting, the delegate must independently check the agreed scope, diff, checks and reviews. Read the reasons in `status` and examine flags and lasting decisions with `report` and `inspect`. Each opt-in covers every such flag or decision for the reviewed candidate, including flags from failed attempts. The engine cannot tell a small compatibility break from a large one. Leave spending, changes of scope or architecture, irreversible operations such as live migration and material disagreements to the owner. Neither `approve` nor `fix` authorizes them. Publishing a change gives no permission to apply it to irreplaceable data.
+
+The engine checks the identifier, current grant, action and reasons when recording a decision. Remove the grant to stop future decisions. Recorded decisions stand. Under Trusted Local, names are declarations. These checks guard against mistakes and cannot prevent tampering.
+
+Earlier versions refuse settings containing `may` and runs with decisions under grants that allow `fix`. Versions without `allow_reasons` also refuse settings containing it and runs with decisions under such grants.
 
 ## Commands
 

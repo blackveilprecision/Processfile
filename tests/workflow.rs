@@ -6,7 +6,7 @@ use common::*;
 use processfile::engine::*;
 use processfile::model::*;
 use processfile::policy::ApprovalReason;
-use processfile::settings::{Grant, Permission};
+use processfile::settings::{AllowedReason, Grant, Permission};
 use std::collections::{BTreeMap, BTreeSet};
 
 fn needing_approval(commit: &str) -> StageResult {
@@ -164,19 +164,20 @@ fn changed_plan_invalidates_what_depends_on_it_and_nothing_else() {
 }
 
 #[test]
-fn delegates_approve_only_what_no_person_has_to() {
+fn delegated_actions_require_permission_and_coverage_of_every_reason() {
     let grant = Grant {
         delegate: "reviewer".into(),
         granted_by: "Ada".into(),
         repository: "/project".into(),
         target: "main".into(),
         may: [Permission::Approve, Permission::Fix].into(),
+        allow_reasons: Default::default(),
     };
     let mut sim = Sim::new();
     sim.returns(Implement, needing_approval("c"));
     let early = sim.run.decision_point();
     let delegated = |at: DecisionPoint| Event::Delegated {
-        at,
+        at: Box::new(at),
         grant: grant.clone(),
     };
     assert_eq!(
@@ -186,61 +187,173 @@ fn delegates_approve_only_what_no_person_has_to() {
     sim.drive();
     assert_eq!(sim.apply(delegated(early)), Err(Refused::Stale));
     let finding = FindingId(1);
-    let reasons = [
-        (ApprovalReason::Path(PathReason::Unclassified), true),
-        (ApprovalReason::RealRuntime, true),
-        (ApprovalReason::Path(PathReason::HumanPath), false),
-        (ApprovalReason::Path(PathReason::TrustedFile), false),
-        (ApprovalReason::Path(PathReason::SharedFile), false),
-        (ApprovalReason::Flag(Flag::Security), false),
-        (ApprovalReason::Flag(Flag::DataLoss), false),
-        (ApprovalReason::Flag(Flag::BrokenCompatibility), false),
-        (ApprovalReason::ValidationDisputed(finding), false),
-        (ApprovalReason::ProvisionallyAllowed(finding), false),
-        (ApprovalReason::LastingConsequences, false),
-        (ApprovalReason::NoRequiredChecks, false),
+    let broken = ApprovalReason::Flag(Flag::BrokenCompatibility);
+    let lasting = ApprovalReason::LastingConsequences;
+    let protected = [
+        ApprovalReason::Path(PathReason::HumanPath),
+        ApprovalReason::Path(PathReason::TrustedFile),
+        ApprovalReason::Path(PathReason::SharedFile),
+        ApprovalReason::Flag(Flag::Security),
+        ApprovalReason::Flag(Flag::DataLoss),
+        ApprovalReason::ValidationDisputed(finding),
+        ApprovalReason::ProvisionallyAllowed(finding),
+        ApprovalReason::NoRequiredChecks,
     ];
-    for (reason, delegable) in reasons {
-        // One reason for a person is enough, whatever else there is.
-        for others in [vec![], vec![ApprovalReason::RealRuntime]] {
-            let mut reasons: BTreeSet<_> = others.into_iter().collect();
-            reasons.insert(reason);
-            let mut run = serde_json::to_value(&sim.run).unwrap();
-            let status = Status::AwaitingHuman(Wait::Approval(reasons.clone()));
-            run["status"] = serde_json::to_value(status).unwrap();
-            let waiting: Run = serde_json::from_value(run).unwrap();
-            let mut run = waiting.clone();
-            let correction = Event::DelegatedFix {
-                at: Box::new(run.decision_point()),
-                grant: grant.clone(),
-                message: "change".into(),
+    use AllowedReason::{BrokenCompatibility, LastingConsequences};
+    use Permission::{Approve, Fix};
+    for (allowed, compatibility, consequences) in [
+        (vec![], false, false),
+        (vec![BrokenCompatibility], true, false),
+        (vec![LastingConsequences], false, true),
+        (vec![BrokenCompatibility, LastingConsequences], true, true),
+    ] {
+        let mut cases = vec![
+            (vec![ApprovalReason::Path(PathReason::Unclassified)], true),
+            (vec![ApprovalReason::RealRuntime], true),
+            (vec![broken], compatibility),
+            (vec![lasting], consequences),
+            (vec![broken, lasting], compatibility && consequences),
+        ];
+        for reason in protected {
+            cases.push((vec![reason], false));
+            cases.push((vec![reason, broken, lasting], false));
+        }
+        for may in [vec![Approve], vec![Fix], vec![Approve, Fix]] {
+            let grant = Grant {
+                may: may.into_iter().collect(),
+                allow_reasons: allowed.iter().copied().collect(),
+                ..grant.clone()
             };
-            let result = run.apply("run", correction);
-            if delegable {
-                assert_eq!(result, Ok(()));
-                assert_eq!(run.evidence(), waiting.evidence());
-                assert_eq!(run.requests().last().unwrap().stage, Implement);
-            } else {
-                assert_eq!(result, Err(Refused::OnlyByPerson));
-                assert_eq!(run, waiting);
+            for (case, covered) in &cases {
+                let mut reasons: BTreeSet<_> = case.iter().copied().collect();
+                check_actions(&sim.run, &grant, &reasons, *covered);
+                reasons.insert(ApprovalReason::RealRuntime);
+                check_actions(&sim.run, &grant, &reasons, *covered);
             }
-            let mut run = waiting.clone();
-            let result = run.apply("run", delegated(run.decision_point()));
-            if !delegable {
-                assert_eq!(result, Err(Refused::OnlyByPerson), "{reason:?}");
-                assert_eq!(run, waiting);
-                continue;
-            }
-            assert_eq!(result, Ok(()), "{reason:?}");
-            let by = ApprovedBy::ByDelegate(Box::new(grant.clone()));
-            let approval = StageResult::Approve(Approval { by, reasons });
-            assert_eq!(run.evidence().last().unwrap().result, approval);
         }
     }
     // Once cancelled, nothing is approved any more.
     let point = sim.run.decision_point();
     sim.decide(Action::Cancel).unwrap();
     assert!(sim.apply(delegated(point)).is_err());
+}
+
+fn check_actions(base: &Run, grant: &Grant, reasons: &BTreeSet<ApprovalReason>, covered: bool) {
+    let mut value = serde_json::to_value(base).unwrap();
+    let status = Status::AwaitingHuman(Wait::Approval(reasons.clone()));
+    value["status"] = serde_json::to_value(status).unwrap();
+    let waiting: Run = serde_json::from_value(value).unwrap();
+    for action in [Permission::Approve, Permission::Fix] {
+        let mut run = waiting.clone();
+        let at = run.decision_point();
+        let event = match action {
+            Permission::Approve => Event::Delegated {
+                at: Box::new(at),
+                grant: grant.clone(),
+            },
+            Permission::Fix => Event::DelegatedFix {
+                at: Box::new(at),
+                grant: grant.clone(),
+                message: "change".into(),
+            },
+        };
+        let result = run.apply("run", event);
+        if !grant.may.contains(&action) {
+            assert_eq!(result, Err(Refused::NotPermitted));
+            assert_eq!(run, waiting);
+        } else if !covered {
+            assert_eq!(result, Err(Refused::OnlyByPerson));
+            assert_eq!(run, waiting);
+        } else if action == Permission::Fix {
+            assert_eq!(result, Ok(()));
+            assert_eq!(run.evidence(), waiting.evidence());
+            let request = run.requests().last().unwrap();
+            assert_eq!(request.stage, Implement);
+            assert_eq!(
+                request.cause,
+                Cause::Delegated {
+                    grant: grant.clone(),
+                    message: "change".into()
+                }
+            );
+        } else {
+            assert_eq!(result, Ok(()));
+            let by = ApprovedBy::ByDelegate(Box::new(grant.clone()));
+            let approval = StageResult::Approve(Approval {
+                by,
+                reasons: reasons.clone(),
+            });
+            assert_eq!(run.evidence().last().unwrap().result, approval);
+        }
+    }
+}
+
+#[test]
+fn failed_review_flag_and_lasting_plan_still_count_after_correction() {
+    use AllowedReason::{BrokenCompatibility, LastingConsequences};
+    let mut sim = Sim::new();
+    let StageResult::Plan(mut proposal) = plan("change") else {
+        unreachable!()
+    };
+    proposal.assumptions.push(judgment(true));
+    sim.returns(Plan, StageResult::Plan(proposal));
+    sim.flags(
+        Review,
+        End::Incomplete("cut off".into()),
+        [Flag::BrokenCompatibility],
+    );
+    sim.drive();
+    let wait = Wait::Approval(
+        [
+            ApprovalReason::Flag(Flag::BrokenCompatibility),
+            ApprovalReason::LastingConsequences,
+        ]
+        .into(),
+    );
+    assert_eq!(sim.wait(), &wait);
+    let grant = Grant {
+        delegate: "reviewer".into(),
+        granted_by: "Ada".into(),
+        repository: "/project".into(),
+        target: "main".into(),
+        may: [Permission::Approve, Permission::Fix].into(),
+        allow_reasons: [BrokenCompatibility, LastingConsequences].into(),
+    };
+    let at = sim.run.decision_point();
+    sim.apply(Event::DelegatedFix {
+        at: Box::new(at.clone()),
+        grant: grant.clone(),
+        message: "change".into(),
+    })
+    .unwrap();
+    sim.drive();
+    assert_eq!(sim.wait(), &wait);
+    assert_eq!(
+        sim.apply(Event::Delegated {
+            at: Box::new(at),
+            grant: grant.clone()
+        }),
+        Err(Refused::Stale)
+    );
+    let at = sim.run.decision_point();
+    for reason in grant.allow_reasons.iter() {
+        let partial = Grant {
+            allow_reasons: [*reason].into(),
+            ..grant.clone()
+        };
+        assert_eq!(
+            sim.apply(Event::Delegated {
+                at: Box::new(at.clone()),
+                grant: partial
+            }),
+            Err(Refused::OnlyByPerson)
+        );
+    }
+    sim.apply(Event::Delegated {
+        at: Box::new(at),
+        grant,
+    })
+    .unwrap();
 }
 
 #[test]
@@ -1596,6 +1709,7 @@ fn delegated_corrections_require_permission_a_message_and_an_approval_wait() {
         repository: "/project".into(),
         target: "main".into(),
         may: [Permission::Fix].into(),
+        allow_reasons: Default::default(),
     };
     let mut sim = Sim::new();
     sim.returns(Implement, needing_approval("c"));
@@ -1609,7 +1723,7 @@ fn delegated_corrections_require_permission_a_message_and_an_approval_wait() {
     let before = sim.run.clone();
     assert_eq!(
         sim.apply(Event::Delegated {
-            at: at.clone(),
+            at: Box::new(at.clone()),
             grant: grant.clone()
         }),
         Err(Refused::NotPermitted)

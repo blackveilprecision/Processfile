@@ -717,6 +717,7 @@ fn grants() -> [Grant; 2] {
         repository: "/project".into(),
         target: "main".into(),
         may: [Permission::Approve].into(),
+        allow_reasons: Default::default(),
     };
     [
         Grant {
@@ -1030,7 +1031,7 @@ impl Walk {
         {
             let (at, grant) = (at.clone(), grant.clone());
             let stale = if self.random.one_in(2) {
-                Event::Delegated { at: *at, grant }
+                Event::Delegated { at, grant }
             } else {
                 Event::DelegatedFix {
                     at,

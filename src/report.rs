@@ -125,7 +125,7 @@ fn commands(run: &Run, busy: bool, grants: &[Grant]) -> Vec<String> {
         let (at, grant) = (at.clone(), grant.clone());
         let (id, name) = (at.id_for(&grant), grant.delegate.clone());
         let approved = Event::Delegated {
-            at: at.clone(),
+            at: Box::new(at.clone()),
             grant: grant.clone(),
         };
         if run.clone().apply(run.id(), approved).is_ok() {
