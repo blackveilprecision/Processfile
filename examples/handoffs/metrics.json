@@ -1,0 +1,296 @@
+{
+  "version": 1,
+  "runs": [
+    {
+      "run": "a1",
+      "state": "completed",
+      "why": null,
+      "cancelled": false,
+      "merge": "merged",
+      "base": "0000000000000000000000000000000000000000",
+      "merge_commit": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+      "snapshot": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "rules": 1,
+      "events": [
+        "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+      ],
+      "time": {
+        "from": "2026-01-01T10:00:00.000Z",
+        "to": "2026-01-01T11:40:00.000Z",
+        "ms": 6000000,
+        "ended": true
+      },
+      "waits": [
+        {
+          "from": "2026-01-01T10:50:00.000Z",
+          "to": "2026-01-01T11:30:00.000Z",
+          "ms": 2400000,
+          "why": "approval"
+        }
+      ],
+      "pauses": [],
+      "attempts": [
+        {
+          "number": 1,
+          "stage": "plan",
+          "ms": 600000,
+          "from": "2026-01-01T10:00:00.000Z",
+          "result": "succeeded",
+          "turn": null,
+          "objections": null
+        },
+        {
+          "number": 2,
+          "stage": "implement",
+          "ms": 1200000,
+          "from": "2026-01-01T10:10:00.000Z",
+          "result": "succeeded",
+          "turn": null,
+          "objections": null
+        },
+        {
+          "number": 3,
+          "stage": "test",
+          "ms": 600000,
+          "from": "2026-01-01T10:30:00.000Z",
+          "result": "succeeded",
+          "turn": null,
+          "objections": null
+        },
+        {
+          "number": 4,
+          "stage": "review",
+          "ms": 600000,
+          "from": "2026-01-01T10:40:00.000Z",
+          "result": "succeeded",
+          "turn": null,
+          "objections": null
+        },
+        {
+          "number": 5,
+          "stage": "merge",
+          "ms": 300000,
+          "from": "2026-01-01T11:35:00.000Z",
+          "result": "succeeded",
+          "turn": null,
+          "objections": null
+        }
+      ],
+      "counters": {
+        "plan_corrections": 0,
+        "reconciliations": 0,
+        "test_repairs": 0,
+        "pre_merge_repairs": 0,
+        "review_rejections": 0,
+        "replans": 0,
+        "refreshes": 0,
+        "interruptions": 0
+      },
+      "findings": [],
+      "defects": [],
+      "approval": {
+        "by": "person",
+        "counts": true
+      },
+      "usage_total": {
+        "input": {
+          "total": 0,
+          "missing": 0
+        },
+        "cached": {
+          "total": 0,
+          "missing": 0
+        },
+        "output": {
+          "total": 0,
+          "missing": 0
+        },
+        "estimated_cost": {
+          "total": 0,
+          "missing": 0
+        }
+      }
+    },
+    {
+      "run": "b2",
+      "state": "awaiting_human",
+      "why": "approval",
+      "cancelled": false,
+      "merge": "not_merged",
+      "base": "0000000000000000000000000000000000000000",
+      "merge_commit": null,
+      "snapshot": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "rules": 1,
+      "events": [
+        "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"
+      ],
+      "time": {
+        "from": "2026-01-02T12:00:00.000Z",
+        "to": "2026-01-02T12:10:00.000Z",
+        "ms": 600000,
+        "ended": false
+      },
+      "waits": [
+        {
+          "from": "2026-01-02T12:10:00.000Z",
+          "to": null,
+          "ms": null,
+          "why": "approval"
+        }
+      ],
+      "pauses": [],
+      "attempts": [
+        {
+          "number": 1,
+          "stage": "plan",
+          "ms": 600000,
+          "from": "2026-01-02T12:00:00.000Z",
+          "result": "succeeded",
+          "turn": null,
+          "objections": null
+        }
+      ],
+      "counters": {
+        "plan_corrections": 0,
+        "reconciliations": 0,
+        "test_repairs": 0,
+        "pre_merge_repairs": 0,
+        "review_rejections": 0,
+        "replans": 0,
+        "refreshes": 0,
+        "interruptions": 0
+      },
+      "findings": [],
+      "defects": [],
+      "approval": null,
+      "usage_total": {
+        "input": {
+          "total": 0,
+          "missing": 0
+        },
+        "cached": {
+          "total": 0,
+          "missing": 0
+        },
+        "output": {
+          "total": 0,
+          "missing": 0
+        },
+        "estimated_cost": {
+          "total": 0,
+          "missing": 0
+        }
+      }
+    },
+    {
+      "run": "c3",
+      "state": "completed",
+      "why": null,
+      "cancelled": false,
+      "merge": "merged",
+      "base": "0000000000000000000000000000000000000000",
+      "merge_commit": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
+      "snapshot": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "rules": 1,
+      "events": [
+        "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3"
+      ],
+      "time": {
+        "from": "2026-01-02T09:00:00.000Z",
+        "to": "2026-01-02T09:50:00.000Z",
+        "ms": 3000000,
+        "ended": true
+      },
+      "waits": [],
+      "pauses": [],
+      "attempts": [
+        {
+          "number": 1,
+          "stage": "plan",
+          "ms": 60000,
+          "from": "2026-01-02T09:00:00.000Z",
+          "result": "not_started",
+          "turn": null,
+          "objections": null
+        },
+        {
+          "number": 2,
+          "stage": "plan",
+          "ms": 540000,
+          "from": "2026-01-02T09:01:00.000Z",
+          "result": "succeeded",
+          "turn": null,
+          "objections": null
+        },
+        {
+          "number": 3,
+          "stage": "implement",
+          "ms": 1200000,
+          "from": "2026-01-02T09:10:00.000Z",
+          "result": "succeeded",
+          "turn": null,
+          "objections": null
+        },
+        {
+          "number": 4,
+          "stage": "test",
+          "ms": 600000,
+          "from": "2026-01-02T09:30:00.000Z",
+          "result": "succeeded",
+          "turn": null,
+          "objections": null
+        },
+        {
+          "number": 5,
+          "stage": "review",
+          "ms": 300000,
+          "from": "2026-01-02T09:40:00.000Z",
+          "result": "succeeded",
+          "turn": null,
+          "objections": null
+        },
+        {
+          "number": 6,
+          "stage": "merge",
+          "ms": 120000,
+          "from": "2026-01-02T09:48:00.000Z",
+          "result": "succeeded",
+          "turn": null,
+          "objections": null
+        }
+      ],
+      "counters": {
+        "plan_corrections": 0,
+        "reconciliations": 0,
+        "test_repairs": 0,
+        "pre_merge_repairs": 0,
+        "review_rejections": 0,
+        "replans": 0,
+        "refreshes": 0,
+        "interruptions": 0
+      },
+      "findings": [],
+      "defects": [],
+      "approval": null,
+      "usage_total": {
+        "input": {
+          "total": 0,
+          "missing": 0
+        },
+        "cached": {
+          "total": 0,
+          "missing": 0
+        },
+        "output": {
+          "total": 0,
+          "missing": 0
+        },
+        "estimated_cost": {
+          "total": 0,
+          "missing": 0
+        }
+      }
+    }
+  ],
+  "unreadable": []
+}
