@@ -13,8 +13,8 @@ use processfile::engine::{
 use processfile::executor::{self, Outside};
 use processfile::git::Failure;
 use processfile::model::{
-    Assessment, Finding, FindingId, Judgment, PathReason, PlanRuling, Raised, Recheck, Reference,
-    Relation, Ruling, Stage,
+    Assessment, Digest, Finding, FindingId, Judgment, PathReason, PlanRuling, Raised, Recheck,
+    Reference, Relation, Ruling, Stage,
 };
 use processfile::policy::ApprovalReason;
 use processfile::provenance::Kind;
@@ -431,7 +431,7 @@ pub fn inspect(store: &Store, home: &Path, id: &str, as_json: bool) -> Result<()
         println!("\nProvisional decisions");
     }
     for decision in run.decisions() {
-        show_provisional(decision);
+        show_provisional(&run, decision);
     }
     if !defects.is_empty() {
         println!("\nDefects found after the merge");
@@ -499,11 +499,13 @@ pub fn inspect(store: &Store, home: &Path, id: &str, as_json: bool) -> Result<()
     Ok(())
 }
 
-fn show_provisional(decision: &ProvisionalDecision) {
+fn show_provisional(run: &Run, decision: &ProvisionalDecision) {
     let judgment = &decision.judgment;
     let about = match &decision.subject {
         Subject::Finding(id) => format!("finding {}", id.0),
-        Subject::Plan(_) => "a plan".into(),
+        // Match the latest plan by content, as in Run::approval_reasons.
+        Subject::Plan(plan) if *plan == Digest::of(&run.plan()) => "the latest plan".into(),
+        Subject::Plan(_) => "a superseded plan".into(),
     };
     println!(
         "  About {about}: {} -> {}",

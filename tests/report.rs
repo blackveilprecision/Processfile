@@ -177,3 +177,55 @@ fn readable_with_other_rules_and_a_missing_record() {
         project.cli(&["inspect", "nobody"]).code
     );
 }
+
+#[test]
+fn tells_rejected_plans_and_superseded_decisions_apart() {
+    let a = "  - - return: { result: { Plan: { content: A, assumptions: [{ question: qa, selected: s, alternatives: [], confidence: High, consequences: null, correction: null, lasting_consequences: true }] } } }";
+    let script = format!(
+        "plan:
+{a}
+  - - return: {{ result: {{ Plan: {{ content: B, assumptions: [{{ question: qb, selected: s, alternatives: [], confidence: High, consequences: null, correction: null, lasting_consequences: false }}] }} }} }}
+{a}
+check_plan:
+  - - exit: 1
+  - - return: {{ result: {{ CheckPlan: [{{ kind: MissingRequirement, summary: one }}, {{ kind: WrongFact, summary: two }}] }} }}
+  - - return: {{ result: {{ CheckPlan: [{{ kind: WrongFact, summary: two }}] }} }}
+  - - return: {{ result: {{ CheckPlan: [] }} }}
+implement:{}",
+        AUTOMATIC.split_once("implement:").unwrap().1
+    );
+    let project = Project::new(&script);
+    let run = project.run(11);
+    let text = report(&project, &run);
+    for (attempt, expected) in [
+        (2, "did not succeed: incomplete: exit code 1"),
+        (3, "succeeded, rejected the plan with 2 objections"),
+        (5, "succeeded, rejected the plan with 1 objection"),
+        (7, "succeeded, accepted the plan"),
+    ] {
+        let prefix = format!("attempt {attempt}:");
+        assert!(
+            text.lines()
+                .any(|line| line.trim_start().starts_with(&prefix) && line.ends_with(expected)),
+            "{text}"
+        );
+    }
+    for output in [text, project.cli(&["inspect", &run]).text] {
+        assert!(output.contains("About the latest plan: qa"), "{output}");
+        assert!(output.contains("About a superseded plan: qb"), "{output}");
+        assert!(
+            output.contains("a provisional decision of the plan has lasting consequences"),
+            "{output}"
+        );
+    }
+
+    let project = Project::new(&AUTOMATIC.replace(
+        "assumptions: []",
+        "assumptions: [{ question: only, selected: s, alternatives: [], confidence: High, consequences: null, correction: null, lasting_consequences: false }]",
+    ));
+    let run = project.run(0);
+    for output in [report(&project, &run), project.cli(&["inspect", &run]).text] {
+        assert!(output.contains("About the latest plan: only"), "{output}");
+        assert!(!output.contains("superseded"), "{output}");
+    }
+}

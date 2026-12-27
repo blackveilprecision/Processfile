@@ -165,6 +165,13 @@ fn outcome(stage: Stage, end: &End, process: &Process, failure: Option<&String>)
         End::Completed(StageResult::Merge(MergeResult::TargetMoved)) => {
             reason = "target moved".into()
         }
+        End::Completed(StageResult::CheckPlan(objections)) => {
+            return match objections.len() {
+                0 => "succeeded, accepted the plan".into(),
+                1 => "succeeded, rejected the plan with 1 objection".into(),
+                n => format!("succeeded, rejected the plan with {n} objections"),
+            };
+        }
         End::Completed(_) => return "succeeded".into(),
         _ => {}
     }
@@ -310,7 +317,7 @@ fn decisions(history: &[Timed], run: &Run) {
         println!("  none");
     }
     for d in run.decisions() {
-        show_provisional(d);
+        show_provisional(run, d);
     }
 }
 
@@ -405,6 +412,7 @@ mod common;
 mod tests {
     use super::*;
     use processfile::engine::Work;
+    use processfile::model::{Objection, ObjectionKind, PlanArbitration, PlanRuling};
 
     fn record(entry: Entry) -> Timed {
         (
@@ -443,6 +451,40 @@ mod tests {
             end,
             flags: Default::default(),
         })));
+    }
+
+    #[test]
+    fn a_check_keeps_what_it_concluded() {
+        let mut events = history(common::process("base"));
+        let check = |objections| End::Completed(StageResult::CheckPlan(objections));
+        add(&mut events, 1, Stage::CheckPlan, check(vec![]));
+        add(
+            &mut events,
+            2,
+            Stage::CheckPlan,
+            check(vec![Objection {
+                kind: ObjectionKind::Preference,
+                summary: "another approach".into(),
+            }]),
+        );
+        add(
+            &mut events,
+            3,
+            Stage::ArbitratePlan,
+            End::Completed(StageResult::ArbitratePlan(PlanArbitration {
+                rulings: vec![PlanRuling::Proceed(common::judgment(false))],
+                missing_information: None,
+            })),
+        );
+        add(&mut events, 4, Stage::CheckPlan, End::Interrupted);
+        let list = attempts(&events, &BTreeMap::new());
+        assert_eq!(list[0].outcome, "succeeded, accepted the plan");
+        assert_eq!(
+            list[1].outcome,
+            "succeeded, rejected the plan with 1 objection"
+        );
+        assert_eq!(list[2].outcome, "succeeded");
+        assert_eq!(list[3].outcome, "did not succeed: interrupted");
     }
 
     #[test]
