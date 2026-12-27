@@ -1365,3 +1365,29 @@ fn run_that_is_cancelled_during_a_refresh_does_not_go_on() {
     assert_eq!(project.main(), main);
     assert_eq!(completed(&project, &run), FIRST);
 }
+
+#[test]
+fn conflict_without_saved_paths_resumes_at_implementation_and_review() {
+    let fail = "run: exit 1";
+    for project in [
+        conflicting(&[fail, fail, fail, RESOLVE], &[PASS, ASSESSED]),
+        conflicting(&[RESOLVE], &[PASS, fail, fail, fail, ASSESSED]),
+    ] {
+        let run = project.run(10);
+        let target = project.main();
+        let kept = format!("refs/processfile/{run}/conflict-{target}");
+        let merge = project.clone(&["rev-parse", &kept]);
+        // A previous version kept the merge but did not write this file.
+        let directory = project.home().join("runs").join(&run);
+        std::fs::remove_file(directory.join(format!("conflict-{merge}.json"))).unwrap();
+        let result = project.cli(&["resume", &run]);
+        assert_eq!(result.code, 0, "{}", result.text);
+        assert_merged(&project, &run, &target);
+        assert_eq!(project.read("messages/greeting.txt"), "Hello, all of you\n");
+        let reviews = resolutions(&project.inspect(&run));
+        assert_eq!(
+            reviews.last().unwrap()["merged"],
+            project.clone(&["rev-parse", &format!("{merge}^{{tree}}")])
+        );
+    }
+}

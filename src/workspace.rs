@@ -516,6 +516,7 @@ impl Workspace {
     pub fn candidate(
         &self,
         last: Option<&str>,
+        recorded: Option<&BTreeSet<String>>,
         claim: Claim,
         snapshot: &Snapshot,
         config: &Config,
@@ -542,7 +543,7 @@ impl Workspace {
         }
         let behind = !self.contains(last, &self.base)?;
         if behind {
-            let left = self.conflict(last)?.markers(&tree)?;
+            let left = self.conflict(last, recorded)?.markers(&tree)?;
             if !left.is_empty() {
                 let more = if left.len() > 9 { ", ..." } else { "" };
                 let left = left[..left.len().min(9)].join(", ");
@@ -651,17 +652,66 @@ impl Workspace {
 
     /// Another merge after an interruption may give a different tree or even be clean.
     /// Read both the tree and the conflicting paths of the merge the implementer found.
-    fn conflict<'a>(&'a self, earlier: &'a str) -> Result<Conflict<'a>, Failure> {
+    fn conflict<'a>(
+        &'a self,
+        earlier: &'a str,
+        recorded: Option<&BTreeSet<String>>,
+    ) -> Result<Conflict<'a>, Failure> {
         let kept = self.own(&format!("conflict-{}", self.base));
-        let merge = self.clone.run(&["rev-parse", "--verify", &kept])?;
-        let paths = fs::read(self.conflict_paths(&merge))?;
-        let merged = (self.clone.tree(&merge)?, serde_json::from_slice(&paths)?);
+        let merge = self.clone.run(&["rev-parse", "--verify", &kept]).map_err(|e| {
+            format!("cannot read the conflict reference {kept}: {e}. Restore it from backup and resume")
+        })?;
+        let file = self.conflict_paths(&merge);
+        let merged = match fs::read(&file) {
+            Ok(paths) => (self.clone.tree(&merge)?, serde_json::from_slice(&paths)?),
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                self.recover_conflict(earlier, &merge, recorded).map_err(|e| {
+                    format!("missing conflict paths file {}: {e}. Restore the original Git version and merge settings or recover the run from backup, then resume", file.display())
+                })?
+            }
+            Err(e) => return Err(e.into()),
+        };
         Conflict::of(&self.clone, merged, earlier, &self.base)
     }
 
+    /// Older runs kept only the tree. Even a clean merge can reproduce it, so also
+    /// check the paths against the BaseConflict request for these two commits.
+    fn recover_conflict(
+        &self,
+        earlier: &str,
+        merge: &str,
+        recorded: Option<&BTreeSet<String>>,
+    ) -> Result<(String, Option<BTreeSet<String>>), Failure> {
+        let recorded = recorded.ok_or_else(|| {
+            format!(
+                "no BaseConflict for candidate {earlier} and base {}",
+                self.base
+            )
+        })?;
+        let kept = self
+            .clone
+            .tree(merge)
+            .map_err(|e| format!("cannot read the kept conflict tree: {e}"))?;
+        let merged = self
+            .merge(earlier)
+            .map_err(|e| format!("cannot repeat the merge: {e}"))?;
+        if merged.0 != kept {
+            return Err("the new merge tree differs from the kept conflict tree".into());
+        }
+        if merged.1.as_ref() != Some(recorded) {
+            return Err("the conflicting paths differ from those recorded in BaseConflict".into());
+        }
+        Ok(merged)
+    }
+
     /// What became of both sides in a commit that resolves such a conflict.
-    pub fn resolution(&self, earlier: &str, commit: &str) -> Result<Resolution, Failure> {
-        self.conflict(earlier)?.resolution(commit)
+    pub fn resolution(
+        &self,
+        earlier: &str,
+        commit: &str,
+        recorded: Option<&BTreeSet<String>>,
+    ) -> Result<Resolution, Failure> {
+        self.conflict(earlier, recorded)?.resolution(commit)
     }
 
     /// What a commit changes, compared with the base. The inner error says why it is no candidate.
@@ -1261,7 +1311,7 @@ mod tests {
                 summary: "Done.",
                 files: files.as_deref(),
             };
-            let candidate = workspace.candidate(last, claim, &found.snapshot, &found.config);
+            let candidate = workspace.candidate(last, None, claim, &found.snapshot, &found.config);
             candidate.unwrap_or_else(|e| Err(e.to_string()))
         }
 
@@ -1574,7 +1624,7 @@ mod tests {
                 summary: "Done.",
                 files: None,
             };
-            let made = workspace.candidate(Some(base), claim, &found.snapshot, &found.config);
+            let made = workspace.candidate(Some(base), None, claim, &found.snapshot, &found.config);
             made.unwrap().unwrap().0.commit
         };
         let one = run("one", &first);
@@ -1835,7 +1885,7 @@ mod tests {
         let parents = clone.run(&["rev-parse", &parents]).unwrap();
         assert_eq!(parents, format!("{last}\n{}", next.base));
         next.show(&next.base).unwrap();
-        let resolution = next.resolution(&last, &candidate.commit).unwrap();
+        let resolution = next.resolution(&last, &candidate.commit, None).unwrap();
         let sides = [&resolution.candidate, &resolution.base];
         assert_eq!(sides, [&last, &next.base]);
         Ok(resolution)
@@ -2553,10 +2603,46 @@ mod tests {
     }
 
     #[test]
+    fn missing_paths_require_the_original_tree_and_conflicts() {
+        let (_place, next, last) = conflict_before_a_clean_merge("binary");
+        let merge = next.made().unwrap().unwrap().origin;
+        let kept = next.clone.tree(&merge).unwrap();
+        fs::remove_file(next.conflict_paths(&merge)).unwrap();
+        let paths = BTreeSet::from(["list.txt".to_string()]);
+        let refused = |recorded, reason: &str| {
+            let error = next.conflict(&last, recorded).err().unwrap().to_string();
+            assert!(
+                error.contains(reason) && error.contains("resume"),
+                "{error}"
+            );
+        };
+        refused(None, "no BaseConflict");
+
+        // Text reports the same paths but writes markers instead of keeping our file.
+        next.clone
+            .run(&["config", "merge.default", "text"])
+            .unwrap();
+        let (tree, conflicts) = next.merge(&last).unwrap();
+        assert_ne!(tree, kept);
+        assert_eq!(conflicts.as_ref(), Some(&paths));
+        refused(Some(&paths), "merge tree differs");
+
+        // This driver keeps our file just as binary did, but reports success.
+        next.clone
+            .run(&["config", "merge.keep.driver", "true"])
+            .unwrap();
+        next.clone
+            .run(&["config", "merge.default", "keep"])
+            .unwrap();
+        assert_eq!(next.merge(&last).unwrap(), (kept, None));
+        refused(Some(&paths), "conflicting paths differ");
+    }
+
+    #[test]
     fn loss_is_reported_even_if_a_second_merge_is_clean() {
         let (place, next, last) = conflict_before_a_clean_merge("binary");
         let candidate = place.candidate(&next, Some(&last), None).unwrap().0.commit;
-        let resolution = next.resolution(&last, &candidate).unwrap();
+        let resolution = next.resolution(&last, &candidate, None).unwrap();
         assert_eq!(resolution.lost.len(), 1);
         let loss = &resolution.lost[0];
         assert_eq!(loss.side, crate::artifact::Side::Target);
@@ -2596,7 +2682,7 @@ mod tests {
         assert_ne!(next.merge(&last).unwrap().0, kept);
         place.write("list.txt", "both\n");
         let candidate = place.candidate(&next, Some(&last), None).unwrap().0.commit;
-        let merged = next.resolution(&last, &candidate).unwrap().merged;
+        let merged = next.resolution(&last, &candidate, None).unwrap().merged;
         next.clone.run(&["gc", "--quiet", "--prune=now"]).unwrap();
         next.clone.run(&["diff", &merged, &candidate]).unwrap();
         assert_eq!(merged, kept);
