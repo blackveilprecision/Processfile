@@ -1,0 +1,3 @@
+Archer: 120
+Baker: 13
+Carter: 8

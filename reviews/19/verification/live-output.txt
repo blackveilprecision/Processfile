@@ -1,0 +1,58 @@
+== base, second merge: same
+tree in the implementer's workspace: ef27d56e4d94c416e19f4687133ca41d294a3dd6
+tree that the reference keeps:       ef27d56e4d94c416e19f4687133ca41d294a3dd6
+tree that inspect compares with:     ef27d56e4d94c416e19f4687133ca41d294a3dd6
+the conflict that inspect shows is what the implementer had on disk
+--- a/messages/greeting.txt
+-<<<<<<< f1939535cd8c14b4e5a04a815fdbc165b43f7c74
+-Hello, everyone
+-=======
+-Hello, you
+->>>>>>> f6c8bbc3670c0b2ef2cbb0065b22c410563a39c5
+same output after gc
+with diff.external, the same command prints:
+EXTERNAL-TOOL messages/greeting.txt …
+
+== base, second merge: differ
+tree in the implementer's workspace: 4d16400d6e08d93cd9a4ec92c7dc92037ae4bf52
+tree that the reference keeps:       4d16400d6e08d93cd9a4ec92c7dc92037ae4bf52
+tree that inspect compares with:     dc9824cd430a7aba5b89096e00dd68da6153c1e4
+the conflict that inspect shows is NOT what the implementer had on disk
+--- a/messages/greeting.txt
+-<<<<<<< 559f5a0db5408087c90f3d4eb243df179b4558ac
+-Hello, everyone
+-||||||| ef47e9b
+-Hello
+-=======
+-Hello, you
+->>>>>>> f6c8bbc3670c0b2ef2cbb0065b22c410563a39c5
+FAILS after gc: fatal: bad object dc9824cd430a7aba5b89096e00dd68da6153c1e4
+
+== candidate, second merge: same
+tree in the implementer's workspace: 7c0e8aa2947830d28f502f2ee097f93e67112ce1
+tree that the reference keeps:       7c0e8aa2947830d28f502f2ee097f93e67112ce1
+tree that inspect compares with:     7c0e8aa2947830d28f502f2ee097f93e67112ce1
+the conflict that inspect shows is what the implementer had on disk
+--- a/messages/greeting.txt
+-<<<<<<< b0fb0eba9720025b667f10449193abc65aab0a8b
+-Hello, everyone
+-=======
+-Hello, you
+->>>>>>> 791e9847598ea780f5f931941413ce30614e022f
+same output after gc
+with diff.external, the same command prints:
+EXTERNAL-TOOL messages/greeting.txt …
+
+== candidate, second merge: differ
+tree in the implementer's workspace: c0536c364b60e83843c7be3add52e36d7fe14ec5
+tree that the reference keeps:       c0536c364b60e83843c7be3add52e36d7fe14ec5
+tree that inspect compares with:     c0536c364b60e83843c7be3add52e36d7fe14ec5
+the conflict that inspect shows is what the implementer had on disk
+--- a/messages/greeting.txt
+-<<<<<<< acf4404be618a2790d38641cac954042d8995d5c
+-Hello, everyone
+-=======
+-Hello, you
+->>>>>>> 791e9847598ea780f5f931941413ce30614e022f
+same output after gc
+

@@ -1,0 +1,85 @@
+Every command of the operator, in the order of their ends, without output.
+
+[1] exit 0
+/bin/bash -lc 'cat task.md; git clone --branch main --single-branch https://github.com/blackveilprecision/Processfile && cd Processfile && git reset --keep eac605319538624c0a46b7d6202323c32da752a8 && git rev-parse HEAD && cat README.md'
+
+[2] exit 0
+/bin/bash -lc "cd Processfile; grep -nEi '"'^#|overage|subscription|settings.yaml|PROCESSFILE_HOME|watch'"' docs/architecture.md; tail -3 ../install.log"
+
+[3] exit 0
+/bin/bash -lc "cd Processfile; sed -n '30,65p;109,126p' docs/architecture.md; grep -inE 'overage|subscription|paid' docs/milestones/1b-real-agents.md; tail -3 ../install.log"
+
+[4] exit 0
+/bin/bash -lc "mkdir runs && echo \"writable: ['<exercise>/allowance/used']\" > runs/settings.yaml
+sh allowance.sh status \""'$PWD/allowance"
+cd Processfile && cargo install --locked --path . --root "$PWD/../install" > ../install.log 2>&1; tail ../install.log'
+
+[5] exit 0
+/bin/bash -lc 'sh allowance.sh status "$PWD/allowance"; export PATH="$PWD/install/bin:$PATH" PROCESSFILE_HOME="$PWD/runs"
+cd Processfile
+processfile status e2a4e09d; processfile report e2a4e09d'
+
+[6] exit 0
+/bin/bash -lc 'sh allowance.sh status "$PWD/allowance"; export PATH="$PWD/install/bin:$PATH" PROCESSFILE_HOME="$PWD/runs"
+cd Processfile
+processfile status e2a4e09d; processfile report e2a4e09d'
+
+[7] exit 0
+/bin/bash -lc 'export PATH="$PWD/install/bin:$PATH" PROCESSFILE_HOME="$PWD/runs"
+cd Processfile
+processfile inspect e2a4e09d | tail -18'
+
+[8] exit 0
+/bin/bash -lc 'export PATH="$PWD/install/bin:$PATH" PROCESSFILE_HOME="$PWD/runs"
+cd Processfile
+processfile inspect e2a4e09d | cut -c1-200 | head -50'
+
+[9] exit 0
+/bin/bash -lc 'export PATH="$PWD/install/bin:$PATH" PROCESSFILE_HOME="$PWD/runs"
+cd Processfile
+processfile inspect e2a4e09d | sed -n '"'24p;51,60p'"
+
+[10] exit 0
+/bin/bash -lc 'sh allowance.sh status "$PWD/allowance"; export PATH="$PWD/install/bin:$PATH" PROCESSFILE_HOME="$PWD/runs"
+cd Processfile
+processfile inspect e2a4e09d | tail -25 | cut -c1-440'
+
+[11] exit 0
+/bin/bash -lc 'export PATH="$PWD/install/bin:$PATH" PROCESSFILE_HOME="$PWD/runs"
+cd Processfile
+processfile inspect e2a4e09d | grep -E '"'Implemented part|git --git-dir|diff .*42d5|clone:' | cut -c1-900; sed -n '127,137p' docs/architecture.md"
+
+[12] exit 0
+/bin/bash -lc 'git --git-dir=runs/repositories/6f0bbfe6106739f1.git diff eac605319538624c0a46b7d6202323c32da752a8 42d5b766390edc0a82b818cbb4ce5cd78e22b108'
+
+[13] exit 0
+/bin/bash -lc 'export PATH="$PWD/install/bin:$PATH" PROCESSFILE_HOME="$PWD/runs"
+cd Processfile
+processfile inspect e2a4e09d | tail -10 | cut -c1-200'
+
+[14] exit 0
+/bin/bash -lc "grep -Ei 'comparison_of_a_resolution|conflict_is_resolved|interrupted|loss|test result:' runs/runs/e2a4e09d/attempts/4/all/stdout | head -18"
+
+[15] exit 0
+/bin/bash -lc "grep -E 'conflict_is_resolved|interrupted|lost_from|not_repeated' runs/runs/e2a4e09d/attempts/4/all/stdout | tail -12"
+
+[16] exit 11
+/bin/bash -lc 'export PATH="$PWD/install/bin:$PATH" PROCESSFILE_HOME="$PWD/runs"
+cd Processfile
+git branch --show-current; processfile validate --worktree && processfile validate && sh <exercise>/allowance.sh run <exercise>/allowance processfile run --input ../task.md'
+
+[17] exit 0
+/bin/bash -lc 'sh allowance.sh status "$PWD/allowance"; export PATH="$PWD/install/bin:$PATH" PROCESSFILE_HOME="$PWD/runs"
+cd Processfile
+processfile status e2a4e09d; processfile report e2a4e09d | head -34; processfile inspect e2a4e09d | tail -24 | cut -c1-600; git rev-parse HEAD'
+
+[18] exit 0
+/bin/bash -lc "grep -oE '.{0,65}fatal: bad object.{0,85}' runs/runs/e2a4e09d/attempts/3/returned/events.jsonl | tail -5; export PATH=\""'$PWD/install/bin:$PATH" PROCESSFILE_HOME="$PWD/runs"
+cd Processfile
+processfile report e2a4e09d | tail -10; processfile inspect e2a4e09d | sed -n '"'14,27p'"
+
+[19] exit 0
+(writes report.md, which is in operator-observations.md)
+
+[20] exit 0
+(corrects the approval command and one sentence in report.md)

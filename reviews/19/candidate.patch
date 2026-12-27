@@ -1,0 +1,82 @@
+diff --git a/src/workspace.rs b/src/workspace.rs
+index 1ee1998..a2ae514 100644
+--- a/src/workspace.rs
++++ b/src/workspace.rs
+@@ -645,7 +645,10 @@ impl Workspace {
+ 
+     /// The merge of the base into an earlier candidate that conflicted with it, as Git leaves it. This uses `check`.
+     fn conflict<'a>(&'a self, earlier: &'a str) -> Result<Conflict<'a>, Failure> {
+-        let merged = self.merge(earlier)?;
++        let (_, conflicts) = self.merge(earlier)?;
++        // A newer Git may write a different tree. Use the one kept for the implementer.
++        let kept = self.own(&format!("conflict-{}", self.base));
++        let merged = (self.clone.tree(&kept)?, conflicts);
+         Conflict::of(&self.clone, merged, earlier, &self.base)
+     }
+ 
+@@ -2516,4 +2519,32 @@ mod tests {
+             "true"
+         );
+     }
++
++    #[test]
++    fn comparison_of_a_resolution_survives_garbage_collection() {
++        let place = Place::new(|user| write(user, "list.txt", "1\n"));
++        place.write("list.txt", "ours\n");
++        let last = place.made();
++        write(&place.user, "list.txt", "theirs\n");
++        let next = place.at(&commit(&place.user, "Theirs"));
++        next.refresh(&place.user, &last, &place.base)
++            .unwrap()
++            .unwrap();
++        next.repair_work(&last, "2-work", &mut Vec::new()).unwrap();
++        let kept = next
++            .clone
++            .tree(&next.own(&format!("conflict-{}", next.base)))
++            .unwrap();
++        // Simulate a newer Git writing different conflict markers during review.
++        next.clone
++            .run(&["config", "merge.conflictStyle", "diff3"])
++            .unwrap();
++        assert_ne!(next.merge(&last).unwrap().0, kept);
++        place.write("list.txt", "both\n");
++        let candidate = place.candidate(&next, Some(&last), None).unwrap().0.commit;
++        let merged = next.resolution(&last, &candidate).unwrap().merged;
++        next.clone.run(&["gc", "--quiet", "--prune=now"]).unwrap();
++        next.clone.run(&["diff", &merged, &candidate]).unwrap();
++        assert_eq!(merged, kept);
++    }
+ }
+diff --git a/tests/refresh.rs b/tests/refresh.rs
+index 5aa21e0..68945ba 100644
+--- a/tests/refresh.rs
++++ b/tests/refresh.rs
+@@ -343,6 +343,28 @@ fn conflict_is_resolved_by_the_implementer_of_the_new_base() {
+     assert!(text.contains("conflicts with the candidate"), "{text}");
+     // The new line takes the place of both.
+     assert!(text.contains("resolves a conflict between"), "{text}");
++    // The command from inspect must show the same conflict after garbage collection.
++    let command = text.split_once("what the implementer decided: ").unwrap().1;
++    let command = command.lines().next().unwrap();
++    let compare = || {
++        let output = std::process::Command::new("sh")
++            .args(["-c", command])
++            .output()
++            .unwrap();
++        assert!(
++            output.status.success(),
++            "{}",
++            String::from_utf8_lossy(&output.stderr)
++        );
++        String::from_utf8(output.stdout).unwrap()
++    };
++    let before = compare();
++    assert!(
++        before.contains("-<<<<<<< ") && before.contains("-Hello, you\n"),
++        "{before}"
++    );
++    project.clone(&["gc", "--quiet", "--prune=now"]);
++    assert_eq!(compare(), before);
+ }
+ 
+ #[test]

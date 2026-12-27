@@ -1,0 +1,24 @@
+{
+  "package_version": 1,
+  "issue": 19,
+  "repository": "blackveilprecision/Processfile",
+  "run": "e2a4e09d",
+  "run_state": "awaiting_human",
+  "target": "main",
+  "base": {
+    "commit": "eac605319538624c0a46b7d6202323c32da752a8",
+    "tree": "3ca5ba0d2ef043f1a4b10bea93565bf9222bbcea"
+  },
+  "candidate": {
+    "commit": "42d5b766390edc0a82b818cbb4ce5cd78e22b108",
+    "tree": "48cccde549c43e01f61e6a194285d8029cb1d312",
+    "parent": "eac605319538624c0a46b7d6202323c32da752a8"
+  },
+  "approval_evidence": "4fb530335c97",
+  "patch": "candidate.patch",
+  "launches": {
+    "used": 4,
+    "allowed": 25,
+    "reserve": 5
+  }
+}

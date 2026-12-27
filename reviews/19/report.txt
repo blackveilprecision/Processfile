@@ -1,0 +1,62 @@
+Run e2a4e09d: awaiting_human
+  Reason: approval of the merge, because a changed path is not in `automatic_paths`; real agents took part, whose work a person has to approve for now
+  Merge: not merged
+  This run has not ended.
+  No process works on the run.
+
+Time from 2026-12-26T22:55:03.042Z to 2026-12-26T23:17:31.739Z: 22m 28.697s so far; the run has not ended
+
+Stages and attempts
+  plan: 1 attempt, 9m 45.197s
+    attempt 1: 9m 45.197s, succeeded
+  check_plan: 1 attempt, 23.422s
+    attempt 2: 23.422s, succeeded
+  implement: 1 attempt, 5m 30.009s
+    attempt 3: 5m 30.009s, succeeded
+  test: 1 attempt, 3m 38.603s
+    attempt 4: 3m 38.603s, succeeded
+  review: 1 attempt, 3m 10.876s
+    attempt 5: 3m 10.876s, succeeded
+  pre_merge: 1 attempt, 0.101s
+    attempt 6: 0.101s, succeeded
+
+Waiting for a person
+  from 2026-12-26T23:17:31.739Z, not ended (incomplete): approval of the merge, because a changed path is not in `automatic_paths`; real agents took part, whose work a person has to approve for now
+  Total: incomplete (0.000s in ended waits)
+
+Pauses for technical reasons
+  none
+
+Findings
+  1 [Low] Minor: The new end-to-end comparison in tests/refresh.rs runs the printed `git diff` with the developer's own Git configuration, unlike the other Git calls of the test helpers
+
+Decisions by people
+  none
+
+Provisional decisions
+  About a plan: Criterion 8 asks for a test that shows the original failure on the base, but the ordinary path already keeps the tree there. What counts as the original failure? -> The one path where the printed command does fail on the base: the engine's second merge gives another tree than the implementer's, which nothing keeps. A test simulates this with merge.conflictStyle in the engine's clone. An end-to-end gc test for the ordinary path is added as well, and is stated to pass on the base.
+    confidence Medium, lasting consequences: false
+    instead of: Stop the run and ask a person to revise criterion 8 or to close the matter as already solved; Add only a gc test of the ordinary path, which cannot fail on the base
+    consequences: The change is small and fixes a narrow case. A person approving it has to accept that the failure described in the issue does not occur in the ordinary path on this base.
+    correction: Reject the plan or the merge; reverting the change costs one small commit.
+  About a plan: Should the tree be retained or reconstructed? -> Retained: read it from the existing conflict-<base> reference instead of using the tree of a second merge.
+    confidence High, lasting consequences: false
+    instead of: Add a second reference for the tree of the second merge, which would keep a tree that may not be the original one; Reconstruct at inspect time and report uncertainty about Git versions
+    consequences: No new stored data or format change.
+    correction: Change Workspace::conflict back.
+  About a plan: What happens if the reference that keeps the merge is missing? -> Fail with Git's error.
+    confidence Medium, lasting consequences: false
+    instead of: Fall back to the tree of a new merge, as today
+    consequences: A run whose reference was removed by hand stops at the review or the candidate instead of recording a reconstructed tree.
+    correction: Add the fallback in Workspace::conflict.
+  About a plan: Does user documentation need an update? -> No, because no command, output, configuration or documented guarantee changes. A source comment records the reason.
+    confidence Medium, lasting consequences: false
+    instead of: Add a sentence to §11 of docs/architecture.md that the compared tree is the one the implementer was given
+    correction: Add the sentence later, within the word budget.
+
+Usage and estimated cost (the runtime's estimate, not a charge)
+  plan: input tokens 1240028 (of which cached 1111422), output tokens 24501, estimated cost $0.8705
+  check_plan: input tokens 89372 (of which cached 66544), output tokens 600, estimated cost unknown
+  implement: input tokens 433742 (of which cached 406529), output tokens 2026, estimated cost unknown
+  review: input tokens 694923 (of which cached 615018), output tokens 13610, estimated cost $0.5172
+  Total: input tokens 2458065 (of which cached 2199513), output tokens 40737, estimated cost $1.3877 (partial: nothing from attempt 2 (check_plan, not reported), attempt 3 (implement, not reported))

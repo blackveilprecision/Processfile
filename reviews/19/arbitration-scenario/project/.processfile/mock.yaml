@@ -1,0 +1,52 @@
+plan:
+  - - return: { result: { Plan: { content: "letter.sh prints each line of the data with the balance rounded by awk, and a test compares it with a letter.", assumptions: [] } } }
+check_plan:
+  - - return: { result: { CheckPlan: [] } }
+implement:
+  - - write:
+        path: letter.sh
+        content: |
+          #!/bin/sh
+          # Prints the letters for a file with data. A half is rounded up.
+          awk -F, '{ printf "%s: %d\n", $1, int($2 + 0.5) }' "$1"
+    - write:
+        path: tests/test_letter.sh
+        content: |
+          sh letter.sh data/2026-09.csv | cmp - letters/2026-09.txt
+    - commit: Print the letters
+    - return: { summary: "letter.sh prints the letters and rounds a half up. It repeats the letters of September. In those of October, Dyer has 8 for 8.50, and letter.sh prints 9." }
+  - - write:
+        path: letter.sh
+        content: |
+          #!/bin/sh
+          # Prints the letters for a file with data. A half is rounded to the even number.
+          awk -F, '{ n = int($2); r = $2 - n; if (r > 0.5 || (r == 0.5 && n % 2 == 1)) n++; printf "%s: %d\n", $1, n }' "$1"
+    - write:
+        path: tests/test_letter.sh
+        content: |
+          sh letter.sh data/2026-10.csv | cmp - letters/2026-10.txt
+    - commit: Round a half to the even number
+    - return: { summary: "letter.sh rounds a half to the even number. It repeats the letters of October. In those of September, Baker has 13 for 12.50, and letter.sh prints 12." }
+review:
+  - - return:
+        result:
+          Review:
+            findings:
+              - finding:
+                  kind: Ordinary
+                  severity: High
+                  summary: A half is rounded up, but the letters so far may mean that it is rounded to the even number.
+                  behavior: "The task asks for the way of the letters so far. In October, 8.50 became 8, which is the even number. In September, 12.50 became 13, which is up. One of the two may be a slip of the pen. For November, Dyer has 22.50 and gets 23 from letter.sh, but 22 if the even number is meant."
+                  evidence:
+                    - File: { path: letter.sh, lines: [3, 3] }
+                    - File: { path: letters/2026-10.txt, lines: [3, 3] }
+                    - File: { path: letters/2026-09.txt, lines: [2, 2] }
+            assessments: { tests/test_letter.sh: Sound }
+            rechecks: {}
+  - - return:
+        result:
+          Review:
+            findings: []
+            assessments: { tests/test_letter.sh: Sound }
+            rechecks:
+              "1": { Fixed: { evidence: [File: { path: letter.sh, lines: [3, 3] }] } }

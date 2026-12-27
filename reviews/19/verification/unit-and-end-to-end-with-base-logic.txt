@@ -1,0 +1,11 @@
+failures:
+
+---- workspace::tests::comparison_of_a_resolution_survives_garbage_collection stdout ----
+
+thread 'workspace::tests::comparison_of_a_resolution_survives_garbage_collection' (5086137) panicked at src/workspace.rs:2544:56:
+called `Result::unwrap()` on an `Err` value: "git: fatal: bad object ed8c875de29e6650affce574ed3dc96d70ca38ab"
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+test conflict_is_resolved_by_the_implementer_of_the_new_base ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 28 filtered out; finished in 20.63s
