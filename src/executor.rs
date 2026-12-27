@@ -783,16 +783,16 @@ impl Executor<'_> {
         }
     }
 
-    /// The candidate that conflicted with the current base, if an implementer has resolved that.
-    fn conflicted(&self) -> Option<&str> {
+    /// The candidate that conflicted with the current base, and the paths recorded at refresh.
+    fn conflicted(&self) -> Option<(&str, &BTreeSet<String>)> {
         let base = &self.run.process().base;
         let mut requests = self.run.requests().iter().rev();
         requests.find_map(|request| match &request.cause {
             Cause::BaseConflict {
                 base: with,
                 candidate,
-                ..
-            } if with == base => Some(candidate.as_str()),
+                paths,
+            } if with == base => Some((candidate.as_str(), paths)),
             _ => None,
         })
     }
@@ -800,8 +800,10 @@ impl Executor<'_> {
     /// Prepares the workspace of a stage.
     fn prepare(&self, work: &Work, commit: &str, directory: &Path) -> Result<(), Failure> {
         if work.stage != Stage::Implement {
-            if let Some(earlier) = self.conflicted().filter(|_| work.stage == Stage::Review) {
-                let resolution = self.workspace.resolution(earlier, commit)?;
+            if let Some((earlier, paths)) =
+                self.conflicted().filter(|_| work.stage == Stage::Review)
+            {
+                let resolution = self.workspace.resolution(earlier, commit, Some(paths))?;
                 write_whole(&directory.join(RESOLVED), &resolution)?;
             }
             if work.stage == Stage::Review {
@@ -1070,7 +1072,12 @@ impl Executor<'_> {
         let last = self.run.candidate().map(|c| c.commit.as_str());
         let made = timed(&mut self.timings.borrow_mut().candidate, || {
             let (snapshot, config) = (&self.snapshot, &self.config);
-            self.workspace.candidate(last, claim, snapshot, config)
+            let paths = self
+                .conflicted()
+                .filter(|(earlier, _)| Some(*earlier) == last)
+                .map(|(_, paths)| paths);
+            self.workspace
+                .candidate(last, paths, claim, snapshot, config)
         });
         let (candidate, files) = made
             .unwrap_or_else(|e| Err(e.to_string()))
