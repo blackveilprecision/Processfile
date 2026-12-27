@@ -1,0 +1,97 @@
+# Version 1 field guide. See docs/architecture.md §§3–10 for the rules.
+# In a disposable copy of this repository, replace the root Processfile.yaml
+# with this file and run processfile validate --worktree. Validation starts
+# no agents. Running this example uses real subscriptions.
+#
+# A run reads the definition and named files from the committed base.
+# Use paths relative to the repository root with / separators. Avoid symlinks,
+# empty components, . and .. components and the top-level .git directory.
+# The snapshot keeps this file, prompts, mock scripts and trusted files.
+# Each must be nonblank UTF-8 text of at most 1 MiB. Shared files need only
+# exist at validation time. Changes to snapshot or shared files require
+# personal approval, even when a delegate has permission to approve.
+#
+# Unknown and repeated keys are errors. Omit optional keys for their defaults.
+# Machine settings (writable and delegates) belong only in settings.yaml.
+
+version: 1                # Required. Only format 1 is supported.
+target: main              # Required. A valid Git branch name matching the chosen target.
+research: false           # Default. True lets any role consult external sources if its runtime supports it.
+
+# Required map. Runtime and check names use 1–64 ASCII letters, digits, _ or -.
+# Each type must be claude-code, codex or mock. For the two real CLIs, omit
+# model for the CLI default or use 1–100 ASCII letters, digits or -_.:/[]@
+# with no leading hyphen. These model names come from this repository.
+runtimes:
+  planner_cli: { type: claude-code, model: claude-sonnet-5-6 }
+  builder_cli: { type: codex, model: gpt-6.3-astra }
+  # Mock requires script and forbids model. Real CLIs forbid script.
+  # Even this unused script from the greeting demo must exist.
+  demo: { type: mock, script: examples/greeting/automatic.yaml }
+
+# All six roles are required. Their order here does not schedule work.
+# Each needs a runtime key and a prompt file. Role and check timeouts
+# default to 30m. Use a whole number with s, m or h, from 1s through 24h.
+roles:
+  planner:      { runtime: planner_cli, prompt: examples/prompts/plan.md, timeout: 30m }
+  plan_checker: { runtime: builder_cli, prompt: examples/prompts/check-plan.md, timeout: 30m }
+  implementer:  { runtime: builder_cli, prompt: examples/prompts/implement.md, timeout: 2h }
+  reviewer:     { runtime: planner_cli, prompt: examples/prompts/review.md, timeout: 1h }
+  challenger:   { runtime: builder_cli, prompt: examples/prompts/challenge.md, timeout: 30m }
+  arbiter:      { runtime: planner_cli, prompt: examples/prompts/arbitrate.md, timeout: 30m }
+
+# Checks default to an empty map. By default at least one must be required.
+# True permits zero required checks, in which case a person must approve.
+allow_no_required_checks: false
+checks:
+  # Each check needs a nonblank command, run_on and required. Choose
+  # post_implementation, pre_merge or both. Only exit 0 passes a required check.
+  suite:
+    command: sh scripts/check.sh  # This repository's full suite needs Linux.
+    run_on: [post_implementation]
+    required: true
+    timeout: 45m
+    # Both lists default to empty. A file cannot be in both for one check.
+    # Trusted files replace candidate copies while this check runs.
+    trusted_files: [scripts/check.sh, scripts/word-budget.sh]
+    # Shared files use candidate versions. Changes are reviewed like tests.
+    shared_files: [Cargo.toml, Cargo.lock]
+  formatting:
+    command: cargo fmt --check
+    run_on: [pre_merge]    # After verdict, before approval.
+    required: false        # Advisory. Cannot waive the required suite.
+    timeout: 5m
+    trusted_files: []
+    shared_files: []
+
+# Optional test inventory. Both lists default to empty. A path glob or
+# a content regular expression identifies tests for review. Neither runs
+# a command. In all path globs, * stays within a directory and ** can cross
+# directories. Each glob must be nonempty.
+tests:
+  paths: ["tests/**"]
+  content: ['#\[(test|ignore)']
+
+review:
+  blocking_severity: high # Default. Choices are low, medium, high, critical.
+
+# Both glob lists default to empty. Every changed path must match
+# automatic_paths for automatic approval, so an empty list rules it out.
+# A human_paths match requires personal approval. Other gates still apply.
+# Here the real runtimes alone rule out automatic approval.
+approval:
+  automatic_paths: ["docs/**"]
+  human_paths: ["docs/architecture.md", "migrations/**"]
+
+# All defaults shown. Integers 0–100, except stage_attempts 0–1000.
+# Zero allows none. See §4 for resets, escalation and manual extensions.
+limits:
+  plan_corrections: 2    # Planner corrections following objections.
+  reconciliations: 2     # Attempts to reconcile plan disputes.
+  validation_repairs: 3  # Repairs following failed checks.
+  review_rejections: 2   # Replan on reaching this many rejections.
+  replans: 2             # New plans across the whole run.
+  refreshes: 2           # Base refreshes counted until a person is asked to approve.
+  stage_attempts: 40     # Across the whole run. Never resets.
+  retries: 2             # Interrupted attempts count separately from incomplete ones.
+  feedback: 3            # Feedback items retained per result.
