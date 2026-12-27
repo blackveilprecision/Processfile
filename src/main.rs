@@ -10,7 +10,7 @@ use processfile::model::{Digest, Severity, Stage};
 use processfile::runtime;
 use processfile::store::{Delivery, Error, Store};
 use processfile::supervisor;
-use std::io::Read;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::SystemTime;
@@ -163,6 +163,12 @@ impl From<Invalid> for Trouble {
     }
 }
 
+impl From<io::Error> for Trouble {
+    fn from(error: io::Error) -> Self {
+        Self::Internal(error.into())
+    }
+}
+
 impl From<Failure> for Trouble {
     fn from(failure: Failure) -> Self {
         Self::Internal(failure)
@@ -237,13 +243,17 @@ fn execute(command: Command) -> Result<u8, Trouble> {
         Command::Inspect { run, json } => {
             let home = home()?;
             let store = Store::open(&home)?;
-            report::inspect(&store, &home, &run, json)?;
+            let mut out = report::stdout();
+            report::inspect(&mut out, &store, &home, &run, json)?;
+            out.flush()?;
             Ok(0)
         }
         Command::Report { run } => {
             let home = home()?;
             let store = Store::open(&home)?;
-            report::one_run(&store, &home, &run)?;
+            let mut out = report::stdout();
+            report::one_run(&mut out, &store, &home, &run)?;
+            out.flush()?;
             Ok(0)
         }
         Command::Resume { run, ignore_group } => resume(&run, ignore_group),
@@ -407,7 +417,9 @@ fn proceed(
     let state = executor::work(store, home, run, &mut report, &hold, ignored)?;
     // From here on, others may work on it.
     drop(hold);
-    report::status(store, home, &state)?;
+    let mut out = report::stdout();
+    report::status(&mut out, store, home, &state)?;
+    out.flush()?;
     Ok(code(&state))
 }
 
@@ -436,20 +448,22 @@ fn status(run: Option<&str>, json: bool) -> Result<u8, Trouble> {
             }
         }
     }
+    let mut out = report::stdout();
     if json {
         let mut output = Vec::new();
         for run in &runs {
             output.push(report::status_json(&store, &home, run)?);
         }
         match run {
-            Some(_) => println!("{:#}", output.remove(0)),
-            None => println!("{:#}", serde_json::Value::from(output)),
+            Some(_) => writeln!(out, "{:#}", output.remove(0))?,
+            None => writeln!(out, "{:#}", serde_json::Value::from(output))?,
         }
     } else {
         for run in &runs {
-            report::status(&store, &home, run)?;
+            report::status(&mut out, &store, &home, run)?;
         }
     }
+    out.flush()?;
     Ok(0)
 }
 

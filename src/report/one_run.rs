@@ -4,46 +4,47 @@ use processfile::engine::{MergeFound, MergeResult, checks_of};
 use processfile::model::{CheckStatus, Digest, Process};
 use processfile::store::Timed;
 
-pub fn one_run(store: &Store, home: &Path, id: &str) -> Result<(), Failure> {
+pub fn one_run(out: &mut dyn Write, store: &Store, home: &Path, id: &str) -> Result<(), Failure> {
     let (run, history) = store.timed_history(id)?;
     let busy = executor::is_held(home, id);
     let (state, reason) = state(&run, home, busy);
-    println!("Run {id}: {state}");
+    writeln!(out, "Run {id}: {state}")?;
     if run.is_cancelled() && !matches!(run.status(), Status::Completed) {
-        println!("  Reason: a person cancelled the run");
+        writeln!(out, "  Reason: a person cancelled the run")?;
     }
     if !reason.is_empty() {
-        println!("  Reason: {reason}");
+        writeln!(out, "  Reason: {reason}")?;
     }
     if let Some(commit) = run.evidence().iter().find_map(|e| match &e.result {
         StageResult::Merge(MergeResult::Merged(commit)) => Some(commit),
         _ => None,
     }) {
-        println!("  Merged as: {commit}");
+        writeln!(out, "  Merged as: {commit}")?;
     } else if let Some(work) = run
         .unclear_merge()
         .or_else(|| run.under_way().filter(|w| w.stage == Stage::Merge))
     {
-        println!(
+        writeln!(
+            out,
             "  Merge: unknown; it is not yet established whether attempt {} merged",
             work.attempt
-        );
+        )?;
     } else {
-        println!("  Merge: not merged");
+        writeln!(out, "  Merge: not merged")?;
     }
     let rules = other_rules(history.last().map(|(event, _)| event));
     if let Some(approval) = approval(&run, rules) {
-        println!("  Approval: {}", explain_approval(approval));
+        writeln!(out, "  Approval: {}", explain_approval(approval))?;
     }
     let unfinished = !matches!(run.status(), Status::Completed | Status::Stopped);
     if unfinished {
-        println!("  This run has not ended.");
+        writeln!(out, "  This run has not ended.")?;
         if !busy {
-            println!("  No process works on the run.");
+            writeln!(out, "  No process works on the run.")?;
         }
     }
     if let Some(rules) = rules {
-        println!("  Decided by other rules ({rules}).");
+        writeln!(out, "  Decided by other rules ({rules}).")?;
     }
     let (first, start) = &history[0];
     let (last, end) = history.last().unwrap();
@@ -52,19 +53,20 @@ pub fn one_run(store: &Store, home: &Path, id: &str) -> Result<(), Failure> {
     } else {
         ""
     };
-    println!(
+    writeln!(
+        out,
         "\nTime from {} to {}: {}{scope}",
         first.recorded_at,
         last.recorded_at,
         duration(end - start)
-    );
+    )?;
     let attempts = attempts(&history, run.failures());
-    show_stages(&attempts);
-    intervals(&history, "AwaitingHuman", "Waiting for a person");
-    intervals(&history, "Paused", "Pauses for technical reasons");
-    findings(&run);
-    decisions(&history, &run);
-    usage(store, &attempts);
+    show_stages(out, &attempts)?;
+    intervals(out, &history, "AwaitingHuman", "Waiting for a person")?;
+    intervals(out, &history, "Paused", "Pauses for technical reasons")?;
+    findings(out, &run)?;
+    decisions(out, &history, &run)?;
+    usage(out, store, &attempts)?;
     Ok(())
 }
 
@@ -178,10 +180,10 @@ fn outcome(stage: Stage, end: &End, process: &Process, failure: Option<&String>)
     format!("did not succeed: {reason}")
 }
 
-fn show_stages(attempts: &[Attempt]) {
-    println!("\nStages and attempts");
+fn show_stages(out: &mut dyn Write, attempts: &[Attempt]) -> io::Result<()> {
+    writeln!(out, "\nStages and attempts")?;
     if attempts.is_empty() {
-        println!("  none");
+        writeln!(out, "  none")?;
     }
     for stage in Stage::ORDER {
         let group: Vec<_> = attempts.iter().filter(|a| a.stage == stage).collect();
@@ -194,19 +196,20 @@ fn show_stages(attempts: &[Attempt]) {
             sum = format!("incomplete ({sum} in ended attempts)");
         }
         let plural = if count == 1 { "" } else { "s" };
-        println!("  {}: {count} attempt{plural}, {sum}", stage.name());
+        writeln!(out, "  {}: {count} attempt{plural}, {sum}", stage.name())?;
         for a in group {
             let time = a
                 .elapsed
                 .map(duration)
                 .unwrap_or_else(|| format!("started {}", a.start.0.recorded_at));
-            println!("    attempt {}: {time}, {}", a.number, a.outcome);
+            writeln!(out, "    attempt {}: {time}, {}", a.number, a.outcome)?;
         }
     }
+    Ok(())
 }
 
-fn intervals(history: &[Timed], key: &str, title: &str) {
-    println!("\n{title}");
+fn intervals(out: &mut dyn Write, history: &[Timed], key: &str, title: &str) -> io::Result<()> {
+    writeln!(out, "\n{title}")?;
     let mut open = None;
     let mut any = false;
     let mut total = 0;
@@ -214,11 +217,12 @@ fn intervals(history: &[Timed], key: &str, title: &str) {
         for decision in event.decisions.iter().filter(|d| d.kind == Kind::Status) {
             if let Some((from, start, reason)) = open.take() {
                 total += time - start;
-                println!(
+                writeln!(
+                    out,
                     "  from {from} to {}, {}: {reason}",
                     event.recorded_at,
                     duration(time - start)
-                );
+                )?;
             }
             if decision.outcome.get(key).is_some() {
                 let reason = serde_json::from_value(decision.outcome.clone())
@@ -230,46 +234,58 @@ fn intervals(history: &[Timed], key: &str, title: &str) {
         }
     }
     if !any {
-        println!("  none");
-        return;
+        writeln!(out, "  none")?;
+        return Ok(());
     }
     if let Some((from, _, reason)) = &open {
-        println!("  from {from}, not ended (incomplete): {reason}");
+        writeln!(out, "  from {from}, not ended (incomplete): {reason}")?;
     }
     if key == "AwaitingHuman" {
         if open.is_some() {
-            println!("  Total: incomplete ({} in ended waits)", duration(total));
+            writeln!(
+                out,
+                "  Total: incomplete ({} in ended waits)",
+                duration(total)
+            )?;
         } else {
-            println!("  Total: {}", duration(total));
+            writeln!(out, "  Total: {}", duration(total))?;
         }
     }
+    Ok(())
 }
 
-fn findings(run: &Run) {
-    println!("\nFindings");
+fn findings(out: &mut dyn Write, run: &Run) -> io::Result<()> {
+    writeln!(out, "\nFindings")?;
     if run.findings().is_empty() {
-        println!("  none");
+        writeln!(out, "  none")?;
     }
     for (id, f) in run.findings() {
-        println!(
+        writeln!(
+            out,
             "  {} [{:?}] {:?}: {}",
             id.0,
             f.severity(),
             f.disposition,
             f.finding.summary
-        );
+        )?;
         for e in run.evidence() {
             if let StageResult::Arbitrate(rulings) = &e.result
                 && let Some(r) = rulings.get(id)
             {
-                println!("    Ruling in attempt {}: {}", e.attempt, explain_ruling(r));
+                writeln!(
+                    out,
+                    "    Ruling in attempt {}: {}",
+                    e.attempt,
+                    explain_ruling(r)
+                )?;
             }
         }
     }
+    Ok(())
 }
 
-fn decisions(history: &[Timed], run: &Run) {
-    println!("\nDecisions by people");
+fn decisions(out: &mut dyn Write, history: &[Timed], run: &Run) -> io::Result<()> {
+    writeln!(out, "\nDecisions by people")?;
     let mut any = false;
     for (event, _) in history {
         let Entry::Event(Event::Decided { at, action }) = &event.entry else {
@@ -290,35 +306,41 @@ fn decisions(history: &[Timed], run: &Run) {
         if reason.is_empty() {
             reason = format!("{:?}", at.status);
         }
-        println!("  {} {action}, in answer to: {reason}", event.recorded_at);
+        writeln!(
+            out,
+            "  {} {action}, in answer to: {reason}",
+            event.recorded_at
+        )?;
     }
     if !any {
-        println!("  none");
+        writeln!(out, "  none")?;
     }
     let mut delegated = history.iter().filter_map(|(event, _)| match &event.entry {
         Entry::Event(Event::Delegated { at, grant }) => Some((event, at, grant)),
         _ => None,
     });
     if let Some(first) = delegated.next() {
-        println!("\nApprovals by delegates");
+        writeln!(out, "\nApprovals by delegates")?;
         for (event, at, grant) in std::iter::once(first).chain(delegated) {
-            println!(
+            writeln!(
+                out,
                 "  {} `{}` for {}, on `{}`, in answer to: {}",
                 event.recorded_at,
                 grant.delegate,
                 grant.granted_by,
                 grant.target,
                 why(&at.status)
-            );
+            )?;
         }
     }
-    println!("\nProvisional decisions");
+    writeln!(out, "\nProvisional decisions")?;
     if run.decisions().is_empty() {
-        println!("  none");
+        writeln!(out, "  none")?;
     }
     for d in run.decisions() {
-        show_provisional(run, d);
+        show_provisional(out, run, d)?;
     }
+    Ok(())
 }
 
 struct Contribution {
@@ -327,8 +349,11 @@ struct Contribution {
     missing: String,
 }
 
-fn usage(store: &Store, attempts: &[Attempt]) {
-    println!("\nUsage and estimated cost (the runtime's estimate, not a charge)");
+fn usage(out: &mut dyn Write, store: &Store, attempts: &[Attempt]) -> io::Result<()> {
+    writeln!(
+        out,
+        "\nUsage and estimated cost (the runtime's estimate, not a charge)"
+    )?;
     let mut all = Vec::new();
     for a in attempts {
         if matches!(
@@ -357,13 +382,14 @@ fn usage(store: &Store, attempts: &[Attempt]) {
     for stage in Stage::ORDER {
         let group: Vec<_> = all.iter().filter(|c| c.stage == stage).collect();
         if !group.is_empty() {
-            show_usage(&stage.name(), &group);
+            show_usage(out, &stage.name(), &group)?;
         }
     }
-    show_usage("Total", &all.iter().collect::<Vec<_>>());
+    show_usage(out, "Total", &all.iter().collect::<Vec<_>>())?;
+    Ok(())
 }
 
-fn show_usage(label: &str, group: &[&Contribution]) {
+fn show_usage(out: &mut dyn Write, label: &str, group: &[&Contribution]) -> io::Result<()> {
     let sum = |field: fn(&Usage) -> Option<u64>, cost: bool| {
         let mut missing = Vec::new();
         let mut total = 0u128;
@@ -387,21 +413,23 @@ fn show_usage(label: &str, group: &[&Contribution]) {
             format!("{value} (partial: nothing from {})", missing.join(", "))
         }
     };
-    println!(
+    writeln!(
+        out,
         "  {label}: input tokens {} (of which cached {}), output tokens {}, estimated cost {}",
         sum(|u| u.input, false),
         sum(|u| u.cached, false),
         sum(|u| u.output, false),
         sum(|u| u.estimated_cost, true)
-    );
+    )?;
     let absent: Vec<_> = group
         .iter()
         .filter(|c| c.usage == Usage::default())
         .map(|c| c.missing.as_str())
         .collect();
     if !absent.is_empty() {
-        println!("    No usage from {}", absent.join(", "));
+        writeln!(out, "    No usage from {}", absent.join(", "))?;
     }
+    Ok(())
 }
 
 #[cfg(test)]

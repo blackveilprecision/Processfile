@@ -4,6 +4,7 @@ mod cli;
 use cli::{APPROVAL, ASK, AUTOMATIC, Project, RUN, until};
 use rusqlite::{Connection, types::Value};
 use std::fs;
+use std::process::Stdio;
 
 fn database(project: &Project) -> Connection {
     Connection::open(project.home().join("processfile.db")).unwrap()
@@ -227,5 +228,90 @@ implement:{}",
     for output in [report(&project, &run), project.cli(&["inspect", &run]).text] {
         assert!(output.contains("About the latest plan: only"), "{output}");
         assert!(!output.contains("superseded"), "{output}");
+    }
+}
+
+fn gone() -> Stdio {
+    // Shut down writes even if another child inherits a descriptor before we drop the reader.
+    let (writer, reader) = std::os::unix::net::UnixStream::pair().unwrap();
+    writer.shutdown(std::net::Shutdown::Write).unwrap();
+    drop(reader);
+    Stdio::from(std::os::fd::OwnedFd::from(writer))
+}
+
+fn reports(run: &str) -> [Vec<&str>; 7] {
+    [
+        vec!["status"],
+        vec!["status", "--json"],
+        vec!["status", run],
+        vec!["status", run, "--json"],
+        vec!["inspect", run],
+        vec!["inspect", run, "--json"],
+        vec!["report", run],
+    ]
+}
+
+#[test]
+fn a_gone_reader_ends_quietly() {
+    let project = Project::new(AUTOMATIC);
+    let run = project.run(0);
+    for args in reports(&run) {
+        let output = project.command(&args).stdout(gone()).output().unwrap();
+        assert_eq!(output.status.code(), Some(0), "{args:?}: {output:?}");
+        assert!(output.stderr.is_empty(), "{args:?}: {output:?}");
+    }
+}
+
+#[test]
+fn a_gone_reader_preserves_errors() {
+    let project = Project::new(AUTOMATIC);
+    let run = project.run(0);
+    let check = |args: &[&str], code, message: &str| {
+        for stdout in [Stdio::piped(), gone()] {
+            let output = project.command(args).stdout(stdout).output().unwrap();
+            assert_eq!(output.status.code(), Some(code), "{args:?}: {output:?}");
+            assert_eq!(output.stderr, message.as_bytes(), "{args:?}");
+        }
+    };
+    for args in reports("nobody")
+        .into_iter()
+        .filter(|args| args.contains(&"nobody"))
+    {
+        if args[0] == "status" {
+            check(&args, 2, "there is no run `nobody`\n");
+        } else {
+            check(&args, 1, "error: there is no run `nobody`\n");
+        }
+    }
+
+    // Text inspection reads this file after printing the status.
+    fs::write(
+        project.home().join("runs").join(&run).join("cleaned.json"),
+        "bad",
+    )
+    .unwrap();
+    check(
+        &["inspect", &run],
+        1,
+        "error: expected value at line 1 column 1\n",
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_full_disk_is_reported() {
+    let project = Project::new(AUTOMATIC);
+    let run = project.run(0);
+    for args in reports(&run) {
+        let full = fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        let output = project.command(&args).stdout(full).output().unwrap();
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {error}");
+        assert!(error.starts_with("error:"), "{error}");
+        assert!(error.contains("No space left on device"), "{error}");
+        assert!(!error.contains("panicked"), "{error}");
     }
 }

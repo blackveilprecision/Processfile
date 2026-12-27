@@ -1,5 +1,7 @@
 //! What `status`, `inspect` and `report` show.
 
+#![deny(clippy::print_stdout)]
+
 mod one_run;
 pub use one_run::one_run;
 
@@ -24,7 +26,43 @@ use processfile::workspace::clone_directory;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{self, Write};
 use std::path::Path;
+
+/// Discard output once the reader is gone so later command errors still surface.
+pub struct Quiet<W> {
+    inner: W,
+    gone: bool,
+}
+
+pub fn stdout() -> Quiet<io::StdoutLock<'static>> {
+    Quiet {
+        inner: io::stdout().lock(),
+        gone: false,
+    }
+}
+
+impl<W: Write> Write for Quiet<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if !self.gone {
+            match self.inner.write(buf) {
+                Err(e) if e.kind() == io::ErrorKind::BrokenPipe => self.gone = true,
+                result => return result,
+            }
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if !self.gone {
+            match self.inner.flush() {
+                Err(e) if e.kind() == io::ErrorKind::BrokenPipe => self.gone = true,
+                result => return result,
+            }
+        }
+        Ok(())
+    }
+}
 
 /// What a person can decide now. The engine is asked, instead of repeating its rules here.
 fn possible(run: &Run) -> Vec<&'static str> {
@@ -281,55 +319,64 @@ pub fn status_json(store: &Store, home: &Path, run: &Run) -> Result<Value, Failu
     Ok(status)
 }
 
-pub fn status(store: &Store, home: &Path, run: &Run) -> Result<(), Failure> {
+pub fn status(out: &mut dyn Write, store: &Store, home: &Path, run: &Run) -> Result<(), Failure> {
     let facts = facts(store, home, run)?;
     let (state, reason) = state(run, home, facts.busy);
-    println!("Run {}: {state}", run.id());
+    writeln!(out, "Run {}: {state}", run.id())?;
     if !reason.is_empty() {
-        println!("  Reason:    {reason}");
+        writeln!(out, "  Reason:    {reason}")?;
     }
-    println!("  Target:    {} at {}", facts.target, run.process().base);
+    writeln!(
+        out,
+        "  Target:    {} at {}",
+        facts.target,
+        run.process().base
+    )?;
     if let Some(candidate) = run.candidate() {
-        println!("  Candidate: {}", candidate.commit);
+        writeln!(out, "  Candidate: {}", candidate.commit)?;
         if let (_, Some(repository), _) = store.open_run(run.id())? {
             let clone = clone_directory(home, &repository);
-            println!(
+            writeln!(
+                out,
                 "  Changes:   git --git-dir='{}' diff {} {}",
                 clone.display(),
                 run.process().base,
                 candidate.commit
-            );
+            )?;
         }
     }
     if let Some(approval) = approval(run, other_rules(facts.history.last())) {
-        println!("  Approval:  {}", explain_approval(approval));
+        writeln!(out, "  Approval:  {}", explain_approval(approval))?;
     }
     for evidence in run.evidence() {
         if let StageResult::Merge(result) = &evidence.result {
-            println!("  Merge:     {result:?}");
+            writeln!(out, "  Merge:     {result:?}")?;
         }
     }
     if let Some(output) = last_merge(store, &facts.history)
         && let Some(merge) = output.merge
     {
         match merge.checkout {
-            Checkout::None => println!("  Checkout:  the target is not checked out"),
-            Checkout::Updated => println!("  Checkout:  updated"),
-            Checkout::Undone => println!(
+            Checkout::None => writeln!(out, "  Checkout:  the target is not checked out")?,
+            Checkout::Updated => writeln!(out, "  Checkout:  updated")?,
+            Checkout::Undone => writeln!(
+                out,
                 "  Checkout:  left alone. Somebody has moved the target since, and it does not contain the merge any more"
-            ),
+            )?,
             Checkout::Pending(reason) => {
-                println!("  Checkout:  NOT UPDATED: {reason}");
-                println!(
+                writeln!(out, "  Checkout:  NOT UPDATED: {reason}")?;
+                writeln!(
+                    out,
                     "             when that is resolved, and if the target is still checked out there: \
                      git read-tree -m -u {} {}",
                     merge.old, merge.new
-                );
+                )?;
             }
         }
     }
     if let (Some(work), Some(outside)) = (run.under_way(), facts.outside) {
-        println!(
+        writeln!(
+            out,
             "  Under way: attempt {} ({}), {outside:?}{}",
             work.attempt,
             work.stage.name(),
@@ -338,24 +385,25 @@ pub fn status(store: &Store, home: &Path, run: &Run) -> Result<(), Failure> {
             } else {
                 ", and no process works on the run"
             }
-        );
+        )?;
     }
     if let Some(rules) = other_rules(facts.history.last()) {
-        println!(
+        writeln!(
+            out,
             "  Decided by rules {rules}, but this program has rules {}. It can only be inspected.",
             processfile::engine::RULES
-        );
+        )?;
         return Ok(());
     }
     if let Err(problem) = &facts.grants {
-        println!("  Delegates: none can approve, because of {problem}");
+        writeln!(out, "  Delegates: none can approve, because of {problem}")?;
     }
     let grants = facts.grants.as_deref().unwrap_or_default();
     let commands = commands(run, facts.busy, grants);
     if !commands.is_empty() {
-        println!("  Possible now:");
+        writeln!(out, "  Possible now:")?;
         for command in commands {
-            println!("    {command}");
+            writeln!(out, "    {command}")?;
         }
     }
     Ok(())
@@ -369,7 +417,13 @@ fn last_merge(store: &Store, history: &[Recorded]) -> Option<Output> {
     }
 }
 
-pub fn inspect(store: &Store, home: &Path, id: &str, as_json: bool) -> Result<(), Failure> {
+pub fn inspect(
+    out: &mut dyn Write,
+    store: &Store,
+    home: &Path,
+    id: &str,
+    as_json: bool,
+) -> Result<(), Failure> {
     let run = store.load(id)?;
     let history = store.history(id)?;
     let defects = store.defects(id)?;
@@ -402,57 +456,59 @@ pub fn inspect(store: &Store, home: &Path, id: &str, as_json: bool) -> Result<()
             "defects": defects,
             "events": events,
         });
-        println!("{output:#}");
+        writeln!(out, "{output:#}")?;
         return Ok(());
     }
-    status(store, home, &run)?;
-    println!("\nEvidence");
+    status(out, store, home, &run)?;
+    writeln!(out, "\nEvidence")?;
     for stage in Stage::ORDER {
-        println!("  {:<14} {:?}", stage.name(), run.validity(stage));
+        writeln!(out, "  {:<14} {:?}", stage.name(), run.validity(stage))?;
     }
     if !run.requests().is_empty() {
-        println!("\nRequests to repeat a stage");
+        writeln!(out, "\nRequests to repeat a stage")?;
     }
     for request in run.requests() {
-        println!(
+        writeln!(
+            out,
             "  {} {}: {:?}",
             request.number,
             request.stage.name(),
             request.cause
-        );
+        )?;
     }
     if !run.findings().is_empty() {
-        println!("\nFindings");
+        writeln!(out, "\nFindings")?;
     }
     for (id, tracked) in run.findings() {
-        show_finding(*id, tracked);
+        show_finding(out, *id, tracked)?;
     }
     if !run.decisions().is_empty() {
-        println!("\nProvisional decisions");
+        writeln!(out, "\nProvisional decisions")?;
     }
     for decision in run.decisions() {
-        show_provisional(&run, decision);
+        show_provisional(out, &run, decision)?;
     }
     if !defects.is_empty() {
-        println!("\nDefects found after the merge");
+        writeln!(out, "\nDefects found after the merge")?;
     }
     for defect in &defects {
         let severity = match defect.severity {
             Some(severity) => format!("{severity:?}"),
             None => "severity unspecified".into(),
         };
-        println!(
+        writeln!(
+            out,
             "  {} {} [{severity}]: {}",
             defect.number, defect.recorded_at, defect.message
-        );
-        println!("    merged by run {id} as {}", defect.merge_commit);
+        )?;
+        writeln!(out, "    merged by run {id} as {}", defect.merge_commit)?;
     }
     if let Ok(cleaned) = fs::read(executor::run_directory(home, id).join("cleaned.json")) {
-        println!("\nWorkspaces");
-        println!("  removed after the run");
+        writeln!(out, "\nWorkspaces")?;
+        writeln!(out, "  removed after the run")?;
         let kept: BTreeMap<String, String> = serde_json::from_slice(&cleaned)?;
         for (name, commit) in kept {
-            println!("  {name} is kept in commit {commit}");
+            writeln!(out, "  {name} is kept in commit {commit}")?;
         }
     }
     let (_, repository, _) = store.open_run(id)?;
@@ -462,44 +518,54 @@ pub fn inspect(store: &Store, home: &Path, id: &str, as_json: bool) -> Result<()
             clone_directory(home, &repository).display()
         )
     });
-    println!("\nEvents");
+    writeln!(out, "\nEvents")?;
     for recorded in &history {
-        println!(
+        writeln!(
+            out,
             "  {:>3} {} {}",
             recorded.sequence,
             recorded.recorded_at,
             describe(&recorded.entry)
-        );
+        )?;
         match artifact(recorded) {
             Some(Ok(artifact)) => {
                 if let Body::Output(output) = artifact.body {
-                    show_output(&output, &clone);
+                    show_output(out, &output, &clone)?;
                 }
             }
-            Some(Err(flaw)) => println!("        ! {flaw}"),
+            Some(Err(flaw)) => writeln!(out, "        ! {flaw}")?,
             None => {}
         }
         if let Entry::Event(Event::Finished { attempt, .. }) = &recorded.entry
             && let Some(failure) = run.failures().get(attempt)
         {
-            println!("        no usable result: {failure}");
+            writeln!(out, "        no usable result: {failure}")?;
         }
         for decision in &recorded.decisions {
-            println!("        -> {:?}: {}", decision.kind, decision.outcome);
+            writeln!(out, "        -> {:?}: {}", decision.kind, decision.outcome)?;
             if decision.kind == Kind::Refresh {
-                println!("           from {}", decision.reason["from"]);
-                println!("           changed process: {}", decision.reason["process"]);
-                println!(
+                writeln!(out, "           from {}", decision.reason["from"])?;
+                writeln!(
+                    out,
+                    "           changed process: {}",
+                    decision.reason["process"]
+                )?;
+                writeln!(
+                    out,
                     "           evidence that is stale now: {}",
                     decision.reason["stale"]
-                );
+                )?;
             }
         }
     }
     Ok(())
 }
 
-fn show_provisional(run: &Run, decision: &ProvisionalDecision) {
+fn show_provisional(
+    out: &mut dyn Write,
+    run: &Run,
+    decision: &ProvisionalDecision,
+) -> io::Result<()> {
     let judgment = &decision.judgment;
     let about = match &decision.subject {
         Subject::Finding(id) => format!("finding {}", id.0),
@@ -507,68 +573,78 @@ fn show_provisional(run: &Run, decision: &ProvisionalDecision) {
         Subject::Plan(plan) if *plan == Digest::of(&run.plan()) => "the latest plan".into(),
         Subject::Plan(_) => "a superseded plan".into(),
     };
-    println!(
+    writeln!(
+        out,
         "  About {about}: {} -> {}",
         judgment.question, judgment.selected
-    );
-    println!(
+    )?;
+    writeln!(
+        out,
         "    confidence {:?}, lasting consequences: {}",
         judgment.confidence, judgment.lasting_consequences
-    );
+    )?;
     if !judgment.alternatives.is_empty() {
-        println!("    instead of: {}", judgment.alternatives.join("; "));
+        writeln!(out, "    instead of: {}", judgment.alternatives.join("; "))?;
     }
     for (what, text) in [
         ("consequences", &judgment.consequences),
         ("correction", &judgment.correction),
     ] {
         if let Some(text) = text {
-            println!("    {what}: {text}");
+            writeln!(out, "    {what}: {text}")?;
         }
     }
     for reference in &decision.evidence {
-        println!("    evidence: {}", cite(reference));
+        writeln!(out, "    evidence: {}", cite(reference))?;
     }
+    Ok(())
 }
 
-fn show_finding(id: FindingId, tracked: &TrackedFinding) {
+fn show_finding(out: &mut dyn Write, id: FindingId, tracked: &TrackedFinding) -> io::Result<()> {
     let Finding {
         summary, behavior, ..
     } = &tracked.finding;
-    println!(
+    writeln!(
+        out,
         "  {} [{:?}] {:?}: {summary}",
         id.0,
         tracked.severity(),
         tracked.disposition
-    );
+    )?;
     if let Some(behavior) = behavior {
-        println!("      {behavior}");
+        writeln!(out, "      {behavior}")?;
     }
-    println!(
+    writeln!(
+        out,
         "      raised in {}, last seen in {}",
         tracked.raised_in, tracked.seen_in
-    );
+    )?;
     if let Some(earlier) = tracked.caused_by {
-        println!("      introduced by the fix of finding {}", earlier.0);
+        writeln!(out, "      introduced by the fix of finding {}", earlier.0)?;
     }
     for form in &tracked.restated {
-        println!("      also described as: {}", form.summary);
+        writeln!(out, "      also described as: {}", form.summary)?;
     }
     for reopening in &tracked.reopened {
         let reason: Vec<_> = reopening.reason.iter().map(cite).collect();
-        println!(
+        writeln!(
+            out,
             "      reopened on {}, was {:?}: {}",
             reopening.seen_in,
             reopening.disposition,
             reason.join(", ")
-        );
+        )?;
     }
     for reference in tracked.finding.evidence.iter().chain(&tracked.basis) {
-        println!("      evidence: {}", cite(reference));
+        writeln!(out, "      evidence: {}", cite(reference))?;
     }
     for check in &tracked.relies_on {
-        println!("      considered again if the check `{check}` ceases to pass");
+        writeln!(
+            out,
+            "      considered again if the check `{check}` ceases to pass"
+        )?;
     }
+    Ok(())
 }
 
 fn cite(reference: &Reference) -> String {
@@ -614,55 +690,64 @@ fn explain_agent(agent: &Agent) -> Vec<String> {
         .collect()
 }
 
-fn show_output(output: &Output, clone: &str) {
+fn show_output(out: &mut dyn Write, output: &Output, clone: &str) -> io::Result<()> {
     for flag in &output.flags {
-        println!("        a person has to authorize this: {flag:?}");
+        writeln!(out, "        a person has to authorize this: {flag:?}")?;
     }
     if let Some(summary) = &output.summary {
-        println!("        {summary}");
+        writeln!(out, "        {summary}")?;
     }
     for line in output.result.iter().flat_map(explain_result) {
-        println!("        {}", line.replace('\n', "\n          "));
+        writeln!(out, "        {}", line.replace('\n', "\n          "))?;
     }
     for execution in &output.executions {
-        println!(
+        writeln!(
+            out,
             "        `{}` took {} ms, exit code {:?}",
             execution.command, execution.milliseconds, execution.code
-        );
+        )?;
         match execution.ending {
             Ending::Exited => {}
-            Ending::TimedOut => println!("          stopped at the time limit"),
-            Ending::Cancelled => println!("          stopped, because the run was cancelled"),
-            Ending::Unseen => println!(
+            Ending::TimedOut => writeln!(out, "          stopped at the time limit")?,
+            Ending::Cancelled => writeln!(out, "          stopped, because the run was cancelled")?,
+            Ending::Unseen => writeln!(
+                out,
                 "          INCOMPLETE: its supervisor was killed, so nobody saw its end. The logs may lack theirs"
-            ),
+            )?,
         }
         for log in [&execution.stdout, &execution.stderr] {
-            println!("          log {}{}", log.file, explain_log(log));
+            writeln!(out, "          log {}{}", log.file, explain_log(log))?;
         }
     }
     if let Some(agent) = &output.agent {
-        explain_agent(agent)
-            .iter()
-            .for_each(|line| println!("        {line}"));
+        for line in explain_agent(agent) {
+            writeln!(out, "        {line}")?;
+        }
     }
     for what in &output.recovered {
-        println!("        recovery: {what}");
+        writeln!(out, "        recovery: {what}")?;
     }
     if let Some(resolution) = &output.resolution {
         show_resolution(
+            out,
             resolution,
             clone,
             output.candidate.as_deref().unwrap_or("HEAD"),
-        );
+        )?;
     }
     if let Some(files) = &output.files {
-        show_files(files);
+        show_files(out, files)?;
     }
     for (name, commit) in &output.kept {
         match name.ends_with("-commits") {
-            true => println!("        the implementer's own commits are kept, up to {commit}"),
-            false => println!("        what {name} left behind is kept in commit {commit}"),
+            true => writeln!(
+                out,
+                "        the implementer's own commits are kept, up to {commit}"
+            )?,
+            false => writeln!(
+                out,
+                "        what {name} left behind is kept in commit {commit}"
+            )?,
         }
     }
     let timings = &output.timings;
@@ -671,7 +756,7 @@ fn show_output(output: &Output, clone: &str) {
         ("making the candidate", timings.candidate),
     ] {
         if let Some(milliseconds) = milliseconds {
-            println!("        {what} took {milliseconds} ms");
+            writeln!(out, "        {what} took {milliseconds} ms")?;
         }
     }
     for Research {
@@ -682,23 +767,29 @@ fn show_output(output: &Output, clone: &str) {
     } in &output.notes.research
     {
         let sources: Vec<_> = sources.iter().map(|s| s.location.as_str()).collect();
-        println!(
+        writeln!(
+            out,
             "        research: {question} {conclusions} ({})",
             sources.join(", ")
-        );
+        )?;
     }
     for feedback in &output.notes.feedback {
-        println!(
+        writeln!(
+            out,
             "        feedback: {}: {}",
             feedback.category, feedback.observation
-        );
+        )?;
     }
+    Ok(())
 }
 
 /// Where the files of a candidate are not what its implementer says about them.
-fn show_files(files: &Files) {
+fn show_files(out: &mut dyn Write, files: &Files) -> io::Result<()> {
     if files.listed.is_none() {
-        println!("        the implementer does not say which files it has changed");
+        writeln!(
+            out,
+            "        the implementer does not say which files it has changed"
+        )?;
     }
     for (what, paths) in [
         (
@@ -713,12 +804,13 @@ fn show_files(files: &Files) {
         ("not included, because Git ignores it", &files.ignored),
     ] {
         for path in paths {
-            println!("        {what}: {path}");
+            writeln!(out, "        {what}: {path}")?;
         }
     }
     if files.omitted > 0 {
-        println!("        and {} more that Git ignores", files.omitted);
+        writeln!(out, "        and {} more that Git ignores", files.omitted)?;
     }
+    Ok(())
 }
 
 fn because(evidence: &[Reference]) -> String {
@@ -847,17 +939,28 @@ fn explain_result(result: &StageResult) -> Vec<String> {
     }
 }
 
-fn show_resolution(resolution: &Resolution, clone: &str, now: &str) {
+fn show_resolution(
+    out: &mut dyn Write,
+    resolution: &Resolution,
+    clone: &str,
+    now: &str,
+) -> io::Result<()> {
     let Resolution {
         candidate,
         base,
         merged,
         lost,
     } = resolution;
-    println!("        the candidate resolves a conflict between {candidate} and the base {base}");
-    println!("          what the implementer decided: git{clone} diff {merged} {now}");
+    writeln!(
+        out,
+        "        the candidate resolves a conflict between {candidate} and the base {base}"
+    )?;
+    writeln!(
+        out,
+        "          what the implementer decided: git{clone} diff {merged} {now}"
+    )?;
     if lost.is_empty() {
-        println!("          no change of either side is missing");
+        writeln!(out, "          no change of either side is missing")?;
     }
     for loss in lost {
         let side = match loss.side {
@@ -865,11 +968,13 @@ fn show_resolution(resolution: &Resolution, clone: &str, now: &str) {
             Side::Target => "the target",
         };
         let how = if loss.whole { "ALL of" } else { "PART of" };
-        println!(
+        writeln!(
+            out,
             "          {}: {how} the change of {side} is gone ({} added lines are missing, {} removed ones are back)",
             loss.path, loss.added, loss.removed
-        );
+        )?;
     }
+    Ok(())
 }
 
 fn explain_log(log: &Log) -> String {
@@ -926,5 +1031,49 @@ fn describe(entry: &Entry) -> String {
             let (delegate, person) = (&grant.delegate, &grant.granted_by);
             format!("the delegate `{delegate}` of {person} approved the merge")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use io::ErrorKind;
+
+    struct Failing {
+        error: ErrorKind,
+        calls: usize,
+    }
+
+    impl Write for Failing {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            self.calls += 1;
+            Err(self.error.into())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.calls += 1;
+            Err(self.error.into())
+        }
+    }
+
+    #[test]
+    fn only_a_broken_pipe_stops_writes_and_flushes() {
+        let failing = |error| Quiet {
+            inner: Failing { error, calls: 0 },
+            gone: false,
+        };
+        for flush_first in [false, true] {
+            let mut out = failing(ErrorKind::BrokenPipe);
+            if flush_first {
+                out.flush().unwrap();
+            }
+            out.write_all(b"first").unwrap();
+            out.write_all(b"second").unwrap();
+            out.flush().unwrap();
+            assert_eq!(out.inner.calls, 1);
+        }
+        let mut out = failing(ErrorKind::Other);
+        assert_eq!(out.write_all(b"text").unwrap_err().kind(), ErrorKind::Other);
+        assert_eq!(out.flush().unwrap_err().kind(), ErrorKind::Other);
     }
 }
