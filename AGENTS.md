@@ -43,6 +43,17 @@ Every finding has a **severity** (critical, high, medium, low) and, separately, 
 
 At once: demonstrated loss of the user's work, wrong or unauthorized merges, skipped validation, wrong evidence that is accepted, and whatever prevents ordinary operation or makes the planned experiment worthless. Rare pauses that can be resolved, optional compatibility and speed are normally deferred.
 
+### Exchanging a review
+
+The development session and the independent reviewer work through GitHub, so the owner carries nothing between them.
+
+1. **Publish.** The evidence goes to `reviews/<issue>/` on the branch `review/<issue>`: ordinary readable files, the complete patch, a `manifest.json` with run, base, candidate, tree and approval evidence, and `SHA256SUMS`. The branch has no history in common with `main` and is never merged. Make it in a separate clone, and leave the run, its workspace, the candidate and the target alone. [review/19](https://github.com/blackveilprecision/Processfile/tree/review/19/reviews/19) is an example.
+2. **Check first.** Everything is public: no private paths, machine names, accounts, credentials or session identifiers, and no raw logs that nobody has read. Never alter the patch. If it contains something private, stop and say so. Applied to the base, the published patch has to give the candidate's tree.
+3. **Ask.** Comment on the issue under the heading "Ready for independent review", with the commit of the package, a link to its README at that commit, base, candidate, tree, run, approval evidence, what was verified, limitations, questions and the decisions that a person has to make.
+4. **Answer.** Read the findings in the issue, and say there what was accepted, disputed, corrected or deferred, with evidence and commits. If the candidate changes, add a commit with the new package to the same branch, and never rewrite its history.
+
+A review is no approval. Only the owner approves a merge.
+
 ## Adding to the scope
 
 The scope of 1b is [frozen](docs/milestones/1b-scope.md). A new requirement needs an answer to each of these, in its issue:
