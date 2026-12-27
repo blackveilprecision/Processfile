@@ -409,15 +409,25 @@ impl Project {
     pub fn published(&self) {
         self.db()
             .execute_batch(
-                "DROP TABLE corrections; DROP TRIGGER defects_once; PRAGMA user_version=5;",
+                "DROP TABLE feedback; DROP TABLE corrections; DROP TRIGGER defects_once; PRAGMA user_version=5;",
             )
             .unwrap();
     }
 
     /// The published reader's version gate and run and defect queries.
     pub fn read_published(&self) {
+        self.read_earlier(5);
+    }
+
+    pub fn before_feedback(&self) {
+        self.db()
+            .execute_batch("DROP TABLE feedback; PRAGMA user_version=6;")
+            .unwrap();
+    }
+
+    pub fn read_earlier(&self, schema: i32) {
         let db = self.db();
-        for (name, expected) in [("application_id", 0x50724669), ("user_version", 5)] {
+        for (name, expected) in [("application_id", 0x50724669), ("user_version", schema)] {
             assert_eq!(
                 db.pragma_query_value(None, name, |r| r.get::<_, i32>(0))
                     .unwrap(),
@@ -437,9 +447,17 @@ impl Project {
             assert_eq!(version, 8);
             serde_json::from_str::<processfile::engine::Run>(&state).unwrap();
             let mut query=db.prepare("SELECT number, run, merge_commit, message, severity, recorded_at FROM defects WHERE run=?1 ORDER BY number").unwrap();
-            let mut rows = query.query([id]).unwrap();
+            let mut rows = query.query([&id]).unwrap();
             while let Some(row) = rows.next().unwrap() {
                 row.get::<_, String>(3).unwrap();
+            }
+            if schema == 6 {
+                let mut query = db.prepare("SELECT defect, number, after_defects, recorded_at, message, severity FROM corrections WHERE run = ?1 ORDER BY number").unwrap();
+                let mut rows = query.query([id]).unwrap();
+                while let Some(row) = rows.next().unwrap() {
+                    row.get::<_, u32>(0).unwrap();
+                    row.get::<_, String>(3).unwrap();
+                }
             }
         }
     }
@@ -470,4 +488,33 @@ impl Project {
         }
         dump
     }
+}
+
+pub fn ok(p: &Project, args: &[&str]) -> String {
+    let result = p.cli(args);
+    assert_eq!(result.code, 0, "{args:?}: {}", result.text);
+    result.text
+}
+
+pub fn next_run(p: &Project, script: &str) {
+    p.write("messages/greeting.txt", "Hello\n");
+    p.write(".processfile/mock.yaml", script);
+    p.commit("Prepare another change");
+}
+
+pub fn files(root: &Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+    let mut result = std::collections::BTreeMap::new();
+    for entry in fs::read_dir(root).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            result.extend(files(&path));
+        } else {
+            result.insert(path.clone(), fs::read(path).unwrap());
+        }
+    }
+    result
+}
+
+pub fn assumption() -> String {
+    AUTOMATIC.replace("assumptions: []","assumptions: [{ question: Which greeting?, selected: Warm, confidence: Medium, lasting_consequences: false }]")
 }

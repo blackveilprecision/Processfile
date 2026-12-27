@@ -154,6 +154,8 @@ Changes in `human_paths`, of the process definition or of shared files, warnings
 | `processfile inspect <run>` | Everything that is recorded: evidence, findings, decisions, defects and events |
 | `processfile resume <run>` | Continue a run that is paused, or whose process was killed |
 | `processfile decide <run> <action> --for <id>` | Answer what a run waits for, with `--as <delegate>` to approve or ask for a correction in the user's place |
+| `processfile decisions list [run] [--all] [--json]` | List provisional decisions of one run or all runs |
+| `processfile decisions feedback <run> <number> <kind> [--message <text>]` | Record a person's feedback on one decision |
 | `processfile defect add <run> --message <text>` | Record a defect that was found after the merge, with `--severity` low, medium, high or critical if it is known |
 | `processfile defect update <run> <number>` | Correct a defect with `--message <text>`, `--severity <level>` or both |
 | `processfile defect list [run]` | List defects of one run or all runs, optionally with `--json` |
@@ -175,9 +177,30 @@ writable:
 
 `diagnostics.jsonl` in the same directory notes which commands and options were used, never their values. For a turn of an agent that failed, it notes the kind of failure, the stage, and the CLI with its version, but not what was said. Nothing is sent anywhere.
 
-### Defects
+**Upgrading a state cannot be undone.** Feedback needs a change of the database. Once a state has been upgraded, `6282d23` and every earlier version refuse to open it. Until this is published and accepted, use the new program only with isolated states made for it and with disposable copies, never with a state that is still needed.
 
-**Upgrading a state cannot be undone.** After the upgrade, `65e41af` and earlier versions refuse to open it. Finish or stop runs of the earlier version first. Try this version on an isolated state or a disposable copy. Opening a state for writing upgrades it, including with `status`, `inspect` or `report`. The commands `validate`, `metrics`, `defect list` and a refused `defect update` leave its version alone.
+Finish or stop runs of the earlier version first. Opening a state for writing upgrades it, including with `status`, `inspect` or `report`. The commands `validate`, `metrics`, `defect list`, `decisions list` and a refused `defect update` or `decisions feedback` leave its version alone.
+
+### Provisional decisions
+
+`processfile decisions list [run]` reads one run or all runs in the state, including those still under way. A decision keeps its number, starting at 1 in the order recorded within its run. Decisions with consequences that last after reverting the code come first. Within each group the order is by confidence (unknown, low, medium, high), then newer run first, then ascending number. The consequences themselves are shown but their text is never compared.
+
+By default the list counts each omitted decision once, under the first applicable mark.
+
+- **Superseded** means the decision concerns a plan whose digest differs from the latest plan's. Decisions about findings never get this mark.
+- **Settled** means the person's feedback settles the decision.
+- **Routine** means a decision about a plan with high confidence and no lasting consequences.
+
+Use `--all` for every decision with all its marks. A count is no review. Neither marks nor missing feedback imply agreement or correctness. With `--json`, `decisions` includes every decision and its feedback, and `unreadable` lists run IDs. Listing all runs names unreadable ones on stderr and continues. Asking for an unknown or unreadable run fails.
+
+`processfile decisions feedback <run> <number> <kind> [--message <text>]` appends dated feedback from a person. Delegates cannot give it. As with other commands, the program cannot verify who uses it. Use `inspect` to see the record too.
+
+- `agree`, `disagree`, `accept-anyway` (you would have chosen differently but it stays) and `supersede` (something else replaced it) settle a decision. `defer` leaves it open or reopens it. The last of these five counts.
+- `context` and `preference` add text without changing whether the decision is settled. A preference takes effect only when a person writes it into a task or the repository's instructions.
+
+Only `agree` and `defer` may omit the message. Blank messages, unknown runs, numbers or kinds, commands from inside a stage and an exact repeat of the last kind and message for that decision are refused. Feedback changes no run, starts nothing and reaches no agent. To correct the work, start a new run.
+
+### Defects
 
 For a merged run, `defect update` appends a dated correction. Fields you omit keep their values. You can set or change severity using the levels for `add`, but cannot clear it. A blank message, an unknown run or defect, a command from a stage and a correction that changes nothing are refused. Use `inspect` to see the first record and all corrections.
 

@@ -28,7 +28,7 @@ const STATE_VERSION: u32 = 8;
 /// How long to wait for other programs that write.
 const BUSY: Duration = Duration::from_secs(10);
 /// The schema, one step per version. Steps are only ever added.
-const MIGRATIONS: [&str; 6] = [
+const MIGRATIONS: [&str; 7] = [
     include_str!("schema.sql"),
     // The Git repository that the run works for. Simulated runs have none.
     "ALTER TABLE runs ADD COLUMN repository TEXT;",
@@ -73,7 +73,60 @@ const MIGRATIONS: [&str; 6] = [
         WHEN EXISTS (SELECT 1 FROM defects
                      WHERE (run = NEW.run AND number = NEW.number) OR rowid = NEW.rowid)
         BEGIN SELECT RAISE(ABORT, 'defects never change'); END;",
+    "CREATE TABLE feedback (
+        run TEXT NOT NULL REFERENCES runs,
+        number INTEGER NOT NULL,
+        decision INTEGER NOT NULL CHECK (decision > 0),
+        kind TEXT NOT NULL CHECK (kind IN
+            ('agree','disagree','accept-anyway','supersede','defer','context','preference')),
+        message TEXT,
+        recorded_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ')),
+        PRIMARY KEY (run, number),
+        CHECK (kind IN ('agree','defer') OR message IS NOT NULL)
+    ) STRICT, WITHOUT ROWID;
+    CREATE TRIGGER feedback_keep BEFORE UPDATE ON feedback
+        BEGIN SELECT RAISE(ABORT, 'feedback never changes'); END;
+    CREATE TRIGGER feedback_stay BEFORE DELETE ON feedback
+        BEGIN SELECT RAISE(ABORT, 'feedback never changes'); END;
+    CREATE TRIGGER feedback_once BEFORE INSERT ON feedback
+        WHEN EXISTS (SELECT 1 FROM feedback WHERE run = NEW.run AND number = NEW.number)
+        BEGIN SELECT RAISE(ABORT, 'feedback never changes'); END;",
 ];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum FeedbackKind {
+    Agree,
+    Disagree,
+    AcceptAnyway,
+    Supersede,
+    Defer,
+    Context,
+    Preference,
+}
+
+impl FeedbackKind {
+    pub fn needs_message(self) -> bool {
+        !matches!(self, Self::Agree | Self::Defer)
+    }
+
+    pub fn settles(self) -> Option<bool> {
+        match self {
+            Self::Agree | Self::Disagree | Self::AcceptAnyway | Self::Supersede => Some(true),
+            Self::Defer => Some(false),
+            Self::Context | Self::Preference => None,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct Feedback {
+    pub number: u32,
+    pub decision: u32,
+    pub kind: FeedbackKind,
+    pub message: Option<String>,
+    pub recorded_at: String,
+}
 
 pub struct Store {
     db: Connection,
@@ -192,6 +245,8 @@ pub enum Error {
     RunExists(String),
     NoSuchRun(String),
     NotMerged(String),
+    NoSuchDecision(String, u32),
+    SameFeedback(String, u32),
     NoSuchDefect(String, u32),
     Unchanged(String, u32),
     NoSuchSnapshot(Digest),
@@ -243,6 +298,11 @@ impl fmt::Display for Error {
             Self::IdReused(id) => write!(f, "another event has the identifier `{id}`"),
             Self::RunExists(id) => write!(f, "run `{id}` exists already"),
             Self::NoSuchRun(id) => write!(f, "there is no run `{id}`"),
+            Self::NoSuchDecision(id, n) => write!(f, "run `{id}` has no decision {n}"),
+            Self::SameFeedback(id, n) => write!(
+                f,
+                "this is already the last feedback on decision {n} of run `{id}`; nothing recorded"
+            ),
             Self::NoSuchDefect(id, n) => write!(f, "run `{id}` has no defect {n}"),
             Self::Unchanged(id, n) => write!(
                 f,
@@ -726,6 +786,43 @@ impl Store {
         Ok(tx.commit()?)
     }
 
+    pub fn feedback(&self, run: &str) -> Result<Vec<Feedback>, Error> {
+        let tx = self.db.unchecked_transaction()?;
+        read_feedback(&tx, run)
+    }
+
+    /// Check before opening a possibly older state for writing.
+    pub fn check_feedback(
+        &self,
+        run: &str,
+        decision: u32,
+        kind: FeedbackKind,
+        message: Option<&str>,
+    ) -> Result<(), Error> {
+        let tx = self.db.unchecked_transaction()?;
+        admissible(&tx, run, decision, kind, message)
+    }
+
+    pub fn add_feedback(
+        &mut self,
+        run: &str,
+        decision: u32,
+        kind: FeedbackKind,
+        message: Option<&str>,
+    ) -> Result<(), Error> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        admissible(&tx, run, decision, kind, message)?;
+        tx.execute(
+            "INSERT INTO feedback (run, number, decision, kind, message)
+             SELECT ?1, count(*) + 1, ?2, ?3, ?4 FROM feedback WHERE run = ?1",
+            params![run, decision, serde_json::json!(kind).as_str(), message],
+        )?;
+        crate::fault::point("feedback-recorded");
+        Ok(tx.commit()?)
+    }
+
     // Artifacts
 
     pub fn artifact(&self, digest: &Digest) -> Result<Artifact, Error> {
@@ -820,6 +917,49 @@ fn merge_commit(db: &Connection, run: &str) -> Result<String, Error> {
         _ => None,
     });
     merged.ok_or_else(|| Error::NotMerged(run.into()))
+}
+
+fn read_feedback(db: &Connection, run: &str) -> Result<Vec<Feedback>, Error> {
+    let mut feedback = vec![];
+    if !db.table_exists(None, "feedback")? {
+        return Ok(feedback);
+    }
+    let mut query = db.prepare(
+        "SELECT number, decision, kind, message, recorded_at FROM feedback WHERE run = ?1 ORDER BY number",
+    )?;
+    let mut rows = query.query([run])?;
+    while let Some(row) = rows.next()? {
+        let kind = serde_json::json!(row.get::<_, String>(2)?);
+        feedback.push(Feedback {
+            number: row.get(0)?,
+            decision: row.get(1)?,
+            kind: serde_json::from_value(kind)
+                .map_err(|e| Error::Damaged(format!("kind of feedback: {e}")))?,
+            message: row.get(3)?,
+            recorded_at: row.get(4)?,
+        });
+    }
+    Ok(feedback)
+}
+
+fn admissible(
+    db: &Connection,
+    run: &str,
+    decision: u32,
+    kind: FeedbackKind,
+    message: Option<&str>,
+) -> Result<(), Error> {
+    let (state, _) = read_run(db, run)?;
+    if !(1..=state.decisions().len()).contains(&(decision as usize)) {
+        return Err(Error::NoSuchDecision(run.into(), decision));
+    }
+    let last = read_feedback(db, run)?
+        .into_iter()
+        .rfind(|entry| entry.decision == decision);
+    if last.is_some_and(|entry| entry.kind == kind && entry.message.as_deref() == message) {
+        return Err(Error::SameFeedback(run.into(), decision));
+    }
+    Ok(())
 }
 
 fn changes<'a>(
@@ -1106,20 +1246,22 @@ mod tests {
 
     #[test]
     fn published_reader_refuses_upgrade() {
-        let mut db = Connection::open_in_memory().unwrap();
-        let published = &MIGRATIONS[..5];
-        migrate(&mut db, published).unwrap();
-        migrate(&mut db, published).unwrap();
-        migrate(&mut db, &MIGRATIONS).unwrap();
-        let before = db.total_changes();
-        let error = migrate(&mut db, published).unwrap_err();
-        assert!(matches!(error, Error::Unsupported(_)));
-        assert_eq!(
-            error.to_string(),
-            "database version 6 is not supported by this program"
-        );
-        assert_eq!(version(&db), 6);
-        assert_eq!(db.total_changes(), before);
+        for version_count in [5, 6] {
+            let mut db = Connection::open_in_memory().unwrap();
+            let published = &MIGRATIONS[..version_count];
+            migrate(&mut db, published).unwrap();
+            migrate(&mut db, published).unwrap();
+            migrate(&mut db, &MIGRATIONS).unwrap();
+            let before = db.total_changes();
+            let error = migrate(&mut db, published).unwrap_err();
+            assert!(matches!(error, Error::Unsupported(_)));
+            assert_eq!(
+                error.to_string(),
+                "database version 7 is not supported by this program"
+            );
+            assert_eq!(version(&db), 7);
+            assert_eq!(db.total_changes(), before);
+        }
     }
 
     #[test]
