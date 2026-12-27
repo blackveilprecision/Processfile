@@ -114,6 +114,8 @@ struct Record {
     counters: Counters,
     findings: Vec<FindingCount>,
     defects: Vec<Defect>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    corrections: Vec<Correction>,
     approval: Option<Approval>,
     usage_total: Totals,
 }
@@ -180,6 +182,14 @@ struct FindingCount {
 #[serde(deny_unknown_fields)]
 struct Defect {
     number: u32,
+    severity: String,
+    recorded_at: Time,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Correction {
+    defect: u32,
+    after_defects: u32,
     severity: String,
     recorded_at: Time,
 }
@@ -341,20 +351,30 @@ fn record(store: &Store, id: &str) -> Result<Record, Failure> {
             .entry((severity(f.severity()), disposition(f.disposition)))
             .or_insert(0) += 1;
     }
-    let defects = store
-        .defects(id)?
-        .into_iter()
-        .map(|d| {
-            Ok(Defect {
-                number: d.number,
-                severity: d
-                    .severity
-                    .map(severity)
-                    .unwrap_or_else(|| "unspecified".into()),
-                recorded_at: d.recorded_at.try_into()?,
-            })
-        })
-        .collect::<Result<_, Failure>>()?;
+    let mut defects = vec![];
+    let mut corrections = vec![];
+    let level = |s: Option<Severity>| s.map(severity).unwrap_or_else(|| "unspecified".into());
+    for d in store.defects(id)? {
+        let mut current = d.first.map_or(d.severity, |w| w.severity);
+        defects.push(Defect {
+            number: d.number,
+            severity: level(current),
+            recorded_at: d.recorded_at.try_into()?,
+        });
+        for c in d.corrections {
+            current = c.severity.or(current);
+            corrections.push((
+                c.number,
+                Correction {
+                    defect: d.number,
+                    after_defects: c.after_defects,
+                    severity: level(current),
+                    recorded_at: c.recorded_at.try_into()?,
+                },
+            ));
+        }
+    }
+    corrections.sort_by_key(|(number, _)| *number);
     let approval = approval(&run, other_rules(Some(last))).map(|(by, counts)| Approval {
         by: match by {
             ApprovedBy::ByPerson(true) => "person",
@@ -416,6 +436,7 @@ fn record(store: &Store, id: &str) -> Result<Record, Failure> {
             })
             .collect(),
         defects,
+        corrections: corrections.into_iter().map(|(_, c)| c).collect(),
         approval,
     })
 }
@@ -461,6 +482,14 @@ const DISPOSITIONS: &[&str] = &[
 const SEVERITIES: [&str; 4] = ["low", "medium", "high", "critical"];
 
 impl Record {
+    fn severity<'a>(&'a self, d: &'a Defect) -> &'a str {
+        self.corrections
+            .iter()
+            .rev()
+            .find(|c| c.defect == d.number)
+            .map_or(&d.severity, |c| &c.severity)
+    }
+
     // Only fixed vocabulary may pass through an import to either renderer.
     fn valid(&self) -> bool {
         let why = |s: &Option<String>| s.as_deref().is_none_or(|w| REASONS.contains(&w));
@@ -485,6 +514,17 @@ impl Record {
                 .defects
                 .iter()
                 .all(|d| d.severity == "unspecified" || SEVERITIES.contains(&d.severity.as_str()))
+            && self
+                .corrections
+                .windows(2)
+                .all(|pair| pair[0].after_defects <= pair[1].after_defects)
+            && self.corrections.iter().all(|c| {
+                (c.severity == "unspecified" || SEVERITIES.contains(&c.severity.as_str()))
+                    && c.after_defects as usize <= self.defects.len()
+                    && self.defects[..c.after_defects as usize]
+                        .iter()
+                        .any(|d| d.number == c.defect)
+            })
             && self.findings.iter().all(|f| {
                 SEVERITIES.contains(&f.severity.as_str())
                     && DISPOSITIONS.contains(&f.disposition.as_str())
@@ -633,7 +673,10 @@ impl Record {
         }
         writeln!(out, "Defects: {}", self.defects.len())?;
         for d in &self.defects {
-            writeln!(out, "  {} {} {}", d.number, d.severity, d.recorded_at)?
+            writeln!(out, "  {} {} {}", d.number, self.severity(d), d.recorded_at)?;
+            for c in self.corrections.iter().filter(|c| c.defect == d.number) {
+                writeln!(out, "    corrected {} {}", c.recorded_at, c.severity)?;
+            }
         }
         writeln!(out, "Usage and estimated cost")?;
         one_run::totals(out, &all)?;

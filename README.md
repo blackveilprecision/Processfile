@@ -155,6 +155,8 @@ Changes in `human_paths`, of the process definition or of shared files, warnings
 | `processfile resume <run>` | Continue a run that is paused, or whose process was killed |
 | `processfile decide <run> <action> --for <id>` | Answer what a run waits for, with `--as <delegate>` to approve or ask for a correction in the user's place |
 | `processfile defect add <run> --message <text>` | Record a defect that was found after the merge, with `--severity` low, medium, high or critical if it is known |
+| `processfile defect update <run> <number>` | Correct a defect with `--message <text>`, `--severity <level>` or both |
+| `processfile defect list [run]` | List defects of one run or all runs, optionally with `--json` |
 
 `report` marks unfinished durations as incomplete and unreported usage as unknown. Costs are runtime estimates, not charges. It shows whether each completed plan check accepted or rejected the plan and how many objections a rejecting check raised. `report` and the text of `inspect` label each provisional decision about a plan as applying to the latest plan or a superseded one. The latest plan need not have been accepted.
 
@@ -173,6 +175,14 @@ writable:
 
 `diagnostics.jsonl` in the same directory notes which commands and options were used, never their values. For a turn of an agent that failed, it notes the kind of failure, the stage, and the CLI with its version, but not what was said. Nothing is sent anywhere.
 
+### Defects
+
+**Upgrading a state cannot be undone.** After the upgrade, `65e41af` and earlier versions refuse to open it. Finish or stop runs of the earlier version first. Try this version on an isolated state or a disposable copy. Opening a state for writing upgrades it, including with `status`, `inspect` or `report`. The commands `validate`, `metrics`, `defect list` and a refused `defect update` leave its version alone.
+
+For a merged run, `defect update` appends a dated correction. Fields you omit keep their values. You can set or change severity using the levels for `add`, but cannot clear it. A blank message, an unknown run or defect, a command from a stage and a correction that changes nothing are refused. Use `inspect` to see the first record and all corrections.
+
+`defect list` reads runs newest first, then defects in ascending number order. It shows the run, number, current severity and message, merge commit and original time, plus the count and times of any corrections. With `--json` the object contains `defects` and `unreadable` (run IDs). Corrected defects include `first` (original message and severity) and `corrections` in order, with null for unchanged fields. Listing all runs names unreadable ones on stderr and continues. Asking for an unknown or unreadable run fails.
+
 ### Measuring runs
 
 `processfile metrics <run>` shows one run. Omit the identifier to see all local runs and a summary. The command reads the state without initializing or upgrading it. SQLite may create its own WAL and shared memory files. The usual command diagnostics still apply.
@@ -184,14 +194,14 @@ processfile metrics --from here.json --from elsewhere.json --baseline earlier.js
 
 Each `--from` adds an export to the current group. With any such option only exports are read. Repeat `--baseline` to build a second group for comparison with local runs or exports. Both options require omitting the run identifier. The groups must have no run in common, even among unreadable runs.
 
-**JSON version 1.** Add `--json` to any form. The object contains `version`, `unreadable` (run IDs), `runs` (ordered by start time and ID) and `summary`. A comparison adds `baseline` with its own `summary` and `differences` (current minus baseline for each median and P90). Import reads only the current group's records and unreadable IDs and recomputes the summaries and usage totals. A different version is an error.
+**JSON versions 1 and 2.** An export uses version 2 if any exported run has corrections and version 1 otherwise. Readers that predate corrections refuse version 2. Add `--json` to any form. The object contains `version`, `unreadable` (run IDs), `runs` (ordered by start time and ID) and `summary`. A comparison adds `baseline` with its own `summary` and `differences` (current minus baseline for each median and P90). Import reads only the current group's records and unreadable IDs and recomputes the summaries and usage totals. An unknown or mismatched version is an error.
 
 Each run has the following fields. A null value means missing, open or inapplicable.
 
 - `run`, `base`, `merge_commit`, process `snapshot` digest, `rules` version and ordered `events` digests. The `state` is `running`, `paused`, `awaiting_human`, `completed` or `stopped`. Look at `cancelled` and `why` for cancellation, waits and failures. Only `merge: "merged"` counts as merged. Other values are `not_merged` and `unknown`.
 - `time` gives the first and last recorded events (`from`, `to` in UTC), elapsed milliseconds (`ms`) and whether the run `ended`. Each entry in `waits` and `pauses` has the same times and a fixed `why` category. Open intervals have null end and duration. Subtracting waits and pauses still includes time when no process worked on the run.
 - `attempts` gives number, stage, start (`from`), `ms`, `result`, objection count and agent `turn`. The engine's `counters` include corrections, reconciliations, test and pre-merge repairs, review rejections, replans, refreshes and interruptions.
-- `findings` counts each severity and disposition. Each defect in `defects` has a number, severity (possibly `unspecified`) and `recorded_at`. Approval gives `by` (`person`, `delegate` or `policy`) and whether it still `counts` (unknown under other rules).
+- `findings` counts each severity and disposition. Each defect in `defects` has a number, original severity (possibly `unspecified`) and `recorded_at`. A run with corrections also has `corrections` in recorded order. Each gives the defect number, the number of defects already recorded (`after_defects`), the resulting severity and the correction time. Measures count each defect once at its current severity. Approval gives `by` (`person`, `delegate` or `policy`) and whether it still `counts` (unknown under other rules).
 - A turn gives `model`, `cli` (`codex`, `claude-code` or `mock`), `cli_version`, `input` tokens including `cached`, `output` tokens, `estimated_cost` in millionths of a dollar and a `missing` category for absent records. For each usage field, `usage_total` gives the reported `total` (null if none) and the number of `missing` attempts.
 
 These are all the non-null words for attempts, run and interval reasons, absent turns and findings. Within a turn, `missing` is null when the agent record is available.
@@ -206,7 +216,7 @@ These are all the non-null words for attempts, run and interval reasons, absent 
 
 The export omits contents and sessions. Only a version word is kept from CLI version text. Unrecognized versions and invalid model names become `unrecognized`. So do models starting with `/`, `.` or `file:` (any case), containing `:/` or `//`, or having a `..` path segment. A relative name like `models/x` is indistinguishable from `provider/model` and is exported.
 
-A readable copy supersedes an unreadable one. For each run ID the longest event history and longest defect list win independently. Shorter lists must be prefixes. Records with equal event counts must otherwise agree, except that known approval validity fills in unknown validity. Contradictions fail the command.
+A readable copy supersedes an unreadable one. For each run ID the longest event history and longest defect history win independently. Defects and corrections form one history ordered by `after_defects`, even when times coincide. Every shorter history must be a prefix of the longest and equal lengths must agree. Only exported facts are compared. Histories differing only in message text are indistinguishable because neither text nor anything derived from it is exported. Records with equal event counts must otherwise agree, except that known approval validity fills in unknown validity. Contradictions fail the command.
 
 The summary counts readable runs, unreadable IDs, merges, remaining runs by state, cancellations and runs per snapshot and rules version. Its `measures` cover merged runs only. They include elapsed and adjusted time, attempts, repeats beyond the first per stage, rejected plans, repairs, review rejections, replans, findings and defects by severity and overall, tokens and cost. Each row gives contributing `runs`, the median (mean of the middle pair for even counts) and nearest-rank `p90` from ten values on. Usage rows include only complete totals for that field and count `missing_attempts` across all merged runs.
 
@@ -216,6 +226,7 @@ The JSON keys and measure names are listed below.
 | --- | --- |
 | `counters` | `plan_corrections`, `reconciliations`, `test_repairs`, `pre_merge_repairs`, `review_rejections`, `replans`, `refreshes`, `interruptions` |
 | `summary` | `runs`, `unreadable`, `merged`, `states`, `cancelled`, `versions`, `measures` |
+| `correction` | `defect`, `after_defects`, `severity`, `recorded_at` |
 | `measure` | `time_to_merge_ms`, `time_without_waits_and_pauses_ms`, `attempts`, `repeated_attempts`, `rejected_plans`, `repairs`, `review_rejections`, `replans`, `findings`, `defects`, `findings_low`, `defects_low`, `findings_medium`, `defects_medium`, `findings_high`, `defects_high`, `findings_critical`, `defects_critical`, `defects_unspecified`, `input_tokens`, `cached_tokens`, `output_tokens`, `estimated_cost` |
 
 ## More

@@ -28,7 +28,7 @@ const STATE_VERSION: u32 = 8;
 /// How long to wait for other programs that write.
 const BUSY: Duration = Duration::from_secs(10);
 /// The schema, one step per version. Steps are only ever added.
-const MIGRATIONS: [&str; 5] = [
+const MIGRATIONS: [&str; 6] = [
     include_str!("schema.sql"),
     // The Git repository that the run works for. Simulated runs have none.
     "ALTER TABLE runs ADD COLUMN repository TEXT;",
@@ -47,6 +47,32 @@ const MIGRATIONS: [&str; 5] = [
     CREATE TRIGGER defects_stay BEFORE DELETE ON defects BEGIN SELECT RAISE(ABORT, 'defects never change'); END;",
     // Nothing for those that were recorded without one, before or since.
     "ALTER TABLE defects ADD COLUMN severity TEXT CHECK (severity IN ('Low', 'Medium', 'High', 'Critical'));",
+    "CREATE TABLE corrections (
+        run TEXT NOT NULL,
+        number INTEGER NOT NULL,
+        defect INTEGER NOT NULL,
+        after_defects INTEGER NOT NULL,
+        message TEXT,
+        severity TEXT CHECK (severity IN ('Low', 'Medium', 'High', 'Critical')),
+        recorded_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ')),
+        PRIMARY KEY (run, number),
+        FOREIGN KEY (run, defect) REFERENCES defects,
+        CHECK (message IS NOT NULL OR severity IS NOT NULL),
+        CHECK (defect <= after_defects)
+    ) STRICT, WITHOUT ROWID;
+    CREATE TRIGGER corrections_keep BEFORE UPDATE ON corrections
+        BEGIN SELECT RAISE(ABORT, 'corrections never change'); END;
+    CREATE TRIGGER corrections_stay BEFORE DELETE ON corrections
+        BEGIN SELECT RAISE(ABORT, 'corrections never change'); END;
+    -- A replace runs no delete trigger.
+    CREATE TRIGGER corrections_once BEFORE INSERT ON corrections
+        WHEN EXISTS (SELECT 1 FROM corrections WHERE run = NEW.run AND number = NEW.number)
+        BEGIN SELECT RAISE(ABORT, 'corrections never change'); END;
+    -- The same for the first record, which has a rowid.
+    CREATE TRIGGER defects_once BEFORE INSERT ON defects
+        WHEN EXISTS (SELECT 1 FROM defects
+                     WHERE (run = NEW.run AND number = NEW.number) OR rowid = NEW.rowid)
+        BEGIN SELECT RAISE(ABORT, 'defects never change'); END;",
 ];
 
 pub struct Store {
@@ -120,6 +146,26 @@ pub struct Defect {
     /// Nothing if nobody said how severe it is. That is never guessed.
     pub severity: Option<Severity>,
     pub recorded_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first: Option<Wording>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub corrections: Vec<Correction>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Wording {
+    pub message: String,
+    pub severity: Option<Severity>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Correction {
+    pub number: u32,
+    /// Number of defects already recorded for the run when this correction was made.
+    pub after_defects: u32,
+    pub recorded_at: String,
+    pub message: Option<String>,
+    pub severity: Option<Severity>,
 }
 
 /// The state of the artifact files.
@@ -146,6 +192,8 @@ pub enum Error {
     RunExists(String),
     NoSuchRun(String),
     NotMerged(String),
+    NoSuchDefect(String, u32),
+    Unchanged(String, u32),
     NoSuchSnapshot(Digest),
     /// The process does not follow from its snapshot.
     OtherProcess,
@@ -195,6 +243,11 @@ impl fmt::Display for Error {
             Self::IdReused(id) => write!(f, "another event has the identifier `{id}`"),
             Self::RunExists(id) => write!(f, "run `{id}` exists already"),
             Self::NoSuchRun(id) => write!(f, "there is no run `{id}`"),
+            Self::NoSuchDefect(id, n) => write!(f, "run `{id}` has no defect {n}"),
+            Self::Unchanged(id, n) => write!(
+                f,
+                "defect {n} of run `{id}` has these values already; there is nothing to change"
+            ),
             Self::NotMerged(id) => write!(f, "run `{id}` has not merged anything"),
             Self::NoSuchSnapshot(id) => write!(f, "there is no snapshot {}", id.as_str()),
             Self::OtherProcess => write!(f, "the process does not follow from its snapshot"),
@@ -623,12 +676,7 @@ impl Store {
         message: &str,
         severity: Option<Severity>,
     ) -> Result<Defect, Error> {
-        let (state, _) = read_run(&self.db, run)?;
-        let merged = state.evidence().iter().find_map(|e| match &e.result {
-            StageResult::Merge(MergeResult::Merged(commit)) => Some(commit),
-            _ => None,
-        });
-        let merged = merged.ok_or_else(|| Error::NotMerged(run.into()))?;
+        let merged = merge_commit(&self.db, run)?;
         let number = self.db.query_row(
             "INSERT INTO defects (run, number, merge_commit, message, severity)
              SELECT ?1, count(*) + 1, ?2, ?3, ?4 FROM defects WHERE run = ?1 RETURNING number",
@@ -640,24 +688,42 @@ impl Store {
     }
 
     pub fn defects(&self, run: &str) -> Result<Vec<Defect>, Error> {
-        let mut query = self.db.prepare(
-            "SELECT number, run, merge_commit, message, severity, recorded_at FROM defects
-             WHERE run = ?1 ORDER BY number",
+        let tx = self.db.unchecked_transaction()?;
+        read_defects(&tx, run)
+    }
+
+    /// Check before opening a possibly older state for writing.
+    pub fn check_correction(
+        &self,
+        run: &str,
+        number: u32,
+        message: Option<&str>,
+        severity: Option<Severity>,
+    ) -> Result<(), Error> {
+        let tx = self.db.unchecked_transaction()?;
+        changes(&tx, run, number, message, severity)?;
+        Ok(())
+    }
+
+    pub fn correct_defect(
+        &mut self,
+        run: &str,
+        number: u32,
+        message: Option<&str>,
+        severity: Option<Severity>,
+    ) -> Result<(), Error> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (message, severity) = changes(&tx, run, number, message, severity)?;
+        tx.execute(
+            "INSERT INTO corrections (run, number, defect, after_defects, message, severity)
+            SELECT ?1, count(*) + 1, ?2, (SELECT count(*) FROM defects WHERE run = ?1), ?3, ?4
+            FROM corrections WHERE run = ?1",
+            params![run, number, message, serde_json::json!(severity).as_str()],
         )?;
-        let (mut rows, mut defects) = (query.query([run])?, Vec::new());
-        while let Some(row) = rows.next()? {
-            let severity = serde_json::json!(row.get::<_, Option<String>>(4)?);
-            defects.push(Defect {
-                number: row.get(0)?,
-                run: row.get(1)?,
-                merge_commit: row.get(2)?,
-                message: row.get(3)?,
-                severity: serde_json::from_value(severity)
-                    .map_err(|e| Error::Damaged(format!("severity of a defect: {e}")))?,
-                recorded_at: row.get(5)?,
-            });
-        }
-        Ok(defects)
+        crate::fault::point("correction-recorded");
+        Ok(tx.commit()?)
     }
 
     // Artifacts
@@ -745,6 +811,91 @@ fn json<T: Serialize>(value: &T) -> String {
 
 fn parse<T: DeserializeOwned>(what: &str, text: &str) -> Result<T, Error> {
     serde_json::from_str(text).map_err(|e| Error::Damaged(format!("{what}: {e}")))
+}
+
+fn merge_commit(db: &Connection, run: &str) -> Result<String, Error> {
+    let (state, _) = read_run(db, run)?;
+    let merged = state.evidence().iter().find_map(|e| match &e.result {
+        StageResult::Merge(MergeResult::Merged(commit)) => Some(commit.clone()),
+        _ => None,
+    });
+    merged.ok_or_else(|| Error::NotMerged(run.into()))
+}
+
+fn changes<'a>(
+    db: &Connection,
+    run: &str,
+    number: u32,
+    message: Option<&'a str>,
+    severity: Option<Severity>,
+) -> Result<(Option<&'a str>, Option<Severity>), Error> {
+    merge_commit(db, run)?;
+    let d = read_defects(db, run)?
+        .into_iter()
+        .find(|d| d.number == number)
+        .ok_or_else(|| Error::NoSuchDefect(run.into(), number))?;
+    let message = message.filter(|m| *m != d.message);
+    let severity = severity.filter(|s| Some(*s) != d.severity);
+    if message.is_none() && severity.is_none() {
+        return Err(Error::Unchanged(run.into(), number));
+    }
+    Ok((message, severity))
+}
+
+fn read_defects(db: &Connection, run: &str) -> Result<Vec<Defect>, Error> {
+    let mut query = db.prepare(
+        "SELECT number, run, merge_commit, message, severity, recorded_at FROM defects
+             WHERE run = ?1 ORDER BY number",
+    )?;
+    let (mut rows, mut defects) = (query.query([run])?, Vec::new());
+    while let Some(row) = rows.next()? {
+        let severity = serde_json::json!(row.get::<_, Option<String>>(4)?);
+        defects.push(Defect {
+            number: row.get(0)?,
+            first: None,
+            corrections: vec![],
+            run: row.get(1)?,
+            merge_commit: row.get(2)?,
+            message: row.get(3)?,
+            severity: serde_json::from_value(severity)
+                .map_err(|e| Error::Damaged(format!("severity of a defect: {e}")))?,
+            recorded_at: row.get(5)?,
+        });
+    }
+
+    if !db.table_exists(None, "corrections")? {
+        return Ok(defects);
+    }
+    let mut query = db.prepare(
+        "SELECT defect, number, after_defects, recorded_at, message, severity
+        FROM corrections WHERE run = ?1 ORDER BY number",
+    )?;
+    let mut rows = query.query([run])?;
+    while let Some(row) = rows.next()? {
+        let n: u32 = row.get(0)?;
+        let d = defects
+            .get_mut(n.saturating_sub(1) as usize)
+            .filter(|d| d.number == n)
+            .ok_or_else(|| Error::Damaged(format!("correction of missing defect {n}")))?;
+        let c = Correction {
+            number: row.get(1)?,
+            after_defects: row.get(2)?,
+            recorded_at: row.get(3)?,
+            message: row.get(4)?,
+            severity: serde_json::from_value(serde_json::json!(row.get::<_, Option<String>>(5)?))
+                .map_err(|e| Error::Damaged(format!("severity of a correction: {e}")))?,
+        };
+        d.first.get_or_insert_with(|| Wording {
+            message: d.message.clone(),
+            severity: d.severity,
+        });
+        if let Some(message) = &c.message {
+            d.message.clone_from(message)
+        }
+        d.severity = c.severity.or(d.severity);
+        d.corrections.push(c);
+    }
+    Ok(defects)
 }
 
 fn read_run(db: &Connection, run: &str) -> Result<(Run, u32), Error> {
@@ -923,7 +1074,14 @@ fn migrate(db: &mut Connection, migrations: &[&str]) -> Result<(), Error> {
     }
     tx.pragma_update(None, "application_id", APPLICATION)?;
     tx.pragma_update(None, "user_version", migrations.len() as i32)?;
-    Ok(tx.commit()?)
+    if done > 0 {
+        crate::fault::point("upgrade-made")
+    }
+    tx.commit()?;
+    if done > 0 {
+        crate::fault::point("upgrade-committed")
+    }
+    Ok(())
 }
 
 /// Tasks, prompts and results can be confidential.
@@ -944,6 +1102,24 @@ mod tests {
     fn version(db: &Connection) -> i32 {
         db.pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap()
+    }
+
+    #[test]
+    fn published_reader_refuses_upgrade() {
+        let mut db = Connection::open_in_memory().unwrap();
+        let published = &MIGRATIONS[..5];
+        migrate(&mut db, published).unwrap();
+        migrate(&mut db, published).unwrap();
+        migrate(&mut db, &MIGRATIONS).unwrap();
+        let before = db.total_changes();
+        let error = migrate(&mut db, published).unwrap_err();
+        assert!(matches!(error, Error::Unsupported(_)));
+        assert_eq!(
+            error.to_string(),
+            "database version 6 is not supported by this program"
+        );
+        assert_eq!(version(&db), 6);
+        assert_eq!(db.total_changes(), before);
     }
 
     #[test]

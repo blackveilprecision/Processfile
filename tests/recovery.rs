@@ -1535,3 +1535,40 @@ fn run_that_is_killed_at_any_point_ends_like_one_that_is_not() {
     let points = points.into_inner();
     assert!(points > 60, "{points}");
 }
+
+#[test]
+fn upgrade_and_correction_commit_separately() {
+    let p = Project::new(AUTOMATIC);
+    let id = p.run(0);
+    assert_eq!(p.cli(&["defect", "add", &id, "--message", "first"]).code, 0);
+    p.published();
+    let before = p.dump();
+    let update = [
+        "defect",
+        "update",
+        &id,
+        "1",
+        "--message",
+        "second",
+        "--severity",
+        "high",
+    ];
+    p.crash(&update, "upgrade-made");
+    assert_eq!(p.dump(), before);
+    p.read_published();
+    p.crash(&update, "upgrade-committed");
+    let upgraded = p.dump();
+    assert_eq!(
+        upgraded["user_version"][0][0],
+        rusqlite::types::Value::Integer(6)
+    );
+    assert!(upgraded["corrections"].is_empty());
+    assert_eq!(upgraded["defects"], before["defects"]);
+    p.crash(&update, "correction-recorded");
+    assert_eq!(p.dump(), upgraded);
+    assert_eq!(p.cli(&update).code, 0);
+    assert_eq!(p.dump()["corrections"].len(), 1);
+    let d = &p.inspect(&id)["defects"][0];
+    assert_eq!(d["message"], "second");
+    assert_eq!(d["severity"], "High");
+}

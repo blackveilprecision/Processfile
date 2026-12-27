@@ -26,13 +26,28 @@ struct Import {
     _baseline: Option<IgnoredAny>,
 }
 
+fn version_of(runs: &[Record]) -> u32 {
+    if runs.iter().any(|r| !r.corrections.is_empty()) {
+        2
+    } else {
+        1
+    }
+}
+
 fn load(path: &Path) -> Result<Import, Failure> {
     let bytes = fs::read(path)?;
     let header: Header = serde_json::from_slice(&bytes)?;
-    if header.version != 1 {
+    if !matches!(header.version, 1 | 2) {
         return Err(format!("unsupported metrics version {}", header.version).into());
     }
     let mut data: Import = serde_json::from_slice(&bytes)?;
+    if data.version != version_of(&data.runs) {
+        return Err(format!(
+            "metrics version {} does not match the records",
+            data.version
+        )
+        .into());
+    }
     for r in &mut data.runs {
         if !r.valid() {
             return Err(format!("invalid record for run {}", r.run).into());
@@ -47,7 +62,6 @@ pub(super) fn read(paths: &[PathBuf]) -> Result<Group, Trouble> {
     let mut copies: BTreeMap<Id, Vec<(&Path, Record)>> = BTreeMap::new();
     for path in paths {
         let data = load(path).map_err(|e| Trouble::Invalid(format!("{}: {e}", path.display())))?;
-        debug_assert_eq!(data.version, 1);
         group.unreadable.extend(data.unreadable);
         for r in data.runs {
             copies.entry(r.run.clone()).or_default().push((path, r))
@@ -76,13 +90,34 @@ fn agree(a: &mut Option<bool>, b: Option<bool>) -> bool {
     b.is_none() || *a == b
 }
 
+#[derive(PartialEq)]
+enum Change {
+    Defect(Defect),
+    Correction(Correction),
+}
+
+// A correction belongs between the defects already present and the next one added.
+fn history(r: &mut Record) -> Vec<Change> {
+    let mut changes = vec![];
+    let mut corrections = r.corrections.drain(..).peekable();
+    for (i, d) in r.defects.drain(..).enumerate() {
+        while let Some(c) = corrections.next_if(|c| c.after_defects as usize <= i) {
+            changes.push(Change::Correction(c));
+        }
+        changes.push(Change::Defect(d));
+    }
+    changes.extend(corrections.map(Change::Correction));
+    changes
+}
+
 fn combine(mut copies: Vec<(&Path, Record)>) -> Result<Record, Trouble> {
     copies.sort_by_key(|(_, r)| r.events.len());
     let mut copies = copies.into_iter();
     let (mut source, mut best) = copies.next().expect("one or more exports per run");
     let mut defect_source = source;
-    let mut defects = std::mem::take(&mut best.defects);
+    let mut defects = history(&mut best);
     for (path, mut r) in copies {
+        let other = history(&mut r);
         let conflict = |other: &Path| {
             Trouble::Invalid(format!(
                 "exports {} and {} disagree about run {}. Export again from the state containing the run or leave out one of these files.",
@@ -91,8 +126,8 @@ fn combine(mut copies: Vec<(&Path, Record)>) -> Result<Record, Trouble> {
                 r.run
             ))
         };
-        let longer = r.defects.len() > defects.len();
-        if !extend(&mut defects, std::mem::take(&mut r.defects)) {
+        let longer = other.len() > defects.len();
+        if !extend(&mut defects, other) {
             return Err(conflict(defect_source));
         }
         if longer {
@@ -121,7 +156,12 @@ fn combine(mut copies: Vec<(&Path, Record)>) -> Result<Record, Trouble> {
         source = path;
         best = r;
     }
-    best.defects = defects;
+    for change in defects {
+        match change {
+            Change::Defect(d) => best.defects.push(d),
+            Change::Correction(c) => best.corrections.push(c),
+        }
+    }
     Ok(best)
 }
 
@@ -232,7 +272,7 @@ fn measures(merged: &[&Record]) -> Vec<Measure> {
             Some(
                 r.defects
                     .iter()
-                    .filter(|d| s.is_empty() || d.severity == s)
+                    .filter(|d| s.is_empty() || r.severity(d) == s)
                     .count() as f64,
             )
         });
@@ -330,7 +370,7 @@ impl Group {
                 baseline: Option<Value>,
             }
             let export = Export {
-                version: 1,
+                version: version_of(&self.runs),
                 group: self,
                 summary: &summary,
                 baseline: other
@@ -495,6 +535,13 @@ mod tests {
             refreshes: 0,
             interruptions: 0,
         };
+        let correction = Correction {
+            defect: 1,
+            after_defects: 1,
+            severity: "low".into(),
+            recorded_at: Time("2026-01-01T00:00:00.000Z".into()),
+        };
+        assert_eq!(names("correction"), keys(json!(correction)));
         assert_eq!(names("counters"), keys(json!(counters)));
         assert_eq!(names("summary"), keys(json!(Group::default().summary())));
         assert_eq!(
