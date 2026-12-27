@@ -1,0 +1,23 @@
+{"record": "point", "run": "a1", "candidate": "abcdef1", "revision": 1, "what": "candidate", "event": "ready", "at": "2026-01-01T10:30:00.000Z", "actor": "agent"}
+{"record": "point", "run": "a1", "candidate": "abcdef1", "revision": 1, "what": "review", "event": "requested", "at": "2026-01-01T10:30:00.000Z", "actor": "engine"}
+{"record": "point", "run": "a1", "candidate": "abcdef1", "revision": 1, "what": "review", "event": "started", "at": "2026-01-01T10:32:00.000Z", "actor": "agent"}
+{"record": "point", "run": "a1", "candidate": "abcdef1", "revision": 1, "what": "review", "event": "finished", "at": "2026-01-01T10:50:00.000Z", "actor": "agent"}
+{"record": "point", "run": "a1", "candidate": "abcdef1", "revision": 1, "what": "check", "event": "started", "at": "2026-01-01T10:30:00.000Z", "actor": "check"}
+{"record": "point", "run": "a1", "candidate": "abcdef1", "revision": 1, "what": "check", "event": "finished", "at": "2026-01-01T10:40:00.000Z", "actor": "check"}
+{"record": "point", "run": "a1", "candidate": "abcdef1", "revision": 1, "what": "decision", "event": "requested", "at": "2026-01-01T10:50:00.000Z", "actor": "engine"}
+{"record": "point", "run": "a1", "candidate": "abcdef1", "revision": 1, "what": "decision", "event": "received", "at": "2026-01-01T11:20:00.000Z", "actor": "person"}
+{"record": "point", "run": "a1", "candidate": "abcdef1", "revision": 1, "what": "decision", "event": "recorded", "at": "2026-01-01T11:30:00.000Z", "actor": "engine"}
+{"record": "point", "run": "a1", "candidate": "abcdef1", "revision": 1, "what": "decision", "event": "resumed", "at": "2026-01-01T11:35:00.000Z", "actor": "engine"}
+{"record": "interval", "run": "a1", "from": "2026-01-01T10:00:00.000Z", "to": "2026-01-01T10:10:00.000Z", "actor": "agent", "class": "active"}
+{"record": "interval", "run": "a1", "from": "2026-01-01T10:10:00.000Z", "to": "2026-01-01T10:30:00.000Z", "actor": "agent", "class": "active"}
+{"record": "interval", "run": "a1", "from": "2026-01-01T11:35:00.000Z", "to": "2026-01-01T11:40:00.000Z", "actor": "agent", "class": "active"}
+{"record": "interval", "run": "a1", "from": "2026-01-01T10:30:00.000Z", "to": "2026-01-01T10:32:00.000Z", "actor": "engine", "class": "contention", "basis": "full"}
+{"record": "interval", "run": "a1", "from": "2026-01-01T10:50:00.000Z", "to": "2026-01-01T11:20:00.000Z", "actor": "engine", "class": "hold", "basis": "required_decision"}
+{"record": "interval", "run": "a1", "from": "2026-01-01T11:20:00.000Z", "to": "2026-01-01T11:30:00.000Z", "actor": "engine", "class": "avoidable", "basis": "handoff"}
+{"record": "run", "run": "a1", "eligibility": "routine", "complexity": "low", "risk": "low", "capacity": 1, "quality": "accepted", "skipped_checks": 0, "interventions_complete": true}
+{"record": "intervention", "run": "a1", "at": "2026-01-01T11:20:00.000Z", "kind": "required_gate"}
+{"record": "interval", "run": "c3", "from": "2026-01-02T09:01:00.000Z", "to": "2026-01-02T09:10:00.000Z", "actor": "agent", "class": "active"}
+{"record": "interval", "run": "c3", "from": "2026-01-02T09:10:00.000Z", "to": "2026-01-02T09:30:00.000Z", "actor": "agent", "class": "active"}
+{"record": "interval", "run": "c3", "from": "2026-01-02T09:30:00.000Z", "to": "2026-01-02T09:40:00.000Z", "actor": "agent", "class": "active"}
+{"record": "interval", "run": "c3", "from": "2026-01-02T09:40:00.000Z", "to": "2026-01-02T09:45:00.000Z", "actor": "agent", "class": "active"}
+{"record": "interval", "run": "c3", "from": "2026-01-02T09:48:00.000Z", "to": "2026-01-02T09:50:00.000Z", "actor": "agent", "class": "active"}

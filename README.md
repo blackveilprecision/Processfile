@@ -226,6 +226,8 @@ For a merged run, `defect update` appends a dated correction. Fields you omit ke
 
 ### Measuring runs
 
+Use [offline handoff measurement](docs/measuring-handoffs.md) to combine a metrics export with private observations of activity, queueing and decisions.
+
 `processfile metrics <run>` shows one run. Omit the identifier to see all local runs and a summary. The command reads the state without initializing or upgrading it. SQLite may create its own WAL and shared memory files. The usual command diagnostics still apply.
 
 ```sh
