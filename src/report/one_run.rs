@@ -15,15 +15,9 @@ pub fn one_run(out: &mut dyn Write, store: &Store, home: &Path, id: &str) -> Res
     if !reason.is_empty() {
         writeln!(out, "  Reason: {reason}")?;
     }
-    if let Some(commit) = run.evidence().iter().find_map(|e| match &e.result {
-        StageResult::Merge(MergeResult::Merged(commit)) => Some(commit),
-        _ => None,
-    }) {
+    if let Some(commit) = merged(&run) {
         writeln!(out, "  Merged as: {commit}")?;
-    } else if let Some(work) = run
-        .unclear_merge()
-        .or_else(|| run.under_way().filter(|w| w.stage == Stage::Merge))
-    {
+    } else if let Some(work) = unknown(&run) {
         writeln!(
             out,
             "  Merge: unknown; it is not yet established whether attempt {} merged",
@@ -70,7 +64,17 @@ pub fn one_run(out: &mut dyn Write, store: &Store, home: &Path, id: &str) -> Res
     Ok(())
 }
 
-fn duration(ms: i64) -> String {
+pub(super) fn merged(run: &Run) -> Option<&String> {
+    run.evidence().iter().find_map(|e| match &e.result {
+        StageResult::Merge(MergeResult::Merged(commit)) => Some(commit),
+        _ => None,
+    })
+}
+pub(super) fn unknown(run: &Run) -> Option<&processfile::engine::Work> {
+    run.unclear_merge()
+        .or_else(|| run.under_way().filter(|w| w.stage == Stage::Merge))
+}
+pub(super) fn duration(ms: i64) -> String {
     let sign = if ms < 0 { "-" } else { "" };
     let ms = ms.unsigned_abs();
     let minutes = ms / 60000;
@@ -82,16 +86,21 @@ fn duration(ms: i64) -> String {
     format!("{sign}{prefix}{}.{:03}s", ms / 1000 % 60, ms % 1000)
 }
 
-struct Attempt<'a> {
-    number: u32,
-    stage: Stage,
-    start: &'a Timed,
-    elapsed: Option<i64>,
-    artifact: Option<&'a Digest>,
-    outcome: String,
+pub(super) struct Attempt<'a> {
+    pub(super) number: u32,
+    pub(super) stage: Stage,
+    pub(super) start: &'a Timed,
+    pub(super) elapsed: Option<i64>,
+    pub(super) artifact: Option<&'a Digest>,
+    pub(super) outcome: String,
+    pub(super) result: &'static str,
+    pub(super) objections: Option<usize>,
 }
 
-fn attempts<'a>(history: &'a [Timed], failures: &BTreeMap<u32, String>) -> Vec<Attempt<'a>> {
+pub(super) fn attempts<'a>(
+    history: &'a [Timed],
+    failures: &BTreeMap<u32, String>,
+) -> Vec<Attempt<'a>> {
     let mut attempts = Vec::new();
     let mut process = None;
     for timed @ (event, time) in history {
@@ -104,13 +113,16 @@ fn attempts<'a>(history: &'a [Timed], failures: &BTreeMap<u32, String>) -> Vec<A
                 start: timed,
                 elapsed: None,
                 artifact: None,
+                result: "under_way",
+                objections: None,
                 outcome: "under way, incomplete".into(),
             }),
             Entry::Event(Event::Finished { attempt, end, .. }) => {
                 if let Some(a) = attempts.last_mut().filter(|a| a.number == *attempt) {
                     a.elapsed = Some(time - a.start.1);
                     a.artifact = event.artifact.as_ref();
-                    a.outcome = outcome(a.stage, end, process.unwrap(), failures.get(attempt));
+                    (a.outcome, a.result, a.objections) =
+                        outcome(a.stage, end, process.unwrap(), failures.get(attempt));
                 }
             }
             Entry::Event(Event::MergeChecked { attempt, found }) => {
@@ -119,13 +131,17 @@ fn attempts<'a>(history: &'a [Timed], failures: &BTreeMap<u32, String>) -> Vec<A
                         .outcome
                         .strip_prefix("outcome unknown: ")
                         .unwrap_or(&a.outcome);
-                    a.outcome = match found {
+                    (a.outcome, a.result) = match found {
                         MergeFound::Unknown => continue,
-                        MergeFound::Merged(_) => "succeeded".into(),
-                        MergeFound::NotMerged => format!("did not succeed: not merged ({reason})"),
-                        MergeFound::TargetMoved => {
-                            format!("did not succeed: target moved ({reason})")
-                        }
+                        MergeFound::Merged(_) => ("succeeded".into(), "succeeded"),
+                        MergeFound::NotMerged => (
+                            format!("did not succeed: not merged ({reason})"),
+                            "not_merged",
+                        ),
+                        MergeFound::TargetMoved => (
+                            format!("did not succeed: target moved ({reason})"),
+                            "target_moved",
+                        ),
                     };
                 }
             }
@@ -135,20 +151,25 @@ fn attempts<'a>(history: &'a [Timed], failures: &BTreeMap<u32, String>) -> Vec<A
     attempts
 }
 
-fn outcome(stage: Stage, end: &End, process: &Process, failure: Option<&String>) -> String {
+fn outcome(
+    stage: Stage,
+    end: &End,
+    process: &Process,
+    failure: Option<&String>,
+) -> (String, &'static str, Option<usize>) {
     // A completed result can still have been rejected by the engine.
     if let (End::Completed(_), Some(failure)) = (end, failure) {
-        return format!("did not succeed: {failure}");
+        return (format!("did not succeed: {failure}"), "refused", None);
     }
     let mut reason = executor::summary(end);
-    match end {
+    let result = match end {
         End::Completed(StageResult::Merge(MergeResult::Unknown))
         | End::Interrupted
         | End::Incomplete(_)
         | End::UsageLimited { .. }
             if stage == Stage::Merge =>
         {
-            return format!("outcome unknown: {reason}");
+            return (format!("outcome unknown: {reason}"), "unknown", None);
         }
         End::Completed(StageResult::Test(results) | StageResult::PreMerge(results)) => {
             let mut passed = true;
@@ -161,23 +182,34 @@ fn outcome(stage: Stage, end: &End, process: &Process, failure: Option<&String>)
                 }
             }
             if passed {
-                return "succeeded".into();
+                return ("succeeded".into(), "succeeded", None);
             }
+            "checks_not_passed"
         }
         End::Completed(StageResult::Merge(MergeResult::TargetMoved)) => {
-            reason = "target moved".into()
+            reason = "target moved".into();
+            "target_moved"
         }
         End::Completed(StageResult::CheckPlan(objections)) => {
-            return match objections.len() {
+            let text = match objections.len() {
                 0 => "succeeded, accepted the plan".into(),
                 1 => "succeeded, rejected the plan with 1 objection".into(),
                 n => format!("succeeded, rejected the plan with {n} objections"),
             };
+            return (
+                text,
+                if objections.is_empty() {
+                    "succeeded"
+                } else {
+                    "rejected_plan"
+                },
+                Some(objections.len()),
+            );
         }
-        End::Completed(_) => return "succeeded".into(),
-        _ => {}
-    }
-    format!("did not succeed: {reason}")
+        End::Completed(_) => return ("succeeded".into(), "succeeded", None),
+        _ => executor::failure(end).unwrap(),
+    };
+    (format!("did not succeed: {reason}"), result, None)
 }
 
 fn show_stages(out: &mut dyn Write, attempts: &[Attempt]) -> io::Result<()> {
@@ -208,40 +240,64 @@ fn show_stages(out: &mut dyn Write, attempts: &[Attempt]) -> io::Result<()> {
     Ok(())
 }
 
-fn intervals(out: &mut dyn Write, history: &[Timed], key: &str, title: &str) -> io::Result<()> {
-    writeln!(out, "\n{title}")?;
+pub(super) struct Interval<'a> {
+    pub(super) from: &'a str,
+    pub(super) to: Option<&'a str>,
+    pub(super) ms: Option<i64>,
+    pub(super) outcome: &'a Value,
+}
+
+pub(super) fn spans<'a>(history: &'a [Timed], key: &str) -> Vec<Interval<'a>> {
+    let mut spans = Vec::new();
     let mut open = None;
-    let mut any = false;
-    let mut total = 0;
     for (event, time) in history {
         for decision in event.decisions.iter().filter(|d| d.kind == Kind::Status) {
-            if let Some((from, start, reason)) = open.take() {
-                total += time - start;
-                writeln!(
-                    out,
-                    "  from {from} to {}, {}: {reason}",
-                    event.recorded_at,
-                    duration(time - start)
-                )?;
+            if let Some((from, start, outcome)) = open.take() {
+                spans.push(Interval {
+                    from,
+                    to: Some(&event.recorded_at),
+                    ms: Some(time - start),
+                    outcome,
+                });
             }
             if decision.outcome.get(key).is_some() {
-                let reason = serde_json::from_value(decision.outcome.clone())
-                    .map(|status| why(&status))
-                    .unwrap_or_else(|_| decision.outcome.to_string());
-                open = Some((&event.recorded_at, *time, reason));
-                any = true;
+                open = Some((event.recorded_at.as_str(), *time, &decision.outcome));
             }
         }
     }
-    if !any {
+    if let Some((from, _, outcome)) = open {
+        spans.push(Interval {
+            from,
+            to: None,
+            ms: None,
+            outcome,
+        });
+    }
+    spans
+}
+
+fn intervals(out: &mut dyn Write, history: &[Timed], key: &str, title: &str) -> io::Result<()> {
+    writeln!(out, "\n{title}")?;
+    let spans = spans(history, key);
+    if spans.is_empty() {
         writeln!(out, "  none")?;
         return Ok(());
     }
-    if let Some((from, _, reason)) = &open {
-        writeln!(out, "  from {from}, not ended (incomplete): {reason}")?;
+    let mut total = 0;
+    for span in &spans {
+        let from = span.from;
+        let reason = serde_json::from_value(span.outcome.clone())
+            .map(|status| why(&status))
+            .unwrap_or_else(|_| span.outcome.to_string());
+        if let (Some(to), Some(ms)) = (span.to, span.ms) {
+            total += ms;
+            writeln!(out, "  from {from} to {to}, {}: {reason}", duration(ms))?;
+        } else {
+            writeln!(out, "  from {from}, not ended (incomplete): {reason}")?;
+        }
     }
     if key == "AwaitingHuman" {
-        if open.is_some() {
+        if spans.last().unwrap().to.is_none() {
             writeln!(
                 out,
                 "  Total: incomplete ({} in ended waits)",
@@ -343,10 +399,10 @@ fn decisions(out: &mut dyn Write, history: &[Timed], run: &Run) -> io::Result<()
     Ok(())
 }
 
-struct Contribution {
-    stage: Stage,
-    usage: Usage,
-    missing: String,
+pub(super) struct Contribution {
+    pub(super) stage: Stage,
+    pub(super) usage: Usage,
+    pub(super) missing: String,
 }
 
 fn usage(out: &mut dyn Write, store: &Store, attempts: &[Attempt]) -> io::Result<()> {
@@ -356,29 +412,41 @@ fn usage(out: &mut dyn Write, store: &Store, attempts: &[Attempt]) -> io::Result
     )?;
     let mut all = Vec::new();
     for a in attempts {
-        if matches!(
-            a.stage,
-            Stage::Test | Stage::PreMerge | Stage::Merge | Stage::Verdict | Stage::Approve
-        ) {
+        let Some((agent, reason)) = turn(store, a) else {
             continue;
-        }
-        let (usage, reason) = match a.artifact {
-            None if a.elapsed.is_none() => (None, "under way"),
-            None => (None, "nothing recorded"),
-            Some(digest) => match store.artifact(digest).map(|artifact| artifact.body) {
-                Ok(Body::Output(output)) => match output.agent {
-                    Some(agent) => (Some(agent.usage), "not reported"),
-                    None => (None, "nothing recorded"),
-                },
-                _ => (None, "record unreadable"),
-            },
         };
+        let usage = agent.map(|(agent, _)| agent.usage);
         all.push(Contribution {
             stage: a.stage,
             usage: usage.unwrap_or_default(),
             missing: format!("attempt {} ({}, {reason})", a.number, a.stage.name()),
         });
     }
+    totals(out, &all)
+}
+
+pub(super) fn turn(store: &Store, a: &Attempt) -> Option<(Option<(Agent, Digest)>, &'static str)> {
+    if matches!(
+        a.stage,
+        Stage::Test | Stage::PreMerge | Stage::Merge | Stage::Verdict | Stage::Approve
+    ) {
+        return None;
+    }
+    let (usage, reason) = match a.artifact {
+        None if a.elapsed.is_none() => (None, "under way"),
+        None => (None, "nothing recorded"),
+        Some(digest) => match store.artifact(digest).map(|artifact| artifact.body) {
+            Ok(Body::Output(output)) => match output.agent {
+                Some(agent) => (Some((agent, output.snapshot)), "not reported"),
+                None => (None, "nothing recorded"),
+            },
+            _ => (None, "record unreadable"),
+        },
+    };
+    Some((usage, reason))
+}
+
+pub(super) fn totals(out: &mut dyn Write, all: &[Contribution]) -> io::Result<()> {
     for stage in Stage::ORDER {
         let group: Vec<_> = all.iter().filter(|c| c.stage == stage).collect();
         if !group.is_empty() {
@@ -389,7 +457,11 @@ fn usage(out: &mut dyn Write, store: &Store, attempts: &[Attempt]) -> io::Result
     Ok(())
 }
 
-fn show_usage(out: &mut dyn Write, label: &str, group: &[&Contribution]) -> io::Result<()> {
+pub(super) fn show_usage(
+    out: &mut dyn Write,
+    label: &str,
+    group: &[&Contribution],
+) -> io::Result<()> {
     let sum = |field: fn(&Usage) -> Option<u64>, cost: bool| {
         let mut missing = Vec::new();
         let mut total = 0u128;

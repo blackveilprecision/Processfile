@@ -65,6 +65,19 @@ enum Command {
     },
     /// Show what a run achieved, and what it took
     Report { run: String },
+    /// Measure runs and compare groups of exports
+    Metrics {
+        #[arg(conflicts_with_all=["from","baseline"])]
+        run: Option<String>,
+        /// Read an export instead of local runs (repeatable)
+        #[arg(long, value_name = "FILE")]
+        from: Vec<PathBuf>,
+        /// Compare against this export (repeatable)
+        #[arg(long, value_name = "FILE")]
+        baseline: Vec<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Continue a run that is paused, or that no process works on
     Resume {
         run: String,
@@ -248,6 +261,12 @@ fn execute(command: Command) -> Result<u8, Trouble> {
             out.flush()?;
             Ok(0)
         }
+        Command::Metrics {
+            run,
+            from,
+            baseline,
+            json,
+        } => report::metrics::execute(run.as_deref(), &from, &baseline, json),
         Command::Report { run } => {
             let home = home()?;
             let store = Store::open(&home)?;

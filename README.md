@@ -141,6 +141,7 @@ A delegate can do nothing else, and cannot approve everything: changes in `human
 | `processfile run --input <file>` | Start a run, and work on it until it completes, pauses or needs a person |
 | `processfile status [run]` | Where runs stand, why, and what is possible now |
 | `processfile report <run>` | What one run achieved and took, including time, waiting, attempts, findings, decisions and usage. It only reads. |
+| `processfile metrics [run]` | [Measure runs](#measuring-runs), combine exports and compare with a baseline |
 | `processfile inspect <run>` | Everything that is recorded: evidence, findings, decisions, defects and events |
 | `processfile resume <run>` | Continue a run that is paused, or whose process was killed |
 | `processfile decide <run> <action> --for <id>` | Answer what a run waits for, with `--as <delegate>` to approve in the user's place |
@@ -162,6 +163,33 @@ writable:
 ```
 
 `diagnostics.jsonl` in the same directory notes which commands and options were used, never their values. For a turn of an agent that failed, it notes the kind of failure, the stage, and the CLI with its version, but not what was said. Nothing is sent anywhere.
+
+### Measuring runs
+
+`processfile metrics <run>` shows one run. Omit the identifier to see all local runs and a summary. The command reads the state without initializing or upgrading it. SQLite may create its own WAL and shared memory files. The usual command diagnostics still apply.
+
+```sh
+processfile metrics --json > here.json
+processfile metrics --from here.json --from elsewhere.json --baseline earlier.json
+```
+
+Each `--from` adds an export to the current group. With any such option only exports are read. Repeat `--baseline` to build a second group for comparison with local runs or exports. Both options require omitting the run identifier. The groups must have no run in common, even among unreadable runs.
+
+**JSON version 1.** Add `--json` to any form. The object contains `version`, `unreadable` (run IDs), `runs` (ordered by start time and ID) and `summary`. A comparison adds `baseline` with its own `summary` and `differences` (current minus baseline for each median and P90). Import reads only the current group's records and unreadable IDs and recomputes the summaries and usage totals. A different version is an error.
+
+Each run has the following fields. A null value means missing, open or inapplicable.
+
+- `run`, `base`, `merge_commit`, process `snapshot` digest, `rules` version and ordered `events` digests. The `state` is `running`, `paused`, `awaiting_human`, `completed` or `stopped`. Look at `cancelled` and `why` for cancellation, waits and failures such as `retries_exhausted`. Only `merge: "merged"` counts as merged. Other values are `not_merged` and `unknown`.
+- `time` gives the first and last recorded events (`from`, `to` in UTC), elapsed milliseconds (`ms`) and whether the run `ended`. Each entry in `waits` and `pauses` has the same times and a fixed `why` category. Open intervals have null end and duration. Subtracting waits and pauses still includes time when no process worked on the run.
+- `attempts` gives number, stage, start (`from`), `ms`, `result` such as `under_way`, `succeeded` or `rejected_plan`, objection count and agent `turn`. The engine's `counters` include corrections, reconciliations, test and pre-merge repairs, review rejections, replans, refreshes and interruptions.
+- `findings` counts each severity and disposition. Each defect in `defects` has a number, severity (possibly `unspecified`) and `recorded_at`. Approval gives `by` (`person`, `delegate` or `policy`) and whether it still `counts` (unknown under other rules).
+- A turn gives `model`, `cli` (`codex`, `claude-code` or `mock`), `cli_version`, `input` tokens including `cached`, `output` tokens, `estimated_cost` in millionths of a dollar and a `missing` category for absent records. For each usage field, `usage_total` gives the reported `total` (null if none) and the number of `missing` attempts.
+
+The export omits contents and sessions. Only a version word is kept from CLI version text. Unrecognized versions and invalid model names become `unrecognized`. So do models starting with `/`, `.` or `file:` (any case), containing `:/` or `//`, or having a `..` path segment. A relative name like `models/x` is indistinguishable from `provider/model` and is exported.
+
+A readable copy supersedes an unreadable one. For each run ID the longest event history and longest defect list win independently. Shorter lists must be prefixes. Records with equal event counts must otherwise agree, except that known approval validity fills in unknown validity. Contradictions fail the command.
+
+The summary counts readable runs, unreadable IDs, merges, remaining runs by state, cancellations and runs per snapshot and rules version. Its `measures` cover merged runs only. They include elapsed and adjusted time, attempts, repeats beyond the first per stage, rejected plans, repairs, review rejections, replans, findings and defects by severity and overall, tokens and cost. Each row gives contributing `runs`, the median (mean of the middle pair for even counts) and nearest-rank `p90` from ten values on. Usage rows include only complete totals for that field and count `missing_attempts` across all merged runs.
 
 ## More
 

@@ -500,6 +500,12 @@ fn parse(text: &str) -> Result<Config, Problem> {
     })
 }
 
+// It becomes an argument of a command, and must not be taken for an option.
+pub fn is_model_name(model: &str) -> bool {
+    let allowed = |b: u8| b.is_ascii_alphanumeric() || b"-_.:/[]@".contains(&b);
+    (1..=100).contains(&model.len()) && model.bytes().all(allowed) && !model.starts_with('-')
+}
+
 impl Config {
     /// What is wrong apart from the files that the definition names.
     fn problems(&self) -> Vec<Problem> {
@@ -515,14 +521,11 @@ impl Config {
                 let message = "is needed for the type `mock`, and only there";
                 problem(format!("runtimes.{name}.script"), message.into());
             }
-            // It becomes an argument of a command, and must not be taken for an option.
-            let is_model = |model: &String| {
-                let allowed = |b: u8| b.is_ascii_alphanumeric() || b"-_.:/[]@".contains(&b);
-                (1..=100).contains(&model.len())
-                    && model.bytes().all(allowed)
-                    && !model.starts_with('-')
-            };
-            if runtime.model.as_ref().is_some_and(|model| !is_model(model)) {
+            if runtime
+                .model
+                .as_ref()
+                .is_some_and(|model| !is_model_name(model))
+            {
                 problem(
                     format!("runtimes.{name}.model"),
                     "is not the name of a model".into(),
