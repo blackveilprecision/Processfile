@@ -159,7 +159,12 @@ fn combining_snapshots_and_comparing_disjoint_groups() {
             _ => bad["runs"][0]["time"][field] = json!(-9),
         }
         p.write("bad", &bad.to_string());
-        metrics(&p, &["--from", "merged", "--from", "bad"], 2);
+        let error = metrics(&p, &["--from", "merged", "--from", "bad"], 2);
+        if matches!(field, "events" | "ms") {
+            for part in [&id[..], "merged", "bad", "leave out"] {
+                assert!(error.contains(part), "{error}");
+            }
+        }
     }
     assert!(metrics(&p, &["--from", "merged", "--baseline", "wait"], 2).contains(&id));
     let mut base = merged.clone();
@@ -175,13 +180,55 @@ fn combining_snapshots_and_comparing_disjoint_groups() {
     );
     let text = metrics(&p, &args, 0);
     assert!(
-        text.contains("+10")
+        text.contains("+0.010s")
             && text.contains("Baseline: 1 runs")
             && text.matches("Snapshot").count() == 2
     );
     p.write("comparison", &comparison.to_string());
     assert_eq!(export(&p, &["--from", "comparison"]), merged);
     assert!(!p.home().exists());
+}
+
+#[test]
+fn merged_times_exclude_both_waits_and_pauses_and_empty_findings_are_positive_zero() {
+    let p = Project::new(AUTOMATIC);
+    p.run(0);
+    let mut data = export(&p, &[]);
+    let r = &mut data["runs"][0];
+    r["findings"] = json!([]);
+    r["time"]["ms"] = json!(90000);
+    r["waits"] =
+        json!([{"from":r["time"]["from"],"to":r["time"]["to"],"ms":20000,"why":"approval"}]);
+    r["pauses"] =
+        json!([{"from":r["time"]["from"],"to":r["time"]["to"],"ms":5000,"why":"blocked"}]);
+    for a in r["attempts"].as_array_mut().unwrap() {
+        if !a["turn"].is_null() {
+            a["turn"]["estimated_cost"] = json!(0);
+        }
+    }
+    r["attempts"][0]["turn"]["estimated_cost"] = json!(1250000);
+    p.write("../timed", &data.to_string());
+    let args = ["--from", "../timed"];
+    let summary = &export(&p, &args)["summary"];
+    let median = |name| {
+        summary["measures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["measure"] == name)
+            .unwrap()["median"]
+            .as_f64()
+            .unwrap()
+    };
+    assert_eq!(median("time_to_merge_ms"), 90000.);
+    assert_eq!(median("time_without_waits_and_pauses_ms"), 65000.);
+    assert_eq!(median("estimated_cost"), 1250000.);
+    assert_eq!(median("findings").to_bits(), 0.0_f64.to_bits());
+    let text = metrics(&p, &args, 0);
+    let summary = text.split_once("Current:").unwrap().1;
+    assert!(!summary.contains("-0"));
+    assert!(summary.contains("1m 30.000s") && summary.contains("1m 5.000s"));
+    assert!(summary.contains("$1.2500"));
 }
 
 #[test]

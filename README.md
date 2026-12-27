@@ -179,11 +179,21 @@ Each `--from` adds an export to the current group. With any such option only exp
 
 Each run has the following fields. A null value means missing, open or inapplicable.
 
-- `run`, `base`, `merge_commit`, process `snapshot` digest, `rules` version and ordered `events` digests. The `state` is `running`, `paused`, `awaiting_human`, `completed` or `stopped`. Look at `cancelled` and `why` for cancellation, waits and failures such as `retries_exhausted`. Only `merge: "merged"` counts as merged. Other values are `not_merged` and `unknown`.
+- `run`, `base`, `merge_commit`, process `snapshot` digest, `rules` version and ordered `events` digests. The `state` is `running`, `paused`, `awaiting_human`, `completed` or `stopped`. Look at `cancelled` and `why` for cancellation, waits and failures. Only `merge: "merged"` counts as merged. Other values are `not_merged` and `unknown`.
 - `time` gives the first and last recorded events (`from`, `to` in UTC), elapsed milliseconds (`ms`) and whether the run `ended`. Each entry in `waits` and `pauses` has the same times and a fixed `why` category. Open intervals have null end and duration. Subtracting waits and pauses still includes time when no process worked on the run.
-- `attempts` gives number, stage, start (`from`), `ms`, `result` such as `under_way`, `succeeded` or `rejected_plan`, objection count and agent `turn`. The engine's `counters` include corrections, reconciliations, test and pre-merge repairs, review rejections, replans, refreshes and interruptions.
+- `attempts` gives number, stage, start (`from`), `ms`, `result`, objection count and agent `turn`. The engine's `counters` include corrections, reconciliations, test and pre-merge repairs, review rejections, replans, refreshes and interruptions.
 - `findings` counts each severity and disposition. Each defect in `defects` has a number, severity (possibly `unspecified`) and `recorded_at`. Approval gives `by` (`person`, `delegate` or `policy`) and whether it still `counts` (unknown under other rules).
 - A turn gives `model`, `cli` (`codex`, `claude-code` or `mock`), `cli_version`, `input` tokens including `cached`, `output` tokens, `estimated_cost` in millionths of a dollar and a `missing` category for absent records. For each usage field, `usage_total` gives the reported `total` (null if none) and the number of `missing` attempts.
+
+These are all the non-null words for attempts, run and interval reasons, absent turns and findings. Within a turn, `missing` is null when the agent record is available.
+
+| Field | Values |
+| --- | --- |
+| `result` | `under_way`, `succeeded`, `rejected_plan`, `refused`, `checks_not_passed`, `target_moved`, `not_merged`, `unknown`, `incomplete`, `interrupted`, `not_started`, `usage_limited`, `blocked` |
+| `why` | `blocked`, `usage_limited`, `retries_exhausted`, `approval`, `missing_information`, `plan_deadlock`, `limit`, `unknown_merge` |
+| `missing` | `under_way`, `nothing_recorded`, `record_unreadable` |
+| `severity` | `low`, `medium`, `high`, `critical` |
+| `disposition` | `open`, `disputed`, `blocking`, `blocking_replan`, `rejected`, `pre_existing`, `nonblocking`, `allowed`, `minor`, `fixed` |
 
 The export omits contents and sessions. Only a version word is kept from CLI version text. Unrecognized versions and invalid model names become `unrecognized`. So do models starting with `/`, `.` or `file:` (any case), containing `:/` or `//`, or having a `..` path segment. A relative name like `models/x` is indistinguishable from `provider/model` and is exported.
 

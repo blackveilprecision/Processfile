@@ -420,26 +420,50 @@ fn record(store: &Store, id: &str) -> Result<Record, Failure> {
     })
 }
 
+const RESULTS: &[&str] = &[
+    "under_way",
+    "succeeded",
+    "rejected_plan",
+    "refused",
+    "checks_not_passed",
+    "target_moved",
+    "not_merged",
+    "unknown",
+    "incomplete",
+    "interrupted",
+    "not_started",
+    "usage_limited",
+    "blocked",
+];
+const REASONS: &[&str] = &[
+    "blocked",
+    "usage_limited",
+    "retries_exhausted",
+    "approval",
+    "missing_information",
+    "plan_deadlock",
+    "limit",
+    "unknown_merge",
+];
+const MISSING: &[&str] = &["under_way", "nothing_recorded", "record_unreadable"];
+const DISPOSITIONS: &[&str] = &[
+    "open",
+    "disputed",
+    "blocking",
+    "blocking_replan",
+    "rejected",
+    "pre_existing",
+    "nonblocking",
+    "allowed",
+    "minor",
+    "fixed",
+];
 const SEVERITIES: [&str; 4] = ["low", "medium", "high", "critical"];
 
 impl Record {
     // Only fixed vocabulary may pass through an import to either renderer.
     fn valid(&self) -> bool {
-        let why = |s: &Option<String>| {
-            matches!(
-                s.as_deref(),
-                None | Some(
-                    "blocked"
-                        | "usage_limited"
-                        | "retries_exhausted"
-                        | "approval"
-                        | "missing_information"
-                        | "plan_deadlock"
-                        | "limit"
-                        | "unknown_merge"
-                )
-            )
-        };
+        let why = |s: &Option<String>| s.as_deref().is_none_or(|w| REASONS.contains(&w));
         !self.events.is_empty()
             && matches!(
                 self.state.as_str(),
@@ -463,42 +487,13 @@ impl Record {
                 .all(|d| d.severity == "unspecified" || SEVERITIES.contains(&d.severity.as_str()))
             && self.findings.iter().all(|f| {
                 SEVERITIES.contains(&f.severity.as_str())
-                    && matches!(
-                        f.disposition.as_str(),
-                        "open"
-                            | "disputed"
-                            | "blocking"
-                            | "blocking_replan"
-                            | "rejected"
-                            | "pre_existing"
-                            | "nonblocking"
-                            | "allowed"
-                            | "minor"
-                            | "fixed"
-                    )
+                    && DISPOSITIONS.contains(&f.disposition.as_str())
             })
             && self.attempts.iter().all(|a| {
-                matches!(
-                    a.result.as_str(),
-                    "under_way"
-                        | "succeeded"
-                        | "rejected_plan"
-                        | "refused"
-                        | "checks_not_passed"
-                        | "target_moved"
-                        | "not_merged"
-                        | "unknown"
-                        | "incomplete"
-                        | "interrupted"
-                        | "not_started"
-                        | "usage_limited"
-                        | "blocked"
-                ) && a.turn.as_ref().is_none_or(|t| {
-                    matches!(
-                        t.missing.as_deref(),
-                        None | Some("under_way" | "nothing_recorded" | "record_unreadable")
-                    )
-                })
+                RESULTS.contains(&a.result.as_str())
+                    && a.turn
+                        .as_ref()
+                        .is_none_or(|t| t.missing.as_deref().is_none_or(|w| MISSING.contains(&w)))
             })
     }
 
@@ -699,6 +694,21 @@ pub fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn readme_lists_the_export_vocabulary() {
+        let readme = include_str!("../../README.md");
+        for (field, words) in [
+            ("result", RESULTS),
+            ("why", REASONS),
+            ("missing", MISSING),
+            ("severity", &SEVERITIES[..]),
+            ("disposition", DISPOSITIONS),
+        ] {
+            let row = format!("| `{field}` | `{}` |", words.join("`, `"));
+            assert!(readme.lines().any(|line| line == row), "{row}");
+        }
+    }
+
     #[test]
     fn recorded_names_and_imports_use_the_same_grammar() {
         for s in [

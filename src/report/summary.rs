@@ -44,20 +44,18 @@ fn load(path: &Path) -> Result<Import, Failure> {
 
 pub(super) fn read(paths: &[PathBuf]) -> Result<Group, Trouble> {
     let mut group = Group::default();
-    let mut copies: BTreeMap<Id, Vec<Record>> = BTreeMap::new();
+    let mut copies: BTreeMap<Id, Vec<(&Path, Record)>> = BTreeMap::new();
     for path in paths {
         let data = load(path).map_err(|e| Trouble::Invalid(format!("{}: {e}", path.display())))?;
         debug_assert_eq!(data.version, 1);
         group.unreadable.extend(data.unreadable);
         for r in data.runs {
-            copies.entry(r.run.clone()).or_default().push(r)
+            copies.entry(r.run.clone()).or_default().push((path, r))
         }
     }
     for (id, records) in copies {
         group.unreadable.remove(&id);
-        group.runs.push(combine(records).ok_or_else(|| {
-            Trouble::Invalid(format!("exports contradict each other about run {id}"))
-        })?);
+        group.runs.push(combine(records)?);
     }
     Ok(group)
 }
@@ -78,35 +76,53 @@ fn agree(a: &mut Option<bool>, b: Option<bool>) -> bool {
     b.is_none() || *a == b
 }
 
-fn combine(mut copies: Vec<Record>) -> Option<Record> {
-    copies.sort_by_key(|r| r.events.len());
-    let mut defects = Vec::new();
-    let mut best: Option<Record> = None;
-    for mut r in copies {
+fn combine(mut copies: Vec<(&Path, Record)>) -> Result<Record, Trouble> {
+    copies.sort_by_key(|(_, r)| r.events.len());
+    let mut copies = copies.into_iter();
+    let (mut source, mut best) = copies.next().expect("one or more exports per run");
+    let mut defect_source = source;
+    let mut defects = std::mem::take(&mut best.defects);
+    for (path, mut r) in copies {
+        let conflict = |other: &Path| {
+            Trouble::Invalid(format!(
+                "exports {} and {} disagree about run {}. Export again from the state containing the run or leave out one of these files.",
+                other.display(),
+                path.display(),
+                r.run
+            ))
+        };
+        let longer = r.defects.len() > defects.len();
         if !extend(&mut defects, std::mem::take(&mut r.defects)) {
-            return None;
+            return Err(conflict(defect_source));
         }
-        if let Some(old) = &mut best {
-            if !r.events.starts_with(&old.events) {
-                return None;
+        if longer {
+            defect_source = path;
+        }
+        if !r.events.starts_with(&best.events) {
+            return Err(conflict(source));
+        }
+        if best.events.len() == r.events.len() {
+            // Keep the source that supplied a known approval decision.
+            let mut keep_source = false;
+            if let (Some(a), Some(b)) = (&mut best.approval, &mut r.approval) {
+                keep_source = a.counts.is_some();
+                if !agree(&mut a.counts, b.counts) {
+                    return Err(conflict(source));
+                }
+                b.counts = a.counts;
             }
-            if old.events.len() == r.events.len() {
-                if let (Some(a), Some(b)) = (&mut old.approval, &mut r.approval) {
-                    if !agree(&mut a.counts, b.counts) {
-                        return None;
-                    }
-                    b.counts = a.counts;
-                }
-                if *old != r {
-                    return None;
-                }
+            if best != r {
+                return Err(conflict(source));
+            }
+            if keep_source {
+                continue;
             }
         }
-        best = Some(r);
+        source = path;
+        best = r;
     }
-    let mut best = best?;
     best.defects = defects;
-    Some(best)
+    Ok(best)
 }
 
 #[derive(Serialize)]
@@ -207,8 +223,8 @@ fn measures(merged: &[&Record]) -> Vec<Measure> {
                     r.findings
                         .iter()
                         .filter(|f| s.is_empty() || f.severity == s)
-                        .map(|f| f64::from(f.count))
-                        .sum(),
+                        .map(|f| u64::from(f.count))
+                        .sum::<u64>() as f64,
                 )
             });
         }
@@ -343,6 +359,33 @@ impl Group {
     }
 }
 
+fn display_value(measure: &str, value: f64, signed: bool) -> String {
+    let sign = if value < 0. {
+        "-"
+    } else if signed {
+        "+"
+    } else {
+        ""
+    };
+    let n = value.abs();
+    let amount = match measure {
+        "time_to_merge_ms" | "time_without_waits_and_pauses_ms" => {
+            let mut time = one_run::duration(n as i64);
+            // The middle pair can average to a half millisecond.
+            if n.fract() != 0. {
+                time.insert(time.len() - 1, '5');
+            }
+            time
+        }
+        "estimated_cost" => {
+            let precision = if n % 100. == 0. { 4 } else { 7 };
+            format!("${:.*}", precision, n / 1e6)
+        }
+        _ => n.to_string(),
+    };
+    format!("{sign}{amount}")
+}
+
 impl Summary<'_> {
     fn heading(&self, out: &mut dyn Write, title: &str) -> io::Result<()> {
         writeln!(
@@ -373,10 +416,7 @@ impl Summary<'_> {
         if let Some(b) = other {
             b.heading(out, "Baseline")?
         }
-        writeln!(
-            out,
-            "Merged runs (estimated cost in millionths of a dollar)"
-        )?;
+        writeln!(out, "Merged runs")?;
         write!(out, "{:<40} {:>36}", "Measure", "Current")?;
         if other.is_some() {
             write!(out, " {:>36} {:>16}", "Baseline", "Difference")?
@@ -390,7 +430,7 @@ impl Summary<'_> {
                 }
                 let cell = |v: &Measure| {
                     let value = if p90 { v.p90 } else { v.median }
-                        .map_or("unknown".into(), |n| n.to_string());
+                        .map_or("unknown".into(), |n| display_value(&v.measure, n, false));
                     let missing = v
                         .missing_attempts
                         .map_or(String::new(), |n| format!(", {n} missing attempts"));
@@ -400,7 +440,7 @@ impl Summary<'_> {
                 write!(
                     out,
                     "{:<40} {:>36}",
-                    format!("{} {label}", m.measure),
+                    format!("{} {label}", m.measure.trim_end_matches("_ms")),
                     cell(m)
                 )?;
                 if let Some(b) = b {
@@ -410,7 +450,7 @@ impl Summary<'_> {
                         out,
                         " {:>36} {:>16}",
                         cell(b),
-                        n.map_or("unknown".into(), |x| format!("{x:+}"))
+                        n.map_or("unknown".into(), |x| display_value(&m.measure, x, true))
                     )?;
                 }
                 writeln!(out)?;
