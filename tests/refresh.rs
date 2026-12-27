@@ -347,10 +347,7 @@ fn conflict_is_resolved_by_the_implementer_of_the_new_base() {
     let command = text.split_once("what the implementer decided: ").unwrap().1;
     let command = command.lines().next().unwrap();
     let compare = || {
-        let output = std::process::Command::new("sh")
-            .args(["-c", command])
-            .output()
-            .unwrap();
+        let output = cli::command("sh").args(["-c", command]).output().unwrap();
         assert!(
             output.status.success(),
             "{}",

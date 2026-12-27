@@ -487,9 +487,11 @@ impl Workspace {
         let origin = if self.contains(last, &self.base)? {
             last.to_string()
         } else {
-            let (tree, _) = self.merge(last)?;
+            let (tree, conflicts) = self.merge(last)?;
             let message = "Both sides of a conflict, to be resolved";
             let merge = self.record(&tree, &[last, &self.base], message, None)?;
+            // Save the paths before publishing the merge or letting an implementer work on it.
+            write_whole(&self.conflict_paths(&merge), &conflicts)?;
             let kept = self.own(&format!("conflict-{}", self.base));
             self.clone.run(&["update-ref", &kept, &merge])?;
             merge
@@ -643,12 +645,17 @@ impl Workspace {
         Ok(commit)
     }
 
-    /// The merge of the base into an earlier candidate that conflicted with it, as Git leaves it. This uses `check`.
+    fn conflict_paths(&self, merge: &str) -> PathBuf {
+        self.work.with_file_name(format!("conflict-{merge}.json"))
+    }
+
+    /// Another merge after an interruption may give a different tree or even be clean.
+    /// Read both the tree and the conflicting paths of the merge the implementer found.
     fn conflict<'a>(&'a self, earlier: &'a str) -> Result<Conflict<'a>, Failure> {
-        let (_, conflicts) = self.merge(earlier)?;
-        // A newer Git may write a different tree. Use the one kept for the implementer.
         let kept = self.own(&format!("conflict-{}", self.base));
-        let merged = (self.clone.tree(&kept)?, conflicts);
+        let merge = self.clone.run(&["rev-parse", "--verify", &kept])?;
+        let paths = fs::read(self.conflict_paths(&merge))?;
+        let merged = (self.clone.tree(&merge)?, serde_json::from_slice(&paths)?);
         Conflict::of(&self.clone, merged, earlier, &self.base)
     }
 
@@ -2517,6 +2524,53 @@ mod tests {
         assert_eq!(
             place.show(&workspace.kept(1).unwrap()["1-y"], "test.sh"),
             "true"
+        );
+    }
+
+    fn conflict_before_a_clean_merge(driver: &str) -> (Place, Workspace, String) {
+        let place = Place::new(|user| write(user, "list.txt", "1\n"));
+        place.write("list.txt", "ours\n");
+        let last = place.made();
+        write(&place.user, "list.txt", "theirs\n");
+        let next = place.at(&commit(&place.user, "Theirs"));
+        next.clone
+            .run(&["config", "merge.default", driver])
+            .unwrap();
+        next.refresh(&place.user, &last, &place.base)
+            .unwrap()
+            .unwrap();
+        next.repair_work(&last, "2-work", &mut Vec::new()).unwrap();
+        next.clone
+            .run(&["config", "merge.default", "union"])
+            .unwrap();
+        assert!(next.merge(&last).unwrap().1.is_none());
+        // Resume the interrupted implementer with the files of the first merge.
+        let resumed = place.at(&next.base);
+        resumed
+            .repair_work(&last, "3-work", &mut Vec::new())
+            .unwrap();
+        (place, resumed, last)
+    }
+
+    #[test]
+    fn loss_is_reported_even_if_a_second_merge_is_clean() {
+        let (place, next, last) = conflict_before_a_clean_merge("binary");
+        let candidate = place.candidate(&next, Some(&last), None).unwrap().0.commit;
+        let resolution = next.resolution(&last, &candidate).unwrap();
+        assert_eq!(resolution.lost.len(), 1);
+        let loss = &resolution.lost[0];
+        assert_eq!(loss.side, crate::artifact::Side::Target);
+        assert_eq!(loss.path, "list.txt");
+        assert!(loss.whole);
+    }
+
+    #[test]
+    fn markers_are_found_even_if_a_second_merge_is_clean() {
+        let (place, next, last) = conflict_before_a_clean_merge("text");
+        let reason = place.candidate(&next, Some(&last), None).err().unwrap();
+        assert!(
+            reason.starts_with("conflict markers are left at list.txt:"),
+            "{reason}"
         );
     }
 
