@@ -23,7 +23,7 @@ From the code and [reports](../../README.md#measuring-runs):
 | Actors and holds | Approval type, declared names, pause and wait reasons |
 | Capacity and outcomes | No host or reservation history. Summary measures cover merged runs only |
 
-The [WD assessment](../work-distributor-assessment.md#unverified) leaves real limits and multi-machine operation unverified locally. WD 0.4.90 reportedly offers whole turn text via `GET /threads/:id?full=1` (unexercised here). That alone establishes neither durable typed results nor complete artifact return.
+The [WD assessment](../work-distributor-assessment.md#unverified) leaves real limits and multi-machine operation unverified locally. A separate [coordinator test linked in #11](https://github.com/blackveilprecision/Processfile/issues/11#issuecomment-8128530429) exercised whole-turn retrieval via `GET /threads/:id?full=1` on WD 0.4.90. That alone establishes neither durable typed results nor complete artifact return.
 
 ## Measuring
 
@@ -50,9 +50,9 @@ Count each independently accepted, verified change once for **verified changes p
 |---|---|---|---|
 | 2.1 Instrument handoffs before changing them | Accepted retrospective | S1–S2, baseline for idle time, interventions and throughput with gaps | Stop recording |
 | 2.2 Compare disposable routes | 2.1 record definitions | S3–S9, effort table and recommendation for owner decision | Discard prototype and test instance |
-| 2.3 Automatically dispatch independent reviewers and resume eligible work after decisions | 2.1 and approvals below | Repeat S1, pass S10–S11 | Disable dispatch, decide manually, retain decisions |
-| 2.4 Schedule from a durable queue across machines and gather open decisions for one later review | 2.1 and transport decision | S12–S17 and parity 1–2 | Drain to local execution or WD |
-| 2.5 Recover work and validate | 2.4 | Repeat S16 after recovery, S18–S20 and parity 3–6 | Drain as above, retain retrievable work |
+| 2.3 Automatically dispatch independent reviewers, overlap review with independent checks when safe, resume eligible work after decisions | 2.1 and architecture approval below | S1 with actual overlap, S10–S11 | Restore serial execution and manual decisions, retain recorded decisions |
+| 2.4 Schedule from a durable queue across machines and gather open decisions for one later review | 2.1 and transport decision | S12–S15, S16a, S17 and the 2.4 rows below | Drain to local execution or WD |
+| 2.5 Recover work and validate | 2.4 | S16b, S18–S20 and remaining parity evidence for 1–6 | Drain as above, retain retrievable work |
 | 2.6 Complete standalone tasks and operations | 2.4–2.5 | S21 rows 7–9 | Return disposable repository to WD |
 | 2.7 Evaluate targets, quality and parity | 2.1–2.6 | S17 comparison and full S21 | Evaluation only |
 
@@ -72,7 +72,7 @@ Use disposable work throughout. Record failures and gaps on both routes in 2.2.
 
 | ID | Setup | Required observation | Increment |
 |---|---|---|---|
-| S1 | Overlap review and checks, delay decision, resume | Show all measures and records, count overlap once, explain missing intervals. Use outside review or mock records until internal overlap is approved and safe. | 2.1, 2.3 |
+| S1 | Overlap review and checks, delay decision, resume | Show all measures and records, count overlap once, explain missing intervals. Use mock overlap for the baseline. In 2.3 verify actual concurrency and require fresh review and all required checks passing on the final candidate and base before merge (§11). | 2.1, 2.3 |
 | S2 | Unknown time spans threshold | Inconclusive with U and coverage | 2.1 |
 | S3 | Return complete, partial and text-only evidence | Only a complete, verified return qualifies | 2.2 |
 | S4 | Duplicate delivery and acknowledgment | One accepted result, no rerun | 2.2 |
@@ -87,7 +87,8 @@ Use disposable work throughout. Record failures and gaps on both routes in 2.2.
 | S13 | Repeat with justified reservation | Same outcome, release when need ends | 2.4 |
 | S14 | Lose host | Skipping an eligible idle host without policy cause is avoidable. No suitable alternative means a constraint. Missing evidence means unknown. | 2.4 |
 | S15 | Miss dispatch, overreserve, retain resource past completion | Detect each and show blocked work | 2.4 |
-| S16 | Complete, cancel, recover | Verify release after confirmed termination. Report any uncertain release as unknown. | 2.4–2.5 |
+| S16a | Complete or cancel | Verify resource release after confirmed termination. Report uncertain release as unknown. | 2.4 |
+| S16b | Repeat S16a through recovery | Same release and uncertainty checks | 2.5 |
 | S17 | One run awaits person | Another eligible run completes elsewhere. Compare throughput and interventions against baseline, record regressions and moved-base rework. | 2.4, 2.7 |
 | S18 | Apply memory pressure | Recover without duplicate effects or false pass | 2.5 |
 | S19 | Remove validation prerequisite | Report cause and futile unchanged retries, preserve required gate | 2.5 |
@@ -106,10 +107,12 @@ Apply every [parity requirement](../work-distributor-assessment.md#parity-requir
 
 | Requirement | Increment | Linux | macOS |
 |---|---|---|---|
-| 1 Queue | 2.4 | S12–S13, S15, S17, restart with priorities and wait reasons | Same, verify no starvation |
-| 2 Limits | 2.4–2.5 | S14, S18, memory kills | S14, S18, memory-heavy builds |
+| 1 Queue | 2.4 | S12–S13, S15, S17, persisted priorities, wait reasons, no starvation | Same |
+| 1 Queue recovery | 2.5 | Restart and verify queue, priorities and wait reasons survive | Same |
+| 2 Limits | 2.4 | S14, match capabilities and enforce per-machine limits | Same |
+| 2 Memory pressure | 2.5 | S18, memory-heavy builds and memory kills | S18, memory-heavy builds |
 | 3 Recovery | 2.2, 2.5 | S4–S7, worker restart, kernel ends bubblewrap processes | S4–S7, restart, sleep, detached survivors under sandbox-exec |
-| 4 Follow-ups | 2.5 | Resume session and worktree, cancel (S16) | Same, report uncertain survivors |
+| 4 Follow-ups | 2.5 | Resume session and worktree, cancel (S16b) | Same, report uncertain survivors |
 | 5 Usage | 2.5 | Hold one account, auto-resume on release | Repeat across sleep |
 | 6 Retention | 2.5 | Recover commits and dirty work after every cleanup path | Repeat including interrupted cleanup |
 | 7 Standalone | 2.6 | Agent and shell progress, history and cost | Repeat without workflow |
