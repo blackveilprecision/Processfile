@@ -27,6 +27,8 @@ The [WD assessment](../work-distributor-assessment.md#unverified) leaves real li
 
 ## Measuring
 
+Use the [offline measurement guide and synthetic baseline](../measuring-handoffs.md) for S1 and S2.
+
 Apply the [retrospective measures](https://github.com/blackveilprecision/Processfile/issues/10#issuecomment-8127654693). Timestamp candidate and revision readiness, reviewer request/start/finish, each check start/end, decision request/receipt/record and resumption. Record actor type and holds.
 
 Examine host availability first. Record work readiness, qualifying hosts, requested resources, free capacity, reservations and purpose, dispatch, actual use and release. Include follow-ups. Split waits whenever conditions change. Count overlapping reasons once per run. Overlaps, missing follow-ups or unknown alternatives can make host loss impossible to attribute to scheduling.
@@ -49,10 +51,10 @@ Count each independently accepted, verified change once for **verified changes p
 | Increment | Depends on | Exit evidence | Rollback |
 |---|---|---|---|
 | 2.1 Instrument handoffs before changing them | Accepted retrospective | S1–S2, baseline for idle time, interventions and throughput with gaps | Stop recording |
-| 2.2 Compare disposable routes | 2.1 record definitions | S3–S9, effort table and recommendation for owner decision | Discard prototype and test instance |
+| 2.2 Compare disposable routes | 2.1 record definitions | S3–S9, S22–S23, effort table and recommendation for owner decision | Discard prototype and test instance |
 | 2.3 Automatically dispatch independent reviewers, overlap review with independent checks when safe, resume eligible work after decisions | 2.1 and architecture approval below | S1 with actual overlap, S10–S11 | Restore serial execution and manual decisions, retain recorded decisions |
-| 2.4 Schedule from a durable queue across machines and gather open decisions for one later review | 2.1 and transport decision | S12–S15, S16a, S17 and the 2.4 rows below | Drain to local execution or WD |
-| 2.5 Recover work and validate | 2.4 | S16b, S18–S20 and remaining parity evidence for 1–6 | Drain as above, retain retrievable work |
+| 2.4 Schedule from a durable queue across machines and gather open decisions for one later review | 2.1 and transport decision | S12–S15, S16a, S17, S22 and the 2.4 rows below | Drain to local execution or WD |
+| 2.5 Recover work and validate | 2.4 | S16b, S18–S20, S23 and remaining parity evidence for 1–6 | Drain as above, retain retrievable work |
 | 2.6 Complete standalone tasks and operations | 2.4–2.5 | S21 rows 7–9 | Return disposable repository to WD |
 | 2.7 Evaluate targets, quality and parity | 2.1–2.6 | S17 comparison and full S21 | Evaluation only |
 
@@ -94,6 +96,10 @@ Use disposable work throughout. Record failures and gaps on both routes in 2.2.
 | S19 | Remove validation prerequisite | Report cause and futile unchanged retries, preserve required gate | 2.5 |
 | S20 | Move target during nested checks | Trace selected base through every worker check, refresh stale evidence under §11 | 2.5 |
 | S21 | Exercise full matrix | Pass every referenced requirement on both platforms | 2.6–2.7 |
+| S22 | Disk admission and cleanup. Concurrent jobs fit separately but exceed available disk together. | Queue or reroute the second job. Recheck after release, cancellation or worker loss. Classify justified waits as expected. Measure peak incremental and retained bytes by filesystem. Allow for remaining growth of concurrent jobs without counting bytes already written twice. Preserve headroom for completion records and recovery. Record free space before and after automatic cache cleanup, credit only measured reclamation and report persistent pressure. Preserve active builds, source changes, required outputs and review evidence. | 2.2, 2.4 |
+| S23 | Exhaust disk during completion | Require durable, atomic publication of results. Missing, empty, truncated or invalid records cannot indicate success. Recover or report a lost attempt without wedging the queue, duplicating work or accepting incomplete evidence. Verify unrelated eligible work continues. | 2.2, 2.5 |
+
+In 2.2 exercise S22 and S23 on both routes, the WD API and the native prototype.
 
 ## Retrying a broken setup
 
