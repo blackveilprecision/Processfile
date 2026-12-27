@@ -252,6 +252,55 @@ impl Store {
         Self::open_with(directory, false)
     }
 
+    /// Read existing runs without initialising or migrating a state directory.
+    pub fn open_read_only(directory: &Path) -> Result<Option<Self>, Error> {
+        use rusqlite::OpenFlags;
+        let path = directory.join("processfile.db");
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        let db = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        db.busy_timeout(BUSY)?;
+        if schema_version(&db, MIGRATIONS.len())? == 0 {
+            return Ok(None);
+        }
+        Ok(Some(Store {
+            db,
+            directory: directory.into(),
+            artifacts: directory.join("artifacts"),
+            flush: false,
+        }))
+    }
+
+    /// Earlier schemas lack repository. Their state versions fail load before
+    /// newer tables (defects) are needed. Keep readable runs working across migrations.
+    pub fn run_ids(&self) -> Result<Vec<String>, Error> {
+        let mut query = self.db.prepare("SELECT id FROM runs ORDER BY rowid DESC")?;
+        Ok(query
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<_, _>>()?)
+    }
+
+    /// Hash the stored values so changes to event deserialization have no effect.
+    pub fn event_digests(&self, run: &str) -> Result<Vec<Digest>, Error> {
+        let mut query=self.db.prepare("SELECT sequence,id,recorded_at,rules,snapshot,body,artifact FROM events WHERE run=?1 ORDER BY sequence")?;
+        let rows = query.query_map([run], |r| {
+            Ok(Digest::of(&(
+                r.get::<_, u32>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, u32>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, Option<String>>(6)?,
+            )))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     fn open_with(directory: &Path, flush: bool) -> Result<Self, Error> {
         let artifacts = directory.join("artifacts");
         create_private(&artifacts)?;
@@ -839,9 +888,7 @@ fn record(
     Ok(())
 }
 
-/// Brings the schema up to date in one transaction, so that it is never half updated.
-fn migrate(db: &mut Connection, migrations: &[&str]) -> Result<(), Error> {
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+fn schema_version(tx: &Connection, steps: usize) -> Result<usize, Error> {
     let number = |name| tx.pragma_query_value(None, name, |row| row.get::<_, i32>(0));
     let (application, version) = (number("application_id")?, number("user_version")?);
     let tables: u32 = tx.query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))?;
@@ -849,9 +896,16 @@ fn migrate(db: &mut Connection, migrations: &[&str]) -> Result<(), Error> {
         return Err(Error::Unsupported("this database".into()));
     }
     let done = version as usize;
-    if done > migrations.len() {
+    if done > steps {
         return Err(Error::Unsupported(format!("database version {version}")));
     }
+    Ok(done)
+}
+
+/// Brings the schema up to date in one transaction, so that it is never half updated.
+fn migrate(db: &mut Connection, migrations: &[&str]) -> Result<(), Error> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let done = schema_version(&tx, migrations.len())?;
     if done == migrations.len() {
         return Ok(());
     }

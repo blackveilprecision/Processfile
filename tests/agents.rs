@@ -414,6 +414,97 @@ fn all_roles_take_part_in_one_run_from_plan_to_merge() {
     ] {
         assert!(report.contains(expected), "{report}");
     }
+    let export = project.cli(&["metrics", &run, "--json"]).text;
+    for secret in [
+        "THE PLAN",
+        "OBJECTION",
+        "plan-1",
+        "check_plan-1",
+        "implement-1",
+    ] {
+        assert!(!export.contains(secret));
+    }
+    let data: Value = serde_json::from_str(&export).unwrap();
+    let record = &data["runs"][0];
+    let turns: Vec<_> = record["attempts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| &a["turn"])
+        .filter(|t| !t.is_null())
+        .collect();
+    assert_eq!(turns.len(), recorded.len());
+    for (t, a) in turns.iter().zip(&recorded) {
+        assert_eq!(t["model"], a["model"]);
+        let (cli, v) = if a["runtime"] == "claude" {
+            ("claude-code", "2.1.358")
+        } else {
+            ("codex", "0.179.0")
+        };
+        assert_eq!(t["cli"], cli);
+        assert_eq!(t["cli_version"], v);
+        assert!(!export.contains(a["session"].as_str().unwrap()));
+    }
+    let total = &record["usage_total"];
+    assert_eq!(total["input"]["total"], 7524);
+    assert_eq!(total["cached"]["total"], 6100);
+    assert_eq!(total["output"]["total"], 328);
+    assert_eq!(total["estimated_cost"], json!({"total":50000,"missing":3}));
+    let metrics = project.cli(&["metrics", &run]).text;
+    assert!(
+        metrics.contains(
+            report
+                .lines()
+                .find(|l| l.contains("Total: input tokens"))
+                .unwrap()
+        )
+    );
+}
+
+#[test]
+fn metrics_preserves_model_names_and_withholds_paths() {
+    for name in [
+        "provider/model@v1[x]",
+        "file:///home/MARKER/model",
+        "C:/Users/MARKER/model",
+    ] {
+        let agents = Agents::new(["codex"; 6]);
+        let p = &agents.project;
+        p.replace(
+            "Processfile.yaml",
+            "codex: { type: codex }",
+            &format!("codex: {{ type: codex, model: '{name}' }}"),
+        );
+        p.commit("Configured model");
+        agents.turn(
+            "codex",
+            "plan-1",
+            "echo 'Not logged in' >\"$here/codex.login\"",
+            Turn::Answers(plan()),
+        );
+        let run = agents.run(10);
+        assert_eq!(agents.outputs(&run)[0]["agent"]["model"], name);
+        let expected = if name.contains("MARKER") {
+            "unrecognized"
+        } else {
+            name
+        };
+        for args in [
+            vec!["metrics", &run],
+            vec!["metrics", "--from", "../export"],
+        ] {
+            let text = p.cli(&args).text;
+            assert!(
+                text.contains(expected) && !text.contains("MARKER"),
+                "{text}"
+            );
+            let export = p.cli(&[args.as_slice(), &["--json"]].concat()).text;
+            assert!(!export.contains("MARKER"));
+            let data: Value = serde_json::from_str(&export).unwrap();
+            assert_eq!(data["runs"][0]["attempts"][0]["turn"]["model"], expected);
+            p.write("../export", &export);
+        }
+    }
 }
 
 fn failed(kind: &str, reason: &str) -> Vec<Value> {

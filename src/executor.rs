@@ -1382,7 +1382,7 @@ pub fn summary(end: &End) -> String {
 }
 
 /// The kind of a failure, without anything that somebody else has written.
-fn failure(end: &End) -> Option<&'static str> {
+pub fn failure(end: &End) -> Option<&'static str> {
     match end {
         End::Completed(_) => None,
         End::Incomplete(_) => Some("incomplete"),

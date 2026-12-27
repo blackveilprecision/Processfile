@@ -2,6 +2,7 @@
 
 #![deny(clippy::print_stdout)]
 
+pub mod metrics;
 mod one_run;
 pub use one_run::one_run;
 
@@ -171,12 +172,20 @@ fn state(run: &Run, home: &Path, busy: bool) -> (&'static str, String) {
         let occupied = (!busy).then(|| executor::occupied(home, run)).flatten();
         occupied.map_or_else(String::new, |occupied| occupied.to_string())
     };
-    match run.status() {
-        Status::Running => ("running", occupied()),
-        Status::Completed => ("completed", String::new()),
-        Status::Stopped => ("stopped", occupied()),
-        Status::Paused { .. } => ("paused", why(run.status())),
-        Status::AwaitingHuman(_) => ("awaiting_human", why(run.status())),
+    let reason = match run.status() {
+        Status::Running | Status::Stopped => occupied(),
+        status => why(status),
+    };
+    (state_word(run.status()), reason)
+}
+
+fn state_word(status: &Status) -> &'static str {
+    match status {
+        Status::Running => "running",
+        Status::Completed => "completed",
+        Status::Stopped => "stopped",
+        Status::Paused { .. } => "paused",
+        Status::AwaitingHuman(_) => "awaiting_human",
     }
 }
 

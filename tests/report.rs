@@ -84,6 +84,13 @@ fn approval_ends_a_ten_minute_wait() {
     let text = report(&project, &run);
     assert!(text.contains("10m 0.000s: approval of the merge"), "{text}");
     assert!(text.contains("Total: 10m 0.000s"));
+    let metrics = project.cli(&["metrics", &run]).text;
+    assert!(metrics.contains("Total: 10m 0.000s"));
+    assert!(metrics.contains("Approval: person"));
+    assert_eq!(
+        metrics.matches(": 1.000s, succeeded").count(),
+        text.matches(": 1.000s, succeeded").count()
+    );
     assert!(text.contains("approve, in answer to: approval of the merge, because"));
     assert!(text.contains(&format!(": 10m {}.000s\n", events.len() - 2)));
     let count = events
@@ -198,6 +205,9 @@ implement:{}",
     let project = Project::new(&script);
     let run = project.run(11);
     let text = report(&project, &run);
+    let metrics = project.cli(&["metrics", &run]).text;
+    assert!(metrics.contains("Rejected plans: 2"));
+    assert!(metrics.contains("rejected_plan, 2 objections"));
     for (attempt, expected) in [
         (2, "did not succeed: incomplete: exit code 1"),
         (3, "succeeded, rejected the plan with 2 objections"),
@@ -239,7 +249,7 @@ fn gone() -> Stdio {
     Stdio::from(std::os::fd::OwnedFd::from(writer))
 }
 
-fn reports(run: &str) -> [Vec<&str>; 7] {
+fn reports(run: &str) -> [Vec<&str>; 10] {
     [
         vec!["status"],
         vec!["status", "--json"],
@@ -248,6 +258,9 @@ fn reports(run: &str) -> [Vec<&str>; 7] {
         vec!["inspect", run],
         vec!["inspect", run, "--json"],
         vec!["report", run],
+        vec!["metrics"],
+        vec!["metrics", run],
+        vec!["metrics", run, "--json"],
     ]
 }
 
