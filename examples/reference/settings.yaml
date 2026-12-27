@@ -1,0 +1,50 @@
+# Example only. Choose your own paths and grants before use. Never put credentials here.
+# The machine owner keeps settings.yaml separate from Processfile.yaml in the first
+# applicable state directory below. A copy in a repository grants nothing.
+#   $PROCESSFILE_HOME
+#   $XDG_STATE_HOME/processfile
+#   ~/.local/state/processfile
+# Both lists default to empty, including when the file is missing or empty.
+# Unknown or repeated keys are errors. See docs/architecture.md §§3, 6 and 10.
+
+# Agents and checks can already write in their workspace, temporary directories
+# and common tool caches and packages, including ~/.cache. Use writable: [] for
+# no additions. Each extra path must exist and start with / or ~/.
+# It cannot be or contain your home directory, or lie within a protected location
+# such as a checkout, engine state, ~/.ssh, known key locations, protected tool
+# settings or PATH directories. One invalid entry prevents agents and checks from starting.
+writable:
+  - ~/.local/share/example-build-tool
+
+# Use delegates: [] for no delegation. This broad grant shows both optional lists.
+# The first four fields are required.
+delegates:
+  # Use this exact name with --as. Start with an ASCII letter or digit.
+  # Subsequent characters may also include hyphens, underscores and periods.
+  - delegate: example-reviewer
+    # Name the person granting authority. No blank names, control characters
+    # or self-grants, even if the names differ only in case.
+    granted_by: Example Owner
+    # Absolute path to the main checkout or Git common directory. No ~ expansion.
+    repository: /example/project
+    # Exact target branch. Only one grant may match per delegate, ignoring name case.
+    target: main
+    # Omit for [approve]. Use [fix] for corrections alone. Empty or unknown
+    # permissions are errors. A fix needs a nonblank message, requests another
+    # implementation, approves nothing and raises no limit.
+    may: [approve, fix]
+    # Omit for no extra reasons. Choose one or both reasons below for
+    # breaking compatibility or a plan decision with lasting consequences. Empty
+    # lists, duplicates and unknown names are errors. Reasons never expand may.
+    allow_reasons: [broken_compatibility, lasting_consequences]
+
+# A delegate can act only while a reviewed candidate awaits approval and every
+# reason qualifies. Real runtimes and paths outside automatic_paths and human_paths
+# need no extra reason. No grant covers security, data loss, human_paths, files
+# in the trusted snapshot, shared files, disputed validation, provisionally allowed
+# findings or the absence of required checks.
+#
+# Nothing becomes automatic. The delegate assesses scope and evidence independently.
+# Spending, scope or architecture changes, irreversible actions and material
+# disagreements remain the owner's decisions. The engine cannot verify identities.
+# Changing or withdrawing a grant leaves recorded decisions intact.
