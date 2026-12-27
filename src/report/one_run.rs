@@ -389,6 +389,24 @@ fn decisions(out: &mut dyn Write, history: &[Timed], run: &Run) -> io::Result<()
             )?;
         }
     }
+    let mut first = true;
+    for (event, _) in history {
+        if let Entry::Event(Event::DelegatedFix { at, grant, message }) = &event.entry {
+            if first {
+                writeln!(out, "\nCorrections asked for by delegates")?;
+                first = false;
+            }
+            writeln!(
+                out,
+                "  {} `{}` for {}, on `{}`, {message:?}, in answer to: {}",
+                event.recorded_at,
+                grant.delegate,
+                grant.granted_by,
+                grant.target,
+                why(&at.status)
+            )?;
+        }
+    }
     writeln!(out, "\nProvisional decisions")?;
     if run.decisions().is_empty() {
         writeln!(out, "  none")?;

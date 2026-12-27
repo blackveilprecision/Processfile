@@ -6,7 +6,7 @@ use common::*;
 use processfile::engine::*;
 use processfile::model::*;
 use processfile::policy::ApprovalReason;
-use processfile::settings::Grant;
+use processfile::settings::{Grant, Permission};
 use std::collections::{BTreeMap, BTreeSet};
 
 fn needing_approval(commit: &str) -> StageResult {
@@ -170,6 +170,7 @@ fn delegates_approve_only_what_no_person_has_to() {
         granted_by: "Ada".into(),
         repository: "/project".into(),
         target: "main".into(),
+        may: [Permission::Approve, Permission::Fix].into(),
     };
     let mut sim = Sim::new();
     sim.returns(Implement, needing_approval("c"));
@@ -209,6 +210,21 @@ fn delegates_approve_only_what_no_person_has_to() {
             run["status"] = serde_json::to_value(status).unwrap();
             let waiting: Run = serde_json::from_value(run).unwrap();
             let mut run = waiting.clone();
+            let correction = Event::DelegatedFix {
+                at: Box::new(run.decision_point()),
+                grant: grant.clone(),
+                message: "change".into(),
+            };
+            let result = run.apply("run", correction);
+            if delegable {
+                assert_eq!(result, Ok(()));
+                assert_eq!(run.evidence(), waiting.evidence());
+                assert_eq!(run.requests().last().unwrap().stage, Implement);
+            } else {
+                assert_eq!(result, Err(Refused::OnlyByPerson));
+                assert_eq!(run, waiting);
+            }
+            let mut run = waiting.clone();
             let result = run.apply("run", delegated(run.decision_point()));
             if !delegable {
                 assert_eq!(result, Err(Refused::OnlyByPerson), "{reason:?}");
@@ -216,7 +232,7 @@ fn delegates_approve_only_what_no_person_has_to() {
                 continue;
             }
             assert_eq!(result, Ok(()), "{reason:?}");
-            let by = ApprovedBy::ByDelegate(grant.clone());
+            let by = ApprovedBy::ByDelegate(Box::new(grant.clone()));
             let approval = StageResult::Approve(Approval { by, reasons });
             assert_eq!(run.evidence().last().unwrap().result, approval);
         }
@@ -1570,4 +1586,92 @@ fn waiting_run_does_not_affect_another() {
     other.drive();
     assert_eq!(other.run.status(), &Status::Completed);
     assert_eq!(waiting.run, before);
+}
+
+#[test]
+fn delegated_corrections_require_permission_a_message_and_an_approval_wait() {
+    let grant = Grant {
+        delegate: "reviewer".into(),
+        granted_by: "Ada".into(),
+        repository: "/project".into(),
+        target: "main".into(),
+        may: [Permission::Fix].into(),
+    };
+    let mut sim = Sim::new();
+    sim.returns(Implement, needing_approval("c"));
+    sim.drive();
+    let at = sim.run.decision_point();
+    let fix = |at, message: &str| Event::DelegatedFix {
+        at: Box::new(at),
+        grant: grant.clone(),
+        message: message.into(),
+    };
+    let before = sim.run.clone();
+    assert_eq!(
+        sim.apply(Event::Delegated {
+            at: at.clone(),
+            grant: grant.clone()
+        }),
+        Err(Refused::NotPermitted)
+    );
+    let approver = Grant {
+        may: [Permission::Approve].into(),
+        ..grant.clone()
+    };
+    assert_eq!(
+        sim.apply(Event::DelegatedFix {
+            at: Box::new(at.clone()),
+            grant: approver,
+            message: "please".into()
+        }),
+        Err(Refused::NotPermitted)
+    );
+    assert_eq!(sim.apply(fix(at.clone(), " \n")), Err(Refused::NoMessage));
+    assert_eq!(sim.run, before);
+    for status in [
+        Status::Running,
+        Status::Paused {
+            stage: Implement,
+            reason: PauseReason::Blocked("wait".into()),
+        },
+        Status::AwaitingHuman(Wait::MissingInformation("why".into())),
+        Status::AwaitingHuman(Wait::PlanDeadlock(vec![])),
+        Status::AwaitingHuman(Wait::UnknownMergeOutcome),
+        Status::AwaitingHuman(Wait::Limit(Limit::StageAttempts)),
+        Status::Completed,
+        Status::Stopped,
+        at.status,
+    ] {
+        let mut value = serde_json::to_value(&before).unwrap();
+        value["cancelled"] = matches!(status, Status::AwaitingHuman(Wait::Approval(_))).into();
+        value["status"] = serde_json::to_value(status).unwrap();
+        let mut run: Run = serde_json::from_value(value).unwrap();
+        let unchanged = run.clone();
+        assert_eq!(
+            run.apply("run", fix(run.decision_point(), "fix")),
+            Err(Refused::NotApplicable)
+        );
+        assert_eq!(run, unchanged);
+    }
+    let mut limited = process("base");
+    limited.limits.stage_attempts = before.counters().attempts;
+    let mut sim = Sim::with(limited);
+    sim.returns(Implement, needing_approval("c"));
+    sim.drive();
+    let before = sim.run.clone();
+    sim.apply(fix(sim.run.decision_point(), "fix")).unwrap();
+    assert_eq!(sim.run.evidence(), before.evidence());
+    assert_eq!(sim.run.counters(), before.counters());
+    for limit in [
+        Limit::Reconciliations,
+        Limit::Replans,
+        Limit::Refreshes,
+        Limit::StageAttempts,
+    ] {
+        assert_eq!(sim.run.allowance(limit), before.allowance(limit));
+    }
+    assert_eq!(
+        sim.run.status(),
+        &Status::AwaitingHuman(Wait::Limit(Limit::StageAttempts))
+    );
 }

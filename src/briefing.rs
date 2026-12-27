@@ -419,6 +419,10 @@ impl Briefing<'_> {
                     paths.join(", ")
                 )
             }
+            Cause::Delegated { grant, message } => format!(
+                "the delegate `{}` asks for it in the place of {}, and says: {message}",
+                grant.delegate, grant.granted_by
+            ),
             Cause::Person(message) => format!("a person asks for it, and says: {message}"),
         });
         reasons

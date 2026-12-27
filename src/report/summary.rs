@@ -464,6 +464,46 @@ impl Summary<'_> {
 mod tests {
     use super::*;
     #[test]
+    fn readme_lists_the_exported_keys_and_measures() {
+        let names = |object: &str| {
+            let prefix = format!("| `{object}` | ");
+            let row = include_str!("../../README.md")
+                .lines()
+                .find_map(|line| line.strip_prefix(&prefix))
+                .unwrap();
+            row.strip_suffix(" |")
+                .unwrap()
+                .split(", ")
+                .map(|s| s.trim_matches('`').to_owned())
+                .collect::<BTreeSet<_>>()
+        };
+        let keys = |value: Value| {
+            value
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect::<BTreeSet<_>>()
+        };
+        let counters = Counters {
+            plan_corrections: 0,
+            reconciliations: 0,
+            test_repairs: 0,
+            pre_merge_repairs: 0,
+            review_rejections: 0,
+            replans: 0,
+            refreshes: 0,
+            interruptions: 0,
+        };
+        assert_eq!(names("counters"), keys(json!(counters)));
+        assert_eq!(names("summary"), keys(json!(Group::default().summary())));
+        assert_eq!(
+            names("measure"),
+            measures(&[]).into_iter().map(|m| m.measure).collect()
+        );
+    }
+
+    #[test]
     fn middle_and_nearest_rank() {
         for (n, expected) in [
             (0, (None, None)),

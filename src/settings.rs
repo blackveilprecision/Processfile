@@ -2,6 +2,7 @@
 
 use crate::boundary::real;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
@@ -14,11 +15,25 @@ pub const SETTINGS: &str = "settings.yaml";
 pub struct Settings {
     /// More places that agents and checks can write (§6).
     pub writable: Vec<String>,
-    /// Who may approve merges in the user's place (§10).
+    /// Who may act in the user's place (§10).
     pub delegates: Vec<Grant>,
 }
 
-/// A person lets somebody else, such as an agent outside of the run, approve merges.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Permission {
+    Approve,
+    Fix,
+}
+
+fn approving() -> BTreeSet<Permission> {
+    BTreeSet::from([Permission::Approve])
+}
+fn only_approving(may: &BTreeSet<Permission>) -> bool {
+    may.len() == 1 && may.contains(&Permission::Approve)
+}
+
+/// A person lets somebody else approve merges or ask for corrections.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Grant {
@@ -27,6 +42,8 @@ pub struct Grant {
     /// A checkout, or its Git directory.
     pub repository: String,
     pub target: String,
+    #[serde(default = "approving", skip_serializing_if = "only_approving")]
+    pub may: BTreeSet<Permission>,
 }
 
 impl Settings {
@@ -67,6 +84,9 @@ impl Settings {
 
 impl Grant {
     fn check(&self) -> Result<(), String> {
+        if self.may.is_empty() {
+            return Err("`may` must name `approve`, `fix` or both".into());
+        }
         // It is part of a command that people copy.
         let simple = |c: char| c.is_ascii_alphanumeric() || "-_.".contains(c);
         if !self.delegate.starts_with(char::is_alphanumeric) || !self.delegate.chars().all(simple) {

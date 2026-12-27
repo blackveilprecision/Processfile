@@ -92,7 +92,7 @@ enum Command {
         /// What the decision is about, as `status` shows it. It is refused if anything has changed since
         #[arg(long = "for")]
         point: String,
-        /// Approve in the user's place, as this delegate in the settings of the machine
+        /// Approve or ask for a correction (fix) in the user's place, as this delegate in the settings of the machine
         #[arg(long = "as", value_name = "DELEGATE")]
         delegate: Option<String>,
         /// The stage to repeat
@@ -545,7 +545,7 @@ fn choice(
 /// It is up to the user what the settings say, so what is wrong with them is no internal error.
 fn not_granted(error: Error) -> Trouble {
     match error {
-        Error::NotGranted(_) | Error::Settings(_) => Invalid(format!("refused: {error}")).into(),
+        Error::NotGranted(..) | Error::Settings(_) => Invalid(format!("refused: {error}")).into(),
         error => error.into(),
     }
 }
@@ -559,20 +559,40 @@ fn decide(id: &str, action: Action, point: &str, delegate: Option<String>) -> Re
     let key = Digest::of(&action);
     let (current, event) = match delegate {
         None => (at.id(), Event::Decided { at, action }),
-        Some(_) if action != Action::Approve => {
-            return Err(Invalid("a delegate can only `approve`".into()).into());
-        }
         Some(name) => {
+            use processfile::settings::Permission;
+            let permission = match action {
+                Action::Approve => Permission::Approve,
+                Action::Fix(_) => Permission::Fix,
+                _ => return Err(Invalid("a delegate can only `approve` or `fix`".into()).into()),
+            };
             let grants = store.grants(&run).map_err(not_granted)?;
-            let grant = grants.into_iter().find(|g| g.delegate == name);
-            let grant = grant.ok_or(Error::NotGranted(name)).map_err(not_granted)?;
-            (at.id_for(&grant), Event::Delegated { at, grant })
+            let grant = grants
+                .into_iter()
+                .find(|g| g.delegate == name && g.may.contains(&permission));
+            let grant = grant
+                .ok_or(Error::NotGranted(name, permission))
+                .map_err(not_granted)?;
+            let current = at.id_for(&grant);
+            let event = match action {
+                Action::Fix(message) => Event::DelegatedFix {
+                    at: Box::new(at),
+                    grant,
+                    message,
+                },
+                Action::Approve => Event::Delegated { at, grant },
+                _ => unreachable!(),
+            };
+            (current, event)
         }
     };
     // This says more than that no command for it is shown.
     if run.clone().apply(id, event.clone()) == Err(Refused::OnlyByPerson) {
-        let message =
-            "refused: only a person can approve this merge, because of what `status` says";
+        let message = if matches!(event, Event::DelegatedFix { .. }) {
+            "refused: only a person can decide about this merge, because of what `status` says"
+        } else {
+            "refused: only a person can approve this merge, because of what `status` says"
+        };
         return Err(Invalid(message.into()).into());
     }
     if current != point {
@@ -590,6 +610,11 @@ fn decide(id: &str, action: Action, point: &str, delegate: Option<String>) -> Re
     };
     match store.apply(&delivery) {
         Ok(_) => {}
+        Err(Error::Refused(Refused::NotApplicable))
+            if matches!(delivery.event, Event::DelegatedFix { .. }) =>
+        {
+            return Err(Invalid(format!("refused: a delegate can ask for a correction only while run {id} waits for the approval of its merge")).into());
+        }
         Err(Error::Refused(why)) => {
             return Err(Invalid(format!("refused: {why:?}. See `processfile status {id}`")).into());
         }
