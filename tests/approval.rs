@@ -5,7 +5,7 @@ mod cli;
 
 use cli::{APPROVAL, AUTOMATIC, Project, RUN};
 use processfile::engine::{Event, Refused};
-use processfile::settings::{Grant, SETTINGS};
+use processfile::settings::{AllowedReason, Grant, SETTINGS, Settings};
 use processfile::store::{Delivery, Error, Store};
 use serde_json::{Value, json};
 use std::fs;
@@ -199,13 +199,14 @@ fn store_compares_the_grant_with_the_settings() {
         repository: project.path("").to_str().unwrap().into(),
         target: "main".into(),
         may: [processfile::settings::Permission::Approve].into(),
+        allow_reasons: Default::default(),
     };
     let delivery = Delivery {
         run: run.clone(),
         id: "claimed".into(),
         epoch: None,
         event: Event::Delegated {
-            at: state.decision_point(),
+            at: Box::new(state.decision_point()),
             grant: claimed,
         },
         output: None,
@@ -240,6 +241,8 @@ fn settings_that_do_not_say_clearly_who_may_approve_are_an_error() {
     let good = grant(&project);
     let place = project.path("");
     let place = place.to_str().unwrap();
+    let reasons = |value: &str| good.replace(" }", &format!(", allow_reasons: {value} }}"));
+    let scalar = "expected string scalar";
     for (settings, problem) in [
         (
             good.replace("Ada", "Reviewer"),
@@ -270,6 +273,34 @@ fn settings_that_do_not_say_clearly_who_may_approve_are_an_error() {
         ),
         (permitting(&project, ""), "may"),
         (permitting(&project, "").replace("may: []", "may:"), "may"),
+        (reasons("[{broken_compatibility: }]"), scalar),
+        (reasons("[{broken_compatibility: ~}]"), scalar),
+        (reasons("[broken_compatibility: ]"), scalar),
+        (reasons("[? broken_compatibility]"), scalar),
+        (
+            format!(
+                "  - delegate: reviewer\n    granted_by: Ada\n    repository: '{place}'\n    target: main\n    allow_reasons:\n      - broken_compatibility:\n"
+            ),
+            scalar,
+        ),
+        (reasons("[]"), "must name"),
+        (reasons(""), "allow_reasons"),
+        (reasons("broken_compatibility"), "allow_reasons"),
+        (reasons("{broken_compatibility: }"), "allow_reasons"),
+        (reasons("[security]"), "unknown variant"),
+        (reasons("[data_loss]"), "unknown variant"),
+        (reasons("[BrokenCompatibility]"), "unknown variant"),
+        (reasons("[1]"), "unknown variant"),
+        (reasons("[~]"), "allow_reasons"),
+        (reasons("[[broken_compatibility]]"), scalar),
+        (
+            reasons("[broken_compatibility, broken_compatibility]"),
+            "twice",
+        ),
+        (
+            reasons("[broken_compatibility], allow_reasons: [lasting_consequences]"),
+            "duplicate",
+        ),
         (permitting(&project, "replan"), "replan"),
     ] {
         set(&project, std::slice::from_ref(&settings));
@@ -402,6 +433,26 @@ fn published_grant_records_and_identifier() {
         unreachable!()
     };
     assert_eq!(at.id_for(&grant), "e2cbc0f8aa00");
+
+    let mut extended = json!(grant);
+    extended["allow_reasons"] = json!(["broken_compatibility", "lasting_consequences"]);
+    let parsed: Grant = serde_json::from_value(extended.clone()).unwrap();
+    assert_eq!(json!(parsed), extended);
+    assert_ne!(at.id_for(&parsed), at.id_for(&grant));
+    extended["allow_reasons"] = json!([{"broken_compatibility": null}]);
+    assert!(serde_json::from_value::<Grant>(extended).is_err());
+
+    // Readers that do not know a grant field must refuse the enclosing record.
+    let mut future = json!(grant);
+    future["future"] = json!(true);
+    let mut event = event;
+    event["Delegated"]["grant"] = future.clone();
+    assert!(serde_json::from_value::<Event>(event).is_err());
+    let mut approval = approval;
+    approval["by_delegate"] = future.clone();
+    assert!(serde_json::from_value::<Approval>(approval).is_err());
+    let cause = json!({"Delegated": {"grant":future, "message":"change"}});
+    assert!(serde_json::from_value::<processfile::engine::Cause>(cause).is_err());
 }
 
 fn permitting(project: &Project, may: &str) -> String {
@@ -528,8 +579,7 @@ fn correction_permission_is_explicit_and_bound_to_the_grant() {
     assert_eq!(before, p.inspect(&id));
 }
 
-fn correcting(change: bool) -> (Project, String, String) {
-    let mut script = APPROVAL.to_string();
+fn correction_script(mut script: String, change: bool) -> String {
     if change {
         let implement = APPROVAL
             .split_once("implement:\n")
@@ -555,7 +605,11 @@ fn correcting(change: bool) -> (Project, String, String) {
             "  - - return: { summary: Unchanged }\nreview:\n",
         );
     }
-    let p = Project::new(&script);
+    script
+}
+
+fn correcting(change: bool) -> (Project, String, String) {
+    let p = Project::new(&correction_script(APPROVAL.into(), change));
     let id = p.run(11);
     set(&p, &[permitting(&p, "approve, fix")]);
     let point = offered(&p, &id).unwrap();
@@ -794,4 +848,264 @@ fn store_checks_correction_grant_and_message_before_recording() {
     fs::remove_file(p.home().join(SETTINGS)).unwrap();
     assert!(store.apply(&valid).unwrap().repeated);
     assert_eq!(store.replay(&id).unwrap(), applied.run);
+}
+
+fn candidate_script(flags: &str, lasting: bool) -> String {
+    let mut script = APPROVAL.replacen(
+        "        result:\n          Review:",
+        &format!("        flags: [{flags}]\n        result:\n          Review:"),
+        1,
+    );
+    if lasting {
+        script = script.replace("assumptions: []", "assumptions: [{question: Lasting?, selected: Chosen, confidence: High, lasting_consequences: true}]");
+    }
+    script
+}
+
+fn allowing(p: &Project, may: &str, reasons: &str) -> String {
+    let base = permitting(p, may);
+    if reasons.is_empty() {
+        base
+    } else {
+        base.replace(" }", &format!(", allow_reasons: [{reasons}] }}"))
+    }
+}
+
+const BOTH: &str = "broken_compatibility, lasting_consequences";
+
+#[test]
+fn delegate_approves_with_both_reasons() {
+    let p = Project::new(&candidate_script("BrokenCompatibility", true));
+    let id = p.run(11);
+    set(&p, &[allowing(&p, "approve", BOTH)]);
+    let result = approve(&p, &id, "x");
+    assert!(
+        result.text.contains("is not what run"),
+        "{}: {}",
+        result.code,
+        result.text
+    );
+    let point = offered(&p, &id).unwrap();
+    assert_eq!(approve(&p, &id, &point).code, 0);
+    assert_eq!(
+        approved_by(&p, &id)["by_delegate"]["allow_reasons"],
+        json!(["broken_compatibility", "lasting_consequences"])
+    );
+}
+
+#[test]
+fn readme_grants() {
+    let dir = tempfile::tempdir().unwrap();
+    let examples = include_str!("../README.md")
+        .split("```yaml\ndelegates:\n")
+        .skip(1);
+    let mut grants = vec![];
+    for example in examples {
+        let (fields, _) = example.split_once("```").unwrap();
+        fs::write(dir.path().join(SETTINGS), format!("delegates:\n{fields}")).unwrap();
+        let settings = Settings::read(dir.path()).unwrap();
+        let [grant] = settings.delegates.as_slice() else {
+            panic!()
+        };
+        grants.push(grant.allow_reasons.clone());
+    }
+    assert_eq!(
+        grants,
+        [
+            Default::default(),
+            [
+                AllowedReason::BrokenCompatibility,
+                AllowedReason::LastingConsequences
+            ]
+            .into()
+        ]
+    );
+}
+
+fn current_grant(p: &Project, id: &str) -> (Grant, String) {
+    let store = Store::open(&p.home()).unwrap();
+    let run = store.load(id).unwrap();
+    let grant = store.grants(&run).unwrap().pop().unwrap();
+    let point = run.decision_point().id_for(&grant);
+    (grant, point)
+}
+
+fn check_commands(p: &Project, id: &str, may: &str, covered: bool) {
+    let (_, point) = current_grant(p, id);
+    let mut expected = vec![];
+    if !may.contains("approve") {
+        refused(p, id, &point, "approve the merge");
+    } else if !covered {
+        refused(
+            p,
+            id,
+            &point,
+            "only a person can approve this merge under this grant",
+        );
+    } else {
+        expected.push(format!(
+            "processfile decide {id} approve --for {point} --as reviewer"
+        ));
+    }
+    if !may.contains("fix") {
+        reject_fix(p, id, &point, "ask for a correction");
+    } else if !covered {
+        reject_fix(
+            p,
+            id,
+            &point,
+            "only a person can decide about this merge under this grant",
+        );
+    } else {
+        expected.push(format!(
+            "processfile decide {id} fix --for {point} --as reviewer --message <text>"
+        ));
+    }
+    assert_eq!(commands(p, id), expected);
+}
+
+#[test]
+fn commands_require_every_opt_in_and_the_action() {
+    for (flags, lasting, required) in [
+        ("BrokenCompatibility", false, "broken_compatibility"),
+        ("", true, "lasting_consequences"),
+        ("BrokenCompatibility", true, BOTH),
+    ] {
+        let p = Project::new(&candidate_script(flags, lasting));
+        let id = p.run(11);
+        let status = p.cli(&["status", &id]).text;
+        assert_eq!(
+            status.contains("flagged BrokenCompatibility"),
+            !flags.is_empty(),
+            "{status}"
+        );
+        assert_eq!(
+            status.contains("has lasting consequences"),
+            lasting,
+            "{status}"
+        );
+        for reasons in ["", "broken_compatibility", "lasting_consequences", BOTH] {
+            for may in ["approve", "fix", "approve, fix"] {
+                set(&p, &[allowing(&p, may, reasons)]);
+                check_commands(&p, &id, may, reasons == required || reasons == BOTH);
+            }
+        }
+        set(&p, &[allowing(&p, "approve", required)]);
+        let point = offered(&p, &id).unwrap();
+        if required != BOTH {
+            set(&p, &[allowing(&p, "approve", BOTH)]);
+            assert_ne!(offered(&p, &id).unwrap(), point);
+            refused(&p, &id, &point, "is not what run");
+            set(&p, &[allowing(&p, "approve", required)]);
+        }
+        let (grant, _) = current_grant(&p, &id);
+        assert_eq!(approve(&p, &id, &point).code, 0);
+        assert_eq!(approved_by(&p, &id)["by_delegate"], json!(grant));
+    }
+}
+
+#[test]
+fn protected_reasons_still_require_a_person_with_both_opt_ins() {
+    for flags in [
+        "BrokenCompatibility, DataLoss",
+        "BrokenCompatibility, Security",
+        "",
+    ] {
+        let p = Project::new(&candidate_script(flags, true));
+        if flags.is_empty() {
+            p.replace(
+                "Processfile.yaml",
+                "automatic_paths: [\"messages/**\"]",
+                "human_paths: [\"greet.sh\"]",
+            );
+            p.commit("People only");
+        }
+        let id = p.run(11);
+        set(&p, &[allowing(&p, "approve, fix", BOTH)]);
+        check_commands(&p, &id, "approve, fix", false);
+    }
+}
+
+#[test]
+fn store_rechecks_opt_ins_at_recording() {
+    let p = Project::new(&candidate_script("BrokenCompatibility", true));
+    let id = p.run(11);
+    set(&p, &[allowing(&p, "approve", BOTH)]);
+    let (claimed, point) = current_grant(&p, &id);
+    assert_eq!(offered(&p, &id).unwrap(), point);
+    let mut store = Store::open(&p.home()).unwrap();
+    let before = store.history(&id).unwrap();
+    let state = store.load(&id).unwrap();
+    let delivery = |grant| Delivery {
+        run: id.clone(),
+        id: "claimed".into(),
+        epoch: None,
+        output: None,
+        event: Event::Delegated {
+            at: Box::new(state.decision_point()),
+            grant,
+        },
+    };
+    set(&p, &[grant(&p)]);
+    assert!(matches!(
+        store.apply(&delivery(claimed)),
+        Err(Error::NotGranted(..))
+    ));
+    let current = store.grants(&state).unwrap().pop().unwrap();
+    assert!(matches!(
+        store.apply(&delivery(current)),
+        Err(Error::Refused(Refused::OnlyByPerson))
+    ));
+    assert_eq!(store.history(&id).unwrap(), before);
+    assert_eq!(store.load(&id).unwrap(), state);
+}
+
+#[test]
+fn correction_and_renewed_approval_each_need_both_opt_ins() {
+    let script = correction_script(candidate_script("BrokenCompatibility", true), true);
+    let p = Project::new(&script);
+    let id = p.run(11);
+    let full = allowing(&p, "approve, fix", BOTH);
+    set(&p, std::slice::from_ref(&full));
+    let point = offered(&p, &id).unwrap();
+    let partial = allowing(&p, "approve, fix", "lasting_consequences");
+    set(&p, std::slice::from_ref(&partial));
+    reject_fix(&p, &id, &point, "only a person");
+    set(&p, &[full.replace("Ada", "Grace")]);
+    reject_fix(&p, &id, &point, "is not what run");
+    set(&p, &[full.clone(), partial.clone()]);
+    reject_fix(&p, &id, &point, "several grants");
+    fs::remove_file(p.home().join(SETTINGS)).unwrap();
+    reject_fix(&p, &id, &point, "ask for a correction");
+    set(&p, std::slice::from_ref(&full));
+    let (grant, _) = current_grant(&p, &id);
+    let result = p.cli(&fix(&id, &point));
+    assert_eq!(result.code, 11, "{}", result.text);
+    let record = p.inspect(&id);
+    assert_eq!(recorded_correction(&record)["grant"], json!(grant));
+    assert_eq!(
+        record["run"]["requests"][0]["cause"]["Delegated"]["grant"],
+        json!(grant)
+    );
+    for stage in ["Implement", "Test", "Review"] {
+        let evidence = record["run"]["evidence"].as_array().unwrap();
+        assert_eq!(
+            evidence
+                .iter()
+                .filter(|e| e["result"].get(stage).is_some())
+                .count(),
+            2
+        );
+    }
+    refused(&p, &id, &point, "is not what run");
+    set(&p, &[partial]);
+    check_commands(&p, &id, "approve, fix", false);
+    set(&p, &[full]);
+    let renewed = offered(&p, &id).unwrap();
+    assert_eq!(approve(&p, &id, &renewed).code, 0);
+    assert_eq!(approved_by(&p, &id)["by_delegate"], json!(grant));
+    fs::remove_file(p.home().join(SETTINGS)).unwrap();
+    let store = Store::open(&p.home()).unwrap();
+    assert_eq!(store.replay(&id).unwrap(), store.load(&id).unwrap());
+    refused(&p, &id, &renewed, "approve the merge");
 }

@@ -24,7 +24,7 @@ Once we can reliably follow the process, we can experiment with different workfl
 
 With the process in place, the goal is to complete as much useful, verified work as possible without a person present. **The owner should return to completed work, a concise account of important decisions, and a small number of genuine authorization requests, not a queue of ordinary engineering questions.**
 
-- **Authorization** can be mandatory. Policy says when. A person can let somebody else, such as a reviewing agent, approve ordinary merges in their place. No agent can give itself that right, and the record says who decided.
+- **Authorization** can be mandatory. Policy says when. A person can let somebody else, such as a reviewing agent, approve merges in their place, as far as their grant allows. No agent can give itself that right, and the record says who decided.
 - **Engineering judgment** is automated. Agents settle disagreements through evidence, reproduction, research and independent arbitration. If uncertainty remains, they choose the best-supported option, record it as provisional and continue.
 - **Feedback and preferences** arrive later, attached to the recorded decision. They guide future work and never hold up current work.
 

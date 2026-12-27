@@ -1,7 +1,8 @@
 //! The settings of the machine (§3). They belong to the user: no repository has them, and no stage can write them.
 
 use crate::boundary::real;
-use serde::{Deserialize, Serialize};
+use serde::de::{Error, value::StrDeserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::ErrorKind;
@@ -33,6 +34,35 @@ fn only_approving(may: &BTreeSet<Permission>) -> bool {
     may.len() == 1 && may.contains(&Permission::Approve)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AllowedReason {
+    BrokenCompatibility,
+    LastingConsequences,
+}
+
+/// Each entry is a name as text. An enum would also accept a mapping such as `{broken_compatibility: }`.
+fn named<'de, D: Deserializer<'de>>(from: D) -> Result<BTreeSet<AllowedReason>, D::Error> {
+    let mut allowed = BTreeSet::new();
+    for name in Vec::<String>::deserialize(from)? {
+        let text = StrDeserializer::<D::Error>::new(&name);
+        let reason = AllowedReason::deserialize(text)
+            .map_err(|e| D::Error::custom(format!("allow_reasons: {e}")))?;
+        if !allowed.insert(reason) {
+            return Err(D::Error::custom(format!(
+                "allow_reasons names `{name}` twice"
+            )));
+        }
+    }
+    if allowed.is_empty() {
+        return Err(D::Error::custom(
+            "allow_reasons must name `broken_compatibility`, `lasting_consequences` or both",
+        ));
+    }
+    Ok(allowed)
+}
+
+/// Keep denying unknown fields so older readers refuse new authority in settings and records.
 /// A person lets somebody else approve merges or ask for corrections.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -44,6 +74,13 @@ pub struct Grant {
     pub target: String,
     #[serde(default = "approving", skip_serializing_if = "only_approving")]
     pub may: BTreeSet<Permission>,
+    /// Omission allows no additional reasons and preserves published grant identifiers.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeSet::is_empty",
+        deserialize_with = "named"
+    )]
+    pub allow_reasons: BTreeSet<AllowedReason>,
 }
 
 impl Settings {

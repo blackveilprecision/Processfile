@@ -11,6 +11,7 @@ Include two small, low-risk changes, a bug fix, and a change to several componen
 ## Commands
 
 - **`processfile decide`** lets a [delegate](../architecture.md#10-approval) with explicit permission ask for corrections. One run waited about 40 minutes for a person to relay corrections both reviews agreed on.
+- A [grant](../architecture.md#10-approval) can name broken compatibility and lasting consequences (#35). In #33 and #34 the reviewer had both permissions but could use neither. Publishing a change and applying it to irreplaceable data remain separate decisions.
 - **`processfile report`** stays about one run and gets only what the changes show to be missing.
 - **`processfile metrics`** gives the measures of runs, summaries over several, also from other machines, and a comparison with a baseline, as text and as an export without contents. The first four changes showed the need: separate states, waits that hide the working time, and partial costs.
 - A person can [list provisional decisions and give feedback](../../README.md#provisional-decisions) across all runs without changing any run.

@@ -391,7 +391,7 @@ pub enum Choice {
     Replan,
 }
 
-/// A risk that always needs human approval. Ordinary risks belong in plans and reviews, not here (§10).
+/// A risk that a person has to authorize. Ordinary risks belong in plans and reviews, not here (§10).
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
 )]

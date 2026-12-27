@@ -1,7 +1,9 @@
 //! Policy decisions that need no knowledge of the run: what an answer means, and who may approve.
 
 use crate::model::*;
+use crate::settings::AllowedReason;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 /// Where a finding stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,17 +102,20 @@ pub enum ApprovalReason {
 }
 
 impl ApprovalReason {
-    /// Whether a delegate may answer it, or only a person.
-    pub fn delegable(&self) -> bool {
+    /// Whether this grant covers the reason, independently of the requested action.
+    pub fn delegable(&self, allowed: &BTreeSet<AllowedReason>) -> bool {
         match self {
             Self::Path(PathReason::Unclassified) | Self::RealRuntime => true,
+            Self::Flag(Flag::BrokenCompatibility) => {
+                allowed.contains(&AllowedReason::BrokenCompatibility)
+            }
+            Self::LastingConsequences => allowed.contains(&AllowedReason::LastingConsequences),
             Self::Path(
                 PathReason::HumanPath | PathReason::TrustedFile | PathReason::SharedFile,
             )
-            | Self::Flag(_)
+            | Self::Flag(Flag::Security | Flag::DataLoss)
             | Self::ValidationDisputed(_)
             | Self::ProvisionallyAllowed(_)
-            | Self::LastingConsequences
             | Self::NoRequiredChecks => false,
         }
     }
