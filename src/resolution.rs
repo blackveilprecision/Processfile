@@ -1,8 +1,7 @@
 //! What became of both sides when an implementer resolved a conflict with a new base (§11).
 //!
-//! Everything follows from three commits that are kept: the earlier candidate, the new base, and the candidate that
-//! contains both. Git merges the first two again, and whatever is different from that was decided by the implementer. Lines
-//! are only counted. Whether a loss matters is a judgment, which the reviewer makes.
+//! The engine keeps the automatic merge and its conflicting paths. Whatever differs from that merge was decided by the
+//! implementer. Lines are only counted. Whether a loss matters is a judgment, which the reviewer makes.
 
 use crate::artifact::{Loss, Resolution, Side};
 use crate::git::{Entry, Failure, Git};
