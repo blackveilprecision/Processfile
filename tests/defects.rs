@@ -1,8 +1,8 @@
 #[path = "common/cli.rs"]
 mod cli;
-use cli::{APPROVAL, ASK, AUTOMATIC, Project, RUN, until};
+use cli::{APPROVAL, ASK, AUTOMATIC, Project, RUN, files, next_run, ok, until};
 use serde_json::{Value, json};
-use std::{fs, path::Path};
+use std::fs;
 
 #[test]
 fn listing_without_state() {
@@ -14,18 +14,6 @@ fn listing_without_state() {
         json!({"defects":[],"unreadable":[]})
     );
     assert!(!p.home().exists());
-}
-
-fn ok(p: &Project, args: &[&str]) -> String {
-    let result = p.cli(args);
-    assert_eq!(result.code, 0, "{args:?}: {}", result.text);
-    result.text
-}
-
-fn next_run(p: &Project, script: &str) {
-    p.write("messages/greeting.txt", "Hello\n");
-    p.write(".processfile/mock.yaml", script);
-    p.commit("Prepare another change");
 }
 
 #[test]
@@ -204,7 +192,7 @@ fn upgrade_preserves_all_rows() {
         let after = p.dump();
         assert_eq!(
             after["user_version"][0][0],
-            rusqlite::types::Value::Integer(6)
+            rusqlite::types::Value::Integer(7)
         );
         for (table, rows) in before {
             if !matches!(table.as_str(), "sqlite_schema" | "user_version") {
@@ -240,19 +228,6 @@ fn concurrent_corrections_use_the_last_committed_values() {
     let history = d["corrections"].as_array().unwrap();
     assert_eq!(history.len(), 3);
     assert!(history[..2].iter().any(|c| c["message"] == "new"));
-}
-
-fn files(root: &Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
-    let mut result = std::collections::BTreeMap::new();
-    for entry in fs::read_dir(root).unwrap() {
-        let path = entry.unwrap().path();
-        if path.is_dir() {
-            result.extend(files(&path));
-        } else {
-            result.insert(path.clone(), fs::read(path).unwrap());
-        }
-    }
-    result
 }
 
 #[test]

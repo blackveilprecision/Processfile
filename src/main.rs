@@ -8,7 +8,7 @@ use processfile::executor;
 use processfile::git::{self, Definition, Failure, Git};
 use processfile::model::{Digest, Severity, Stage};
 use processfile::runtime;
-use processfile::store::{Delivery, Error, Store};
+use processfile::store::{Delivery, Error, FeedbackKind, Store};
 use processfile::supervisor;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -102,6 +102,11 @@ enum Command {
         #[arg(long)]
         message: Option<String>,
     },
+    /// Review provisional decisions and record feedback
+    Decisions {
+        #[command(subcommand)]
+        command: DecisionCommand,
+    },
     /// Keep track of defects that were found after the merge
     Defect {
         #[command(subcommand)]
@@ -126,6 +131,28 @@ enum Command {
         output: PathBuf,
         stage: String,
         turn: usize,
+    },
+}
+
+#[derive(Subcommand)]
+enum DecisionCommand {
+    /// Show provisional decisions of one run or all runs
+    List {
+        run: Option<String>,
+        /// Include superseded, settled and routine decisions
+        #[arg(long)]
+        all: bool,
+        /// Include every decision and its feedback
+        #[arg(long)]
+        json: bool,
+    },
+    /// Record a person's feedback without changing the run
+    Feedback {
+        run: String,
+        number: u32,
+        kind: FeedbackKind,
+        #[arg(long)]
+        message: Option<String>,
     },
 }
 
@@ -207,6 +234,8 @@ impl From<Error> for Trouble {
     fn from(error: Error) -> Self {
         match error {
             Error::NoSuchRun(_)
+            | Error::NoSuchDecision(..)
+            | Error::SameFeedback(..)
             | Error::NoSuchDefect(..)
             | Error::Unchanged(..)
             | Error::NotMerged(_)
@@ -301,6 +330,24 @@ fn execute(command: Command) -> Result<u8, Trouble> {
             stage,
             message,
         } => decide(&run, choice(action, stage, message)?, &point, delegate),
+        Command::Decisions { command } => match command {
+            DecisionCommand::List { run, all, json } => {
+                let (rows, unreadable) = list_runs(run, |store, state| {
+                    let feedback = store.feedback(state.id())?;
+                    Ok(report::decisions::rows(state, feedback))
+                })?;
+                let mut out = report::stdout();
+                report::decisions::list(&mut out, rows, &unreadable, all, json)?;
+                out.flush()?;
+                Ok(0)
+            }
+            DecisionCommand::Feedback {
+                run,
+                number,
+                kind,
+                message,
+            } => feedback(&run, number, kind, message.as_deref()),
+        },
         Command::Defect { command } => match command {
             DefectCommand::Add {
                 run,
@@ -688,7 +735,43 @@ fn update_defect(
 }
 
 fn list_defects(run: Option<String>, json: bool) -> Result<u8, Trouble> {
-    let mut defects = vec![];
+    let (defects, unreadable) = list_runs(run, |store, state| store.defects(state.id()))?;
+    let mut out = report::stdout();
+    report::defect_list(&mut out, &defects, &unreadable, json)?;
+    out.flush()?;
+    Ok(0)
+}
+
+fn feedback(
+    run: &str,
+    number: u32,
+    kind: FeedbackKind,
+    message: Option<&str>,
+) -> Result<u8, Trouble> {
+    outside_of_stages()?;
+    if message.is_some_and(|m| m.trim().is_empty()) {
+        return Err(Invalid("--message cannot be blank".into()).into());
+    }
+    if message.is_none() && kind.needs_message() {
+        return Err(Invalid("this kind of feedback requires --message".into()).into());
+    }
+    let home = home()?;
+    Store::open_read_only(&home)?
+        .ok_or_else(|| Error::NoSuchRun(run.into()))?
+        .check_feedback(run, number, kind, message)?;
+    Store::open(&home)?.add_feedback(run, number, kind, message)?;
+    writeln!(
+        report::stdout(),
+        "Feedback recorded on decision {number} of run {run}."
+    )?;
+    Ok(0)
+}
+
+fn list_runs<T>(
+    run: Option<String>,
+    read: impl Fn(&Store, Run) -> Result<Vec<T>, Error>,
+) -> Result<(Vec<T>, Vec<String>), Trouble> {
+    let mut result = vec![];
     let mut unreadable = vec![];
     if let Some(store) = Store::open_read_only(&home()?)? {
         let ids = match &run {
@@ -696,8 +779,8 @@ fn list_defects(run: Option<String>, json: bool) -> Result<u8, Trouble> {
             None => store.run_ids()?,
         };
         for id in ids {
-            match store.load(&id).and_then(|_| store.defects(&id)) {
-                Ok(rows) => defects.extend(rows),
+            match store.load(&id).and_then(|state| read(&store, state)) {
+                Ok(rows) => result.extend(rows),
                 Err(e) if run.is_none() => {
                     eprintln!("{id}: {e}");
                     unreadable.push(id)
@@ -712,8 +795,5 @@ fn list_defects(run: Option<String>, json: bool) -> Result<u8, Trouble> {
     } else if let Some(id) = run {
         return Err(Error::NoSuchRun(id).into());
     }
-    let mut out = report::stdout();
-    report::defect_list(&mut out, &defects, &unreadable, json)?;
-    out.flush()?;
-    Ok(0)
+    Ok((result, unreadable))
 }

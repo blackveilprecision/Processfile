@@ -2,6 +2,7 @@
 
 #![deny(clippy::print_stdout)]
 
+pub mod decisions;
 pub mod metrics;
 mod one_run;
 pub use one_run::one_run;
@@ -22,7 +23,7 @@ use processfile::model::{
 use processfile::policy::ApprovalReason;
 use processfile::provenance::Kind;
 use processfile::settings::Grant;
-use processfile::store::{Defect, Entry, Recorded, Store};
+use processfile::store::{Defect, Entry, Feedback, Recorded, Store};
 use processfile::workspace::clone_directory;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -472,6 +473,7 @@ pub fn inspect(
     let run = store.load(id)?;
     let history = store.history(id)?;
     let defects = store.defects(id)?;
+    let feedback = store.feedback(id)?;
     // An artifact that is missing or damaged is reported in its place.
     let artifact = |recorded: &Recorded| {
         let digest = recorded.artifact.as_ref()?;
@@ -494,13 +496,16 @@ pub fn inspect(
             .into_iter()
             .map(|stage| (stage.name(), json!(run.validity(stage))))
             .collect();
-        let output = json!({
+        let mut output = json!({
             "status": status_json(store, home, &run)?,
             "validity": validity,
             "run": run,
             "defects": defects,
             "events": events,
         });
+        if !feedback.is_empty() {
+            output["feedback"] = json!(feedback);
+        }
         writeln!(out, "{output:#}")?;
         return Ok(());
     }
@@ -536,8 +541,11 @@ pub fn inspect(
     if !run.decisions().is_empty() {
         writeln!(out, "\nProvisional decisions")?;
     }
-    for decision in run.decisions() {
+    for (i, decision) in run.decisions().iter().enumerate() {
         show_provisional(out, &run, decision)?;
+        for entry in feedback.iter().filter(|f| f.decision as usize == i + 1) {
+            show_feedback(out, entry)?;
+        }
     }
     if !defects.is_empty() {
         writeln!(out, "\nDefects found after the merge")?;
@@ -629,17 +637,44 @@ pub fn inspect(
     Ok(())
 }
 
+fn show_feedback(out: &mut dyn Write, entry: &Feedback) -> io::Result<()> {
+    let kind = json!(entry.kind);
+    write!(
+        out,
+        "    feedback on decision {}, {} {}",
+        entry.decision,
+        entry.recorded_at,
+        kind.as_str().unwrap()
+    )?;
+    if let Some(message) = &entry.message {
+        write!(out, ": {message}")?;
+    }
+    writeln!(out)
+}
+
+// Match the latest plan by content, as in Run::approval_reasons.
+fn superseded(run: &Run, subject: &Subject) -> bool {
+    matches!(subject,Subject::Plan(plan) if *plan != Digest::of(&run.plan()))
+}
+
 fn show_provisional(
     out: &mut dyn Write,
     run: &Run,
     decision: &ProvisionalDecision,
 ) -> io::Result<()> {
+    show_decision(out, decision, superseded(run, &decision.subject))
+}
+
+fn show_decision(
+    out: &mut dyn Write,
+    decision: &ProvisionalDecision,
+    superseded: bool,
+) -> io::Result<()> {
     let judgment = &decision.judgment;
     let about = match &decision.subject {
         Subject::Finding(id) => format!("finding {}", id.0),
-        // Match the latest plan by content, as in Run::approval_reasons.
-        Subject::Plan(plan) if *plan == Digest::of(&run.plan()) => "the latest plan".into(),
-        Subject::Plan(_) => "a superseded plan".into(),
+        Subject::Plan(_) if superseded => "a superseded plan".into(),
+        Subject::Plan(_) => "the latest plan".into(),
     };
     writeln!(
         out,

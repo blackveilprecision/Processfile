@@ -864,7 +864,7 @@ fn defects_of_the_previous_version_have_no_severity() {
     let unspecified = sim.store().add_defect("run", "Wrong.", None).unwrap();
     let database = database(&mut sim);
     // What version 4 of the schema looked like.
-    let earlier = "DROP TABLE corrections; DROP TRIGGER defects_once; ALTER TABLE defects DROP COLUMN severity; PRAGMA user_version = 4;";
+    let earlier = "DROP TABLE feedback; DROP TABLE corrections; DROP TRIGGER defects_once; ALTER TABLE defects DROP COLUMN severity; PRAGMA user_version = 4;";
     database.execute_batch(earlier).unwrap();
     restart(&mut sim);
     let kept = sim.store().defects("run").unwrap();

@@ -157,7 +157,7 @@ The database holds each run's state, snapshots, append-only history of events an
 
 **Artifacts** are JSON files with the complete result, its inputs, what was executed, how long preparing workspaces and candidate took, and optional notes (feedback, checkable judgments, research) that never reach the engine. Every completed agent turn, check stage and merge must have one, and a failed attempt one without a result. Each is named by its digest and complete before a record refers to it. No decision depends on them; flaws are reported.
 
-**Provenance.** Decisions are stored with their evidence, outcome and reason, and events with their snapshot and the version of the engine's rules. A run recorded under other rules can only be inspected, and only if this version can read its stored format. A **defect** found after the merge is recorded with its run and merge commit. Correcting its text or severity adds to that record and never loses the first one. Neither changes anything else.
+**Provenance.** Decisions are stored with their evidence, outcome and reason, and events with their snapshot and the version of the engine's rules. A run recorded under other rules can only be inspected, and only if this version can read its stored format. A **defect** found after the merge is recorded with its run and merge commit. Correcting its text or severity adds to that record and never loses the first one. Neither changes anything else. A person's **feedback** on a provisional decision adds to the record of that decision and changes nothing else.
 
 **Recovery.** Ownership requires a lock shared with the engine's Git commands and an **epoch** raised on every acquisition. Older owners are refused. A decision by a person or delegate names its purpose instead.
 

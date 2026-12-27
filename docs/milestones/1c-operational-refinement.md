@@ -13,7 +13,7 @@ Include two small, low-risk changes, a bug fix, and a change to several componen
 - **`processfile decide`** lets a [delegate](../architecture.md#10-approval) with explicit permission ask for corrections. One run waited about 40 minutes for a person to relay corrections both reviews agreed on.
 - **`processfile report`** stays about one run and gets only what the changes show to be missing.
 - **`processfile metrics`** gives the measures of runs, summaries over several, also from other machines, and a comparison with a baseline, as text and as an export without contents. The first four changes showed the need: separate states, waits that hide the working time, and partial costs.
-- **`processfile decisions`**: provisional decisions from all runs, finished ones included, ordered by consequence, confidence and reversibility. Routine ones are only counted. A person can agree, disagree, accept anyway, add context, set a preference, defer or supersede. A correction starts a new run.
+- A person can [list provisional decisions and give feedback](../../README.md#provisional-decisions) across all runs without changing any run.
 - Defects can be [corrected and listed](../../README.md#defects) without losing the first record.
 
 ## Deferred to this milestone

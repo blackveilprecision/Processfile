@@ -249,8 +249,11 @@ fn gone() -> Stdio {
     Stdio::from(std::os::fd::OwnedFd::from(writer))
 }
 
-fn reports(run: &str) -> [Vec<&str>; 13] {
+fn reports(run: &str) -> [Vec<&str>; 16] {
     [
+        vec!["decisions", "list"],
+        vec!["decisions", "list", run],
+        vec!["decisions", "list", "--json"],
         vec!["defect", "list"],
         vec!["defect", "list", run],
         vec!["defect", "list", "--json"],
@@ -305,7 +308,7 @@ fn a_gone_reader_preserves_errors() {
         .into_iter()
         .filter(|args| args.contains(&"nobody"))
     {
-        if matches!(args[0], "status" | "defect") {
+        if matches!(args[0], "status" | "defect" | "decisions") {
             check(&args, 2, "there is no run `nobody`\n");
         } else {
             check(&args, 1, "error: there is no run `nobody`\n");

@@ -1560,7 +1560,7 @@ fn upgrade_and_correction_commit_separately() {
     let upgraded = p.dump();
     assert_eq!(
         upgraded["user_version"][0][0],
-        rusqlite::types::Value::Integer(6)
+        rusqlite::types::Value::Integer(7)
     );
     assert!(upgraded["corrections"].is_empty());
     assert_eq!(upgraded["defects"], before["defects"]);
@@ -1571,4 +1571,35 @@ fn upgrade_and_correction_commit_separately() {
     let d = &p.inspect(&id)["defects"][0];
     assert_eq!(d["message"], "second");
     assert_eq!(d["severity"], "High");
+}
+
+#[test]
+fn upgrade_and_feedback_commit_separately() {
+    let p = Project::new(&cli::assumption());
+    let id = p.run(0);
+    cli::ok(&p, &["defect", "add", &id, "--message", "first"]);
+    cli::ok(&p, &["defect", "update", &id, "1", "--message", "second"]);
+    p.before_feedback();
+    let before = p.dump();
+    let args = ["decisions", "feedback", &id, "1", "agree"];
+    p.crash(&args, "upgrade-made");
+    assert_eq!(p.dump(), before);
+    p.read_earlier(6);
+    p.crash(&args, "upgrade-committed");
+    let upgraded = p.dump();
+    assert_eq!(
+        upgraded["user_version"][0][0],
+        rusqlite::types::Value::Integer(7)
+    );
+    assert!(upgraded["feedback"].is_empty());
+    for (table, rows) in before {
+        if !matches!(table.as_str(), "user_version" | "sqlite_schema") {
+            assert_eq!(upgraded[&table], rows);
+        }
+    }
+    p.crash(&args, "feedback-recorded");
+    assert_eq!(p.dump(), upgraded);
+    cli::ok(&p, &args);
+    assert_eq!(p.dump()["feedback"].len(), 1);
+    assert_eq!(p.inspect(&id)["feedback"][0]["number"], 1);
 }
