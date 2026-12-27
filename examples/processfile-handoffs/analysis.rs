@@ -137,6 +137,7 @@ struct Key<'a> {
     what: &'a str,
     number: u32,
     attempt: u32,
+    stretch: u32,
 }
 type Endpoints<'a> = BTreeMap<&'a str, Vec<(Time, &'a Note)>>;
 type Points<'a> = BTreeMap<Key<'a>, Endpoints<'a>>;
@@ -154,6 +155,7 @@ fn check_order(points: &Points, issues: &mut Vec<Value>) {
                 what: "candidate",
                 number: 1,
                 attempt: 1,
+                stretch: 1,
                 ..*key
             };
             if key.what != "candidate"
@@ -251,6 +253,7 @@ fn observe<'a>(r: &Run, notes: &'a [Note], issues: &mut Vec<Value>) -> Evidence<
                 what,
                 number,
                 attempt,
+                stretch,
                 event,
                 at,
                 ..
@@ -264,6 +267,7 @@ fn observe<'a>(r: &Run, notes: &'a [Note], issues: &mut Vec<Value>) -> Evidence<
                     what,
                     number: *number,
                     attempt: *attempt,
+                    stretch: *stretch,
                 };
                 points
                     .entry(key)
@@ -287,6 +291,7 @@ fn observe<'a>(r: &Run, notes: &'a [Note], issues: &mut Vec<Value>) -> Evidence<
                 what: "candidate",
                 number: 1,
                 attempt: 1,
+                stretch: 1,
                 ..key
             })
             .map(|p| p["ready"][0].0);
@@ -313,12 +318,17 @@ fn observe<'a>(r: &Run, notes: &'a [Note], issues: &mut Vec<Value>) -> Evidence<
                     class: "active",
                     queue: false,
                 }),
-                _ => issues.extend(
+                ([], _) | (_, []) => issues.extend(
                     starts
                         .iter()
                         .chain(finishes)
                         .map(|(_, n)| n.issue("unpaired_activity")),
                 ),
+                _ => (), // check_order reports conflicting or reversed endpoints.
+            }
+            // Resumption adds active time without a new request or readiness gap.
+            if key.stretch > 1 {
+                continue;
             }
         }
         match key.what {
@@ -329,6 +339,7 @@ fn observe<'a>(r: &Run, notes: &'a [Note], issues: &mut Vec<Value>) -> Evidence<
                             && k.revision == key.revision
                             && k.what == what
                             && k.attempt == 1
+                            && k.stretch == 1
                     }) {
                         gap(kind, ready, None)
                     }

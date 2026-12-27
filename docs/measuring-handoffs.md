@@ -3,13 +3,13 @@
 For [Milestone 2, S1 and S2](milestones/2-distributed-execution.md#measuring), start with the [synthetic inputs](../examples/handoffs). Run from the repository root.
 
 ```sh
-cargo run --locked --bin processfile-handoffs -- \
+cargo run --locked --example processfile-handoffs -- \
   --metrics examples/handoffs/metrics.json \
   --observations examples/handoffs/observations.jsonl \
   --since 2026-01-01T00:00:00.000Z --until 2026-01-03T00:00:00.000Z --runs
 ```
 
-Omit `--observations` to see what exports alone support. Installing the package also installs `processfile-handoffs`. It reads only the supplied files, uses an in-memory date parser and writes JSON to stdout.
+Omit `--observations` to see what exports alone support. The example is opt-in. A default installation still installs only `processfile`. The example reads only the supplied files, uses an in-memory date parser and writes JSON to stdout.
 
 ## Private collection
 
@@ -43,7 +43,9 @@ Actors are roles only — engine, agent, check, person, delegate, unknown. Recor
 | check | started, finished |
 | decision | requested, received, recorded, resumed |
 
-Within a run, candidate and revision, ready precedes all other points. Events of one number and type follow the listed order, with all earlier tries first. Equal times are allowed. Missing intermediate events never excuse a reversal. Review and checks can overlap. Record both activity endpoints, splitting around interruptions into separate stretches with distinct numbers where necessary. Failed launches have no start. Even a succeeded attempt can contain downtime, and checks_not_passed can mean a check never ran. Never copy an attempt span as active.
+Within a run, candidate and revision, ready precedes all other points. Events of one number and type follow the listed order, with all earlier tries first. Equal times are allowed. Missing intermediate events never excuse a reversal. Review and checks can overlap. Failed launches have no start. Even a succeeded attempt can contain downtime, and checks_not_passed can mean a check never ran. Never copy an attempt span as active.
+
+For each uninterrupted stretch of a check or review, record both `started` and `finished`. On resumption keep the same `number` and `try`. Increment `stretch` (a positive integer defaulting to 1) on both endpoints. For example, for a review running 10:00–10:20 and 11:00–11:10, record the request once, the first pair with the default stretch and the second pair with `"stretch":2`. This gives 30 active minutes and one handoff. Only stretch 1 contributes handoff gaps. Later stretches must follow earlier ones and finish before any retry starts. Classify the interruption separately if known. Leave it uncovered otherwise.
 
 | class | basis | Evidence |
 |---|---|---|
@@ -60,7 +62,7 @@ Keep supporting host facts in separate private notes. Capture readiness, qualify
 ## Reading the report
 
 * Count whole ended runs finishing in [since, until). Runs started before until and still open at that boundary contribute only incomplete counts and elapsed time through the earlier of the last observation in the export and until. Check outside_period and unreadable counts. The target covers only readable ended runs.
-* Conflicting points or run records, reversed order, unmatched activity endpoints, nonpositive intervals or observations outside inclusive run bounds dispute the whole run. Its elapsed time becomes unknown and observed gaps and queue measurements are withheld. Export facts remain. Conflicting run profiles become unavailable. Out-of-range interventions are excluded and remove intervention coverage. Other valid actions still count as a lower bound. Check covered and uncovered counts for both all and routine runs. Export approvals by person, delegate or policy are separate.
+* Conflicting points or run records (`conflicting`), reversed order (`out_of_order`), a missing start or finish within a stretch (`unpaired_activity`), nonpositive intervals or observations outside inclusive run bounds dispute the whole run. Its elapsed time becomes unknown and observed gaps and queue measurements are withheld. Export facts remain. Conflicting run profiles become unavailable. Out-of-range interventions are excluded and remove intervention coverage. Other valid actions still count as a lower bound. Check covered and uncovered counts for both all and routine runs. Export approvals by person, delegate or policy are separate.
 * Durations are milliseconds. At each instant in a run the first applicable class wins in table order except **unknown precedes avoidable**. Uncovered time is unknown. Active includes paired check and review work. E is elapsed_ms, C is classes.avoidable and U is classes.unknown. Coverage, confirmed_share and upper_share are (E−U)/E, C/E and (C+U)/E in parts per 10,000 rounded down. The [strict target](milestones/2-distributed-execution.md#measuring) uses exact integers. Zero E gives not_applicable with null shares.
 * Queue is a separate union of contention, capacity, unknown/queue and avoidable dispatch delay, in that priority. Each part shows time beside active work. Never add it to elapsed classes. Null means no queue observed. Check with_queue and without_queue.
 * Gaps measure readiness to first-try review request or check start, review request to start, and each successive decision step. Each kind reports complete pairs, union duration per run summed over runs and missing ends. A zero count cannot establish that a handoff never occurred. Different spellings of a commit split evidence. Export boundaries measure successful implementation end to the next review attempt record (including intervening checks, stopping at another plan or implementation), and closed wait or pause end to the next attempt record before another wait or pause. Missing successors count as not_found. Neither gaps nor boundaries classify elapsed time.

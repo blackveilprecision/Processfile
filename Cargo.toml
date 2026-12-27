@@ -1,6 +1,5 @@
 [package]
 name = "processfile"
-default-run = "processfile"
 version = "0.1.0"
 edition = "2024"
 description = "Development Process as Code"

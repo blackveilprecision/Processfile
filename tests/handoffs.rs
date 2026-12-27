@@ -4,15 +4,63 @@ use serde_json::{Value, json};
 use std::{
     fs,
     process::{Command, Output},
+    sync::OnceLock,
 };
 const METRICS: &str = include_str!("../examples/handoffs/metrics.json");
 const NOTES: &str = include_str!("../examples/handoffs/observations.jsonl");
 const M: i64 = 60000;
+// Cargo only supplies CARGO_BIN_EXE for binaries. Ask Cargo for the example
+// path once, including when this integration test is run on its own.
+fn executable() -> &'static str {
+    static PATH: OnceLock<String> = OnceLock::new();
+    PATH.get_or_init(|| {
+        let build = Command::new(env!("CARGO"))
+            .args([
+                "build",
+                "--locked",
+                "--offline",
+                "--profile",
+                "test",
+                "--example",
+                "processfile-handoffs",
+                "--message-format=json",
+            ])
+            .output()
+            .unwrap();
+        assert!(build.status.success(), "{build:?}");
+        String::from_utf8(build.stdout)
+            .unwrap()
+            .lines()
+            .find_map(|line| {
+                let msg: Value = serde_json::from_str(line).unwrap();
+                msg["executable"].as_str().map(str::to_owned)
+            })
+            .unwrap()
+    })
+}
+#[test]
+fn exact_dates() {
+    let measure = |since: &str| {
+        Command::new(executable())
+            .args([
+                "--metrics",
+                "examples/handoffs/metrics.json",
+                "--since",
+                since,
+                "--until",
+                "2026-01-03T00:00:00.000Z",
+            ])
+            .output()
+            .unwrap()
+    };
+    assert_eq!(read(measure("1970-01-01T00:00:01.123Z"))["since"], 1123);
+    assert_eq!(measure("2026-02-30T00:00:00.000Z").status.code(), Some(2));
+}
 fn invoke(data: &Value, notes: &str, copies: usize, private: bool) -> Output {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("export"), data.to_string()).unwrap();
     fs::write(dir.path().join("notes"), notes).unwrap();
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_processfile-handoffs"));
+    let mut cmd = Command::new(executable());
     cmd.current_dir(dir.path()).args([
         "--metrics",
         "export",
@@ -218,6 +266,60 @@ fn strict_threshold_and_downtime() {
     assert_eq!(v["all"]["target"], "fail");
     data["runs"] = json!([]);
     assert_eq!(run(&data, &[])["all"]["target"], "not_applicable");
+}
+#[test]
+fn interrupted_activity_keeps_one_handoff() {
+    for what in ["check", "review"] {
+        let mut rows = vec![
+            point("candidate", "ready", 0, 1),
+            point(what, "started", 5, 1),
+            point(what, "finished", 20, 1),
+        ];
+        if what == "review" {
+            rows.push(point(what, "requested", 2, 1));
+        }
+        for (event, time) in [("started", 60), ("finished", 70)] {
+            let mut p = point(what, event, time, 1);
+            p["stretch"] = json!(2);
+            rows.push(p);
+        }
+        let v = run(&base(), &rows);
+        assert_eq!(v["issues"], json!([]));
+        assert_eq!(v["all"]["classes"]["active"], 25 * M);
+        assert_eq!(v["all"]["classes"]["unknown"], 75 * M);
+        let gaps = &v["all"]["gaps"];
+        let once = |minutes: i64| json!({"count":1,"missing":0,"ms":minutes*M});
+        if what == "check" {
+            assert_eq!(gaps["ready_to_check_started"], once(5));
+        } else {
+            assert_eq!(gaps["ready_to_review_requested"], once(2));
+            assert_eq!(gaps["review_requested_to_started"], once(3));
+        }
+        rows[2]["at"] = json!(at(65));
+        issue(&run(&base(), &rows), "out_of_order");
+    }
+}
+#[test]
+fn complete_pairs_are_never_unpaired() {
+    for what in ["check", "review"] {
+        let mut rows = vec![
+            point(what, "started", 40, 1),
+            point(what, "finished", 20, 1),
+        ];
+        for code in ["out_of_order", "conflicting"] {
+            let v = run(&base(), &rows);
+            issue(&v, code);
+            assert!(
+                v["issues"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|i| i["code"] == code)
+            );
+            rows[1]["at"] = json!(at(60));
+            rows.push(point(what, "finished", 80, 1));
+        }
+    }
 }
 #[test]
 fn disputed_time() {

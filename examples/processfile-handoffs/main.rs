@@ -230,6 +230,8 @@ enum Record {
         number: u32,
         #[serde(rename = "try", default = "one")]
         attempt: u32,
+        #[serde(default = "one")]
+        stretch: u32,
         event: String,
         at: Time,
         actor: String,
@@ -289,6 +291,7 @@ impl Record {
                 what,
                 number,
                 attempt,
+                stretch,
                 event,
                 actor,
                 ..
@@ -298,6 +301,8 @@ impl Record {
                     && *revision > 0
                     && *number > 0
                     && *attempt > 0
+                    && *stretch > 0
+                    && (*stretch == 1 || matches!(event.as_str(), "started" | "finished"))
                     && role(actor)
                     && events(what).contains(&event.as_str())
                     && (what != "candidate" || (*number == 1 && *attempt == 1)),
@@ -459,12 +464,4 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
-}
-#[test]
-fn exact_dates() {
-    assert_eq!(
-        Time::try_from("1970-01-01T00:00:01.123Z".to_string()),
-        Ok(Time(1123))
-    );
-    assert!(Time::try_from("2026-02-30T00:00:00.000Z".to_string()).is_err());
 }
