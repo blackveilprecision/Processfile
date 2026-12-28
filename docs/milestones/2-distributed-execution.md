@@ -364,15 +364,21 @@ Before activation, rollback means discarding the prototype. An activation must d
 
 ### Results and exit
 
-**Provider smoke.** The owner's delegate reported that isolated provider smoke tests succeeded. Provider, adapter, binary and version, platform, date and source are unknown. The report establishes none of the four safeguards and no adapter parity, which stays pending.
+**Provider smoke.** Separate live smoke observations:
 
-No matched comparison has run. Unknown per adapter:
+- [#55](https://github.com/blackveilprecision/Processfile/issues/55#issuecomment-8143553660): Codex App Server over local stdio returned a matching response after the first nested startup failed before initialization. Three starts, including the preflight. This shows the transport only.
+- [#55](https://github.com/blackveilprecision/Processfile/issues/55#issuecomment-8144178846): live usage showed only the utilization of the primary window. The offline candidate requires both windows, and compatibility is unresolved.
+- [#56](https://github.com/blackveilprecision/Processfile/issues/56#issuecomment-8143554049): the Claude Agent SDK, with an explicitly selected CLI, completed with first-party subscription authentication. Overage was rejected and unused. No plan-window telemetry was exposed. The preflight and one live turn were counted.
+
+These observations prove no candidate parity and no rollback. Adapter parity stays pending.
+
+No matched comparison has run. The current CLIs have earlier live observations from [isolation research §6](../isolation-research.md#6-experiments), with older versions and outside the matched fixtures. Per adapter:
 
 | Adapter | Exact binary | Nested isolation | Subscription and allowance accounting | Usage | Matched performance | Fault behavior |
 |---|---|---|---|---|---|---|
-| Codex CLI (current) | Unknown for a selected binary. The version is checked when it runs | Own sandbox off inside ours. Codex's sandbox inside ours worked on Linux, macOS cannot nest | Login checked as subscription. Charges and allowance accounting unknown | Unknown | Unknown | Fakes only, live unknown |
-| Claude Code CLI (current) | As above | Own sandbox off inside ours | As above | Unknown | Unknown | Fakes only, live unknown |
-| Codex App Server (#55) | Unknown | Unknown | Unknown | Unknown | Unknown | Unknown |
-| Claude Agent SDK (#56) | Unknown | Unknown | Unknown | Unknown | Unknown | Unknown |
+| Codex CLI (current) | Unknown for a selected binary. The version is checked when it runs | Own sandbox off inside ours. Codex's sandbox inside ours worked on Linux, macOS cannot nest | Login checked as subscription. Charges and allowance accounting unknown | Earlier live: session tokens, no cost, agents it starts left out, credit use not shown. Matched result unknown | No matched result | Earlier live: killed during a command within the boundary on both systems, nothing survived and the session continued. Unknown model or no login gave exit code 1 and a clear message. Matched result unknown, including cancellation through the engine, restart and reaching a limit |
+| Claude Code CLI (current) | As above | Own sandbox off inside ours | As above | Earlier live: tokens per call, cost of the session as its own estimate, limit use and reset times per turn, no limit reached. Matched result unknown | No matched result | As above |
+| Codex App Server (#55) | Unknown | First nested startup failed before initialization, a later one responded. Boundary and own sandboxes unknown | Unknown | Live: primary window utilization only. Compatibility with the offline candidate, which requires both windows, unresolved. Tokens unknown | Unknown | Unknown beyond the failed startup |
+| Claude Agent SDK (#56) | An explicitly selected CLI. Path and version unknown | Unknown | First-party subscription authentication, overage rejected and unused. Allowance accounting unknown | No plan-window telemetry exposed. Tokens unknown | Unknown | Unknown |
 
 The evaluation ends when each of #55–57 has reported its results or why it cannot, the results are independently reviewed and recorded here, and each candidate has a decision: keep the current adapter, or propose separately tracked implementation and activation.
