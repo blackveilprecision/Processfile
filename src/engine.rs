@@ -8,7 +8,7 @@
 
 use crate::model::*;
 use crate::policy::{self, ApprovalReason, Disposition};
-use crate::settings::{Grant, Permission};
+use crate::settings::{Authorization, Grant, Permission};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -134,6 +134,10 @@ pub enum ApprovedBy {
     /// If not, policy needed nobody.
     ByPerson(bool),
     ByDelegate(Box<Grant>),
+    ByAuthorizedDelegate {
+        grant: Box<Grant>,
+        authorization: Box<Authorization>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -458,6 +462,12 @@ pub enum Event {
         at: DecisionPoint,
         action: Action,
     },
+    Authorized(Box<Authorization>),
+    DelegatedAuthorized {
+        at: Box<DecisionPoint>,
+        grant: Grant,
+        tree: String,
+    },
     /// A delegate approved the merge in a person's place. Whether the grant exists is for the store to check.
     Delegated {
         at: Box<DecisionPoint>,
@@ -494,6 +504,10 @@ impl DecisionPoint {
     /// A short form for people to copy.
     pub fn id(&self) -> String {
         Digest::of(self).as_str()[..12].into()
+    }
+
+    pub fn id_for_authorized(&self, grant: &Grant, authorization: &Authorization) -> String {
+        Digest::of(&(self, grant, authorization)).as_str()[..12].into()
     }
 
     /// The same for a delegate, who decides by this grant and no other.
@@ -622,6 +636,8 @@ struct Reviewed {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Run {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    authorization: Option<Authorization>,
     id: String,
     task: Digest,
     process: Process,
@@ -665,6 +681,7 @@ pub struct Run {
 impl Run {
     pub fn new(id: &str, task: &str, process: Process) -> Self {
         let mut run = Run {
+            authorization: None,
             id: id.into(),
             task: Digest::of(task),
             real_runtime: process.real_runtime,
@@ -711,6 +728,31 @@ impl Run {
 
     pub fn status(&self) -> &Status {
         &self.status
+    }
+
+    pub fn authorization(&self) -> Option<&Authorization> {
+        self.authorization.as_ref()
+    }
+
+    /// Evidence is append-only. Even an approval superseded by a later review consumed the entry.
+    pub fn authorization_used(&self) -> bool {
+        self.evidence.iter().any(|e| {
+            matches!(
+                &e.result,
+                StageResult::Approve(Approval {
+                    by: ApprovedBy::ByAuthorizedDelegate { .. },
+                    ..
+                })
+            )
+        })
+    }
+
+    pub fn awaits_trusted_approval(&self) -> bool {
+        matches!(
+            &self.status,
+            Status::AwaitingHuman(Wait::Approval(reasons))
+                if reasons.contains(&ApprovalReason::Path(PathReason::TrustedFile))
+        )
     }
 
     pub fn candidate(&self) -> Option<&Candidate> {
@@ -897,6 +939,8 @@ impl Run {
             event,
             Event::Resumed { .. }
                 | Event::Decided { .. }
+                | Event::Authorized(_)
+                | Event::DelegatedAuthorized { .. }
                 | Event::Delegated { .. }
                 | Event::DelegatedFix { .. }
         );
@@ -972,11 +1016,28 @@ impl Run {
                 self.start_counting_anew();
                 self.status = Status::Running;
             }
-            Event::Decided { at, action } => self.decide(&at, action, None)?,
-            Event::DelegatedFix { at, grant, message } => {
-                self.decide(&at, Action::Fix(message), Some(grant))?
+            Event::Decided { at, action } => self.decide(&at, action, None, None)?,
+            Event::Authorized(entry) => {
+                if self.status != Status::Running
+                    || self.cancelled
+                    || self.issued != 0
+                    || self.authorization.is_some()
+                    || entry.run != self.id
+                    || entry.base != self.process.base
+                {
+                    return Err(Refused::NotPermitted);
+                }
+                self.authorization = Some(*entry);
             }
-            Event::Delegated { at, grant } => self.decide(&at, Action::Approve, Some(grant))?,
+            Event::DelegatedAuthorized { at, grant, tree } => {
+                self.decide(&at, Action::Approve, Some(grant), Some(tree))?
+            }
+            Event::DelegatedFix { at, grant, message } => {
+                self.decide(&at, Action::Fix(message), Some(grant), None)?
+            }
+            Event::Delegated { at, grant } => {
+                self.decide(&at, Action::Approve, Some(grant), None)?
+            }
         }
         self.advance();
         // Nothing but a command is accepted while the run waits, so a run that waits now has only just begun to.
@@ -1712,11 +1773,13 @@ impl Run {
         at: &DecisionPoint,
         action: Action,
         delegated: Option<Grant>,
+        tree: Option<String>,
     ) -> Result<(), Refused> {
         self.check_point(at)?;
         if self.cancelled && !matches!(action, Action::Cancel | Action::Retry | Action::Merged(_)) {
             return Err(Refused::NotApplicable);
         }
+        let mut authorized = None;
         if let Some(grant) = &delegated {
             let permission = match action {
                 Action::Approve => Permission::Approve,
@@ -1729,7 +1792,27 @@ impl Run {
             let Status::AwaitingHuman(Wait::Approval(reasons)) = &self.status else {
                 return Err(Refused::NotApplicable);
             };
-            if !reasons.iter().all(|r| r.delegable(&grant.allow_reasons)) {
+            if let Some(tree) = tree {
+                let entry = self.authorization().ok_or(Refused::NotPermitted)?;
+                if permission != Permission::Approve
+                    || !self.awaits_trusted_approval()
+                    || self.authorization_used()
+                    || entry.delegate != grant.delegate
+                    || entry.granted_by != grant.granted_by
+                    || entry.run != self.id
+                    || entry.base != self.process.base
+                    || entry.tree != tree
+                {
+                    return Err(Refused::NotPermitted);
+                }
+                let none = BTreeSet::new();
+                if !reasons.iter().all(|r| {
+                    matches!(r, ApprovalReason::Path(PathReason::TrustedFile)) || r.delegable(&none)
+                }) {
+                    return Err(Refused::OnlyByPerson);
+                }
+                authorized = Some(Box::new(entry.clone()));
+            } else if !reasons.iter().all(|r| r.delegable(&grant.allow_reasons)) {
                 return Err(Refused::OnlyByPerson);
             }
             if matches!(&action, Action::Fix(message) if message.trim().is_empty()) {
@@ -1755,9 +1838,14 @@ impl Run {
                     return Err(Refused::NotApplicable);
                 };
                 let approval = Approval {
-                    by: delegated
-                        .map(Box::new)
-                        .map_or(ApprovedBy::ByPerson(true), ApprovedBy::ByDelegate),
+                    by: match (delegated.map(Box::new), authorized) {
+                        (Some(grant), Some(authorization)) => ApprovedBy::ByAuthorizedDelegate {
+                            grant,
+                            authorization,
+                        },
+                        (Some(grant), None) => ApprovedBy::ByDelegate(grant),
+                        (None, _) => ApprovedBy::ByPerson(true),
+                    },
                     reasons: reasons.clone(),
                 };
                 self.compute(StageResult::Approve(approval));

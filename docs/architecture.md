@@ -39,7 +39,7 @@ Unknown or repeated settings are errors. Without `allow_no_required_checks`, at 
 
 ## 4. States and outcomes
 
-A run is **`running`** while a process holds it and works. A technical interruption, recorded with reason and known reset time, makes it **`paused`** until `resume`. A required authorization makes it **`awaiting_human`** until `decide`; the valid actions are listed. **`completed`** (merged) and **`stopped`** (cancelled, with reason) are final. Paused and waiting runs hold no process or lock. **Disagreement alone never waits for a person** (§8).
+A run is **`running`** while a process holds it and works, or reserved before its first attempt (§10). A technical interruption, recorded with reason and known reset time, makes it **`paused`** until `resume`. A required authorization makes it **`awaiting_human`** until `decide`; the valid actions are listed. **`completed`** (merged) and **`stopped`** (cancelled, with reason) are final. Paused and waiting runs hold no process or lock. **Disagreement alone never waits for a person** (§8).
 
 | Result | Effect |
 |---|---|
@@ -53,7 +53,7 @@ A run is **`running`** while a process holds it and works. A technical interrupt
 
 **Limits.** A new base resets plan corrections (2) and reconciliations (2), passing checks reset validation repairs (3), a passing verdict resets review rejections (2), and a replan resets all four. Refreshes (2) count until a person is asked to approve. Replans (2) and stage attempts (40) never reset. `retry` allows 5 more stage attempts, or 1 more of anything else, beyond what was used, until the count resets.
 
-**Human decisions** are `approve`, `fix`, `replan`, `repeat` (a stage), `retry` (extend an exhausted limit, or re-examine an unclear merge), `merged` or `not-merged` (what became of one), and `cancel`. One identifier from `status` binds each decision to run, revision, evidence and wait. Mismatches and commands from stages are refused with reasons. Only `approve` and `fix` can be delegated (§10).
+**Human decisions** are `approve`, `fix`, `replan`, `repeat` (a stage), `retry` (extend an exhausted limit, or re-examine an unclear merge), `merged` or `not-merged` (what became of one), and `cancel`. One identifier from `status` binds each decision to run, revision, evidence and wait. Mismatches and commands from stages are refused with reasons. Only `approve` and `fix` are delegable (§10).
 
 ## 5. Runtimes and supervision
 
@@ -112,7 +112,7 @@ Only exit 0 passes a required check. A missing command, timeout or skipped check
 
 `post_implementation` checks run at `test`, `pre_merge` checks between verdict and approval. Within a stage, checks see only the ignored output of those that passed.
 
-**Shared files.** A check's `shared_files`, such as a manifest, are both process and product. If a candidate changes one, the check may no longer mean the same: the file is assessed like a test, and a person must approve.
+**Shared files.** A check's `shared_files`, such as a manifest, are both process and product. A changed one may alter the check's meaning, so it is assessed like a test and needs a person.
 
 ## 10. Approval
 
@@ -124,19 +124,21 @@ Approval is automatic only if **every** changed path matches `automatic_paths` a
 - no required check, or a provisional plan decision whose consequences outlast reverting the code;
 - an *authorization flag* from any agent, even in a failed attempt, for security, data loss or compatibility.
 
-Otherwise a person approves, or a **delegate** acting for them, such as an agent outside the run. A person grants authority in machine settings by naming the `delegate`, themselves (`granted_by`), `repository` (main checkout or Git common directory) and `target`. Optional `may` lists `approve` (the default), `fix` (request correction) or both. Empty or unknown permissions are errors. Optional `allow_reasons` lists `broken_compatibility` (flag), `lasting_consequences` (plan decision) or both. Omission adds none. Empty, repeated or unknown reasons are errors. Nobody grants to themselves. Repositories, stages and delegates cannot grant authority.
+Otherwise a person approves, or a **delegate** acting for them, such as an agent outside the run. In machine settings, a person names the `delegate`, themselves (`granted_by`), `repository` (main checkout or Git common directory) and `target`. Optional `may` lists `approve` (the default), `fix` (correction) or both. Optional `allow_reasons` lists `broken_compatibility` (flag), `lasting_consequences` (plan decision) or both. Omission adds none. Empty or unknown values and repeated reasons are errors. Nobody grants to themselves; repositories, stages and delegates grant nothing.
 
-Delegates may act only while a reviewed candidate awaits approval and every reason is a path outside both lists, a real runtime or a reason their grant allows. Allowed reasons add no permission to `may` and make nothing automatic. Other reasons, waits and pauses require a person. Delegated `fix` requires a nonblank message and requests implementation again, like a person's (§4). It approves nothing and raises no limit.
+Delegates act only while a reviewed candidate awaits approval and every reason is a path outside both lists, a real runtime or allowed by their grant. Other reasons, waits and pauses require a person. Allowed reasons extend neither `may` nor automation. Delegated `fix` needs a nonblank message, acts like a person's (§4), approves nothing and raises no limit.
 
-Delegates first assess scope and evidence independently. Spending, scope or architecture changes, irreversible operations (including live migration) and material disagreements remain the owner's decisions. The engine checks reasons, permissions, grant and identifier but cannot judge these matters.
+**Advance authorization** is the sole trusted-file exception. Before the first attempt of a `run --reserve` run, `authorize` binds it to one unique settings `authorizations` entry: run, repository, target, base, delegate, `granted_by`, complete expected Git tree. That delegate may cover that reason in one approval, without `allow_reasons`, while the live target is at the base and the candidate's complete, well-formed tree matches.
 
-The identifier (§4) includes the grant. At recording the engine checks settings, refusing changed, withdrawn, ambiguous or insufficient grants. Later withdrawal leaves decisions intact. Until merge, `cancel` stops the run. Records retain the grant and distinguish delegated decisions from personal ones, delegated approvals from automatic ones and corrections from approvals. Older programs refuse unknown grant fields. Under Trusted Local, names are declarations. The engine cannot verify who gives a command or wrote a grant.
+Delegates first assess scope and evidence independently. Spending, scope or architecture changes, irreversible operations (including live migration) and material disagreements remain the owner's decisions, which the engine cannot judge.
+
+The identifier (§4) includes grant and any authorization. At recording the engine refuses changed, withdrawn, ambiguous or insufficient settings authority. Later withdrawal leaves decisions intact. Records keep the authority and distinguish delegated, personal and automatic decisions, and corrections from approvals. Older programs refuse unknown grant fields, authorization settings and authorized runs. Under Trusted Local, names are declarations: the engine cannot verify who commands or grants.
 
 ## 11. Base movement and merge
 
 **Invariant:** the target commit is an ancestor of the candidate, so the merged tree is the validated tree.
 
-**Refreshes are lazy.** The engine reads the target only before the final checks, again before approval, and in the merge. It takes the new snapshot from the target alone, and merges the target into the candidate (needs Git 2.38) without moving a branch, so an interrupted refresh is repeated. Then all but plan and implementation repeat, and these only if the plan is rejected. The run records what changed in the process, what became stale, and why. A refresh is accepted only if the target, read again afterwards, is still at the prepared commit. Otherwise it is prepared again; later movement counts as following it. If the target returns to the recorded base before that, none is counted, and otherwise valid evidence and approval stay valid.
+**Refreshes are lazy.** To refresh, the engine reads the target only before the final checks, again before approval, and in the merge; advance authorization (§10) also checks it. It takes the new snapshot from the target alone, and merges the target into the candidate (needs Git 2.38) without moving a branch, so an interrupted refresh is repeated. Then all but plan and implementation repeat, and these only if the plan is rejected. The run records what changed in the process, what became stale, and why. A refresh is accepted only if the target, read again afterwards, is still at the prepared commit. Otherwise it is prepared again; later movement counts as following it. If the target returns to the recorded base before that, none is counted, and otherwise valid evidence and approval stay valid.
 
 **Conflicts** go to the implementer, as merged files with markers in `work`, once the plan is accepted on the new base. The resolved candidate always has the previous candidate and the new base as parents. It may discard changes from either side. The reviewer is told both commits, what Git merged by itself, and where, by counting lines, all or part of either side's change is missing. A loss alone neither blocks nor needs a person, but lost validation must be assessed. Conflict markers left there make it incomplete, except examples a file already contained, even under an earlier name, and no more often.
 
@@ -159,7 +161,7 @@ The database holds each run's state, snapshots, append-only history of events an
 
 **Artifacts** are JSON files with the complete result, its inputs, what was executed, how long preparing workspaces and candidate took, and optional notes (feedback, checkable judgments, research) that never reach the engine. Every completed agent turn, check stage and merge must have one, and a failed attempt one without a result. Each is named by its digest and complete before a record refers to it. No decision depends on them; flaws are reported.
 
-**Provenance.** Decisions are stored with their evidence, outcome and reason, and events with their snapshot and the version of the engine's rules. A run recorded under other rules can only be inspected, and only if this version can read its stored format. A **defect** found after the merge is recorded with its run and merge commit. Correcting its text or severity adds to that record and never loses the first one. Neither changes anything else. A person's **feedback** on a provisional decision adds to the record of that decision and changes nothing else.
+**Provenance.** Decisions are stored with their evidence, outcome and reason, and events with their snapshot and the version of the engine's rules. A run under other rules can only be inspected, if this version can read its format. A **defect** found after the merge is recorded with its run and merge commit; corrections of text or severity add to it, never losing the first. A person's **feedback** on a provisional decision adds to its record. Neither changes anything else.
 
 **Recovery.** Ownership requires a lock shared with the engine's Git commands and an **epoch** raised on every acquisition. Older owners are refused. A decision by a person or delegate names its purpose instead.
 

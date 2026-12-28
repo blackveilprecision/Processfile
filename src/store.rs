@@ -7,9 +7,11 @@
 use crate::artifact::{self, Artifact, Body, Output};
 use crate::config::{Problem, Snapshot};
 use crate::engine::{self, End, Event, MergeFound, MergeResult, Refused, Run, StageResult};
+use crate::git::{self, Git};
 use crate::model::{Digest, Process, Severity};
 use crate::provenance::{self, Decision};
-use crate::settings::{Grant, Permission, Settings};
+use crate::settings::{Authorization, Grant, Permission, Settings};
+use crate::workspace;
 use rusqlite::{
     Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior, params,
 };
@@ -25,6 +27,16 @@ use std::{collections::BTreeSet, fmt};
 const APPLICATION: i32 = 0x5072_4669;
 /// The version of the stored form of `Run`. Raise it with every change that older state cannot be read with.
 const STATE_VERSION: u32 = 8;
+const AUTHORIZED_VERSION: u32 = 9;
+
+fn state_version(run: &Run) -> u32 {
+    if run.authorization().is_some() {
+        AUTHORIZED_VERSION
+    } else {
+        STATE_VERSION
+    }
+}
+
 /// How long to wait for other programs that write.
 const BUSY: Duration = Duration::from_secs(10);
 /// The schema, one step per version. Steps are only ever added.
@@ -238,6 +250,7 @@ pub enum Error {
     NotOwner,
     /// The settings of the machine do not let this delegate do that.
     NotGranted(String, Permission),
+    NotAuthorized(String),
     /// The settings of the machine are not valid.
     Settings(String),
     /// Another event has this identifier.
@@ -285,6 +298,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             Self::Refused(why) => write!(f, "the event was refused: {why:?}"),
+            Self::NotAuthorized(reason) => write!(f, "advance authorization: {reason}"),
             Self::NotGranted(delegate, Permission::Fix) => write!(
                 f,
                 "the settings of this machine do not let `{delegate}` ask for a correction of this run"
@@ -517,6 +531,66 @@ impl Store {
         Ok((state, read_repository(&self.db, run)?, sequence))
     }
 
+    /// Check the binding even when there is no candidate to compare yet.
+    pub fn authorization_grant(&self, run: &Run) -> Result<Grant, Error> {
+        current(&self.db, &self.directory, run, bound(run)?)
+    }
+
+    /// Preview only. Recording repeats both the object and the current authority checks.
+    pub fn authorized_approval(&self, run: &Run) -> Result<(String, Event), Error> {
+        let entry = bound(run)?;
+        let grant = self.authorization_grant(run)?;
+        let at = run.decision_point();
+        let id = at.id_for_authorized(&grant, entry);
+        let event = Event::DelegatedAuthorized {
+            at: Box::new(at),
+            grant,
+            tree: entry.tree.clone(),
+        };
+        run.clone().apply(run.id(), event.clone())?;
+        self.verify_objects(run, &event)?;
+        Ok((id, event))
+    }
+
+    /// Return the candidate checked, so the transaction can reject a concurrent replacement.
+    fn verify_objects(&self, run: &Run, event: &Event) -> Result<Option<String>, Error> {
+        let repository = repository_for(&self.db, run)?;
+        // Git's concurrent pack processes can report the same failure in different orders.
+        // Keep the status and inspection record stable across identical reads.
+        let invalid =
+            |_: git::Failure| Error::NotAuthorized("invalid or missing Git objects".into());
+        match event {
+            Event::Authorized(entry) => {
+                if entry.base != run.process().base {
+                    return Err(Error::NotAuthorized("base differs".into()));
+                }
+                let (_dir, git) =
+                    workspace::checked(Path::new(&repository), &entry.base, Some(&entry.tree))
+                        .map_err(invalid)?;
+                let snapshot = self.snapshot(&run.process().snapshot)?;
+                let changes = git.changes(&entry.base, &entry.tree).map_err(invalid)?;
+                if !changes
+                    .iter()
+                    .any(|c| snapshot.files().contains_key(&c.path))
+                {
+                    return Err(Error::NotAuthorized("no trusted file changes".into()));
+                }
+                Ok(None)
+            }
+            Event::DelegatedAuthorized { tree, .. } => {
+                let entry = bound(run)?;
+                let commit = &run.candidate().ok_or(Refused::NotApplicable)?.commit;
+                let clone = workspace::clone_directory(&self.directory, &repository);
+                let (_dir, git) = workspace::checked(&clone, commit, None).map_err(invalid)?;
+                if *tree != entry.tree || git.tree(commit).map_err(invalid)? != entry.tree {
+                    return Err(Error::NotAuthorized("candidate tree differs".into()));
+                }
+                Ok(Some(commit.clone()))
+            }
+            _ => unreachable!(),
+        }
+    }
+
     /// What the settings of the machine say now about who may approve the merge of this run in the user's place.
     pub fn grants(&self, run: &Run) -> Result<Vec<Grant>, Error> {
         grants(&self.db, &self.directory, run)
@@ -544,6 +618,13 @@ impl Store {
     /// Applies an event to the stored run, whatever the caller remembers of it.
     pub fn apply(&mut self, delivery: &Delivery) -> Result<Applied, Error> {
         let run = delivery.run.as_str();
+        // Copying a tree must not hold up other writers. Defer errors until after deduplication.
+        let checked = match &delivery.event {
+            event @ (Event::Authorized(_) | Event::DelegatedAuthorized { .. }) => self
+                .load(run)
+                .and_then(|before| self.verify_objects(&before, event)),
+            _ => Ok(None),
+        };
         let artifact = match &delivery.output {
             Some(output) => Some(self.write(&Artifact {
                 version: artifact::VERSION,
@@ -557,7 +638,10 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let decision = matches!(
             delivery.event,
-            Event::Decided { .. } | Event::Delegated { .. } | Event::DelegatedFix { .. }
+            Event::Decided { .. }
+                | Event::DelegatedAuthorized { .. }
+                | Event::Delegated { .. }
+                | Event::DelegatedFix { .. }
         );
         match delivery.epoch {
             Some(epoch) if epoch != read_epoch(&tx, run)? => return Err(Error::NotOwner),
@@ -587,7 +671,22 @@ impl Store {
         }
         // A run is only continued by the rules that it was decided by so far. It can still be read.
         check_rules(&tx, run, last)?;
+        if let Some(commit) = checked?
+            && before.candidate().map(|c| &c.commit) != Some(&commit)
+        {
+            return Err(Refused::Stale.into());
+        }
         let delegated = match &delivery.event {
+            Event::Authorized(entry) => {
+                current(&tx, &self.directory, &before, entry)?;
+                None
+            }
+            Event::DelegatedAuthorized { grant, .. } => {
+                if current(&tx, &self.directory, &before, bound(&before)?)? != *grant {
+                    return Err(Error::NotAuthorized("grant changed".into()));
+                }
+                None
+            }
             Event::Delegated { grant, .. } => Some((grant, Permission::Approve)),
             Event::DelegatedFix { grant, .. } => Some((grant, Permission::Fix)),
             _ => None,
@@ -606,7 +705,7 @@ impl Store {
         let sequence = last + 1;
         tx.execute(
             "UPDATE runs SET sequence = ?2, state_version = ?3, state = ?4 WHERE id = ?1",
-            params![run, sequence, STATE_VERSION, json(&after)],
+            params![run, sequence, state_version(&after), json(&after)],
         )?;
         record(
             &tx,
@@ -1046,10 +1145,16 @@ fn read_run(db: &Connection, run: &str) -> Result<(Run, u32), Error> {
         })
         .optional()?;
     let (version, sequence, state) = row.ok_or_else(|| Error::NoSuchRun(run.into()))?;
-    if version != STATE_VERSION {
+    if !matches!(version, STATE_VERSION | AUTHORIZED_VERSION) {
         return Err(Error::Unsupported(format!("state version {version}")));
     }
-    Ok((parse("state", &state)?, sequence))
+    let run: Run = parse("state", &state)?;
+    if version != state_version(&run) {
+        return Err(Error::Damaged(
+            "authorization and state version disagree".into(),
+        ));
+    }
+    Ok((run, sequence))
 }
 
 fn read_epoch(db: &Connection, run: &str) -> Result<u32, Error> {
@@ -1075,6 +1180,58 @@ fn read_snapshot(db: &Connection, id: &Digest) -> Result<Snapshot, Error> {
 fn read_repository(db: &Connection, run: &str) -> Result<Option<String>, Error> {
     let repository = "SELECT repository FROM runs WHERE id = ?1";
     Ok(db.query_row(repository, [run], |row| row.get(0))?)
+}
+
+fn repository_for(db: &Connection, run: &Run) -> Result<String, Error> {
+    read_repository(db, run.id())?.ok_or_else(|| Error::NotAuthorized("missing repository".into()))
+}
+
+fn bound(run: &Run) -> Result<&Authorization, Error> {
+    if run.authorization_used() {
+        return Err(Error::NotAuthorized("already used".into()));
+    }
+    run.authorization()
+        .ok_or_else(|| Error::NotAuthorized("none bound".into()))
+}
+
+fn current(
+    db: &Connection,
+    state: &Path,
+    run: &Run,
+    entry: &Authorization,
+) -> Result<Grant, Error> {
+    if run.process().base != entry.base {
+        return Err(Error::NotAuthorized("base changed".into()));
+    }
+    let repository = repository_for(db, run)?;
+    let target = read_snapshot(db, &run.process().snapshot)?.config()?.target;
+    if !entry.covers(&repository, &target) {
+        return Err(Error::NotAuthorized("repository or target differs".into()));
+    }
+    let live = Git::at(&repository)
+        .commit(&git::branch(&target))
+        .map_err(|e| Error::NotAuthorized(e.to_string()))?;
+    if live.as_ref() != Some(&entry.base) {
+        return Err(Error::NotAuthorized("target moved or missing".into()));
+    }
+    let settings = Settings::read(state).map_err(Error::Settings)?;
+    if settings
+        .authorization(run.id())
+        .map_err(Error::NotAuthorized)?
+        != entry
+    {
+        return Err(Error::NotAuthorized("entry changed".into()));
+    }
+    settings
+        .grants(&repository, &target)
+        .map_err(Error::Settings)?
+        .into_iter()
+        .find(|g| {
+            g.delegate == entry.delegate
+                && g.granted_by == entry.granted_by
+                && g.may.contains(&Permission::Approve)
+        })
+        .ok_or_else(|| Error::NotAuthorized("matching approve grant missing".into()))
 }
 
 fn grants(db: &Connection, state: &Path, run: &Run) -> Result<Vec<Grant>, Error> {
