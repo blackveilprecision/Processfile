@@ -73,7 +73,9 @@ fn new_run_is_there_after_a_restart() {
     assert_eq!(task.unwrap().body, Body::Task("task".into()));
 
     let process = run.process().clone();
-    let again = sim.store().create("run", "other task", process, None);
+    let again = sim
+        .store()
+        .create("run", "other task", process, None, false);
     assert!(matches!(again, Err(Error::RunExists(_))));
     assert_eq!(sim.store().load("run").unwrap(), run);
     assert!(matches!(
@@ -271,7 +273,9 @@ fn repeated_retry_grants_only_once() {
 fn deliveries_are_tied_to_their_run() {
     let mut sim = stored();
     let process = sim.run.process().clone();
-    sim.store().create("other", "task", process, None).unwrap();
+    sim.store()
+        .create("other", "task", process, None, false)
+        .unwrap();
     let before = sim.run.clone();
     let event = Event::Started(sim.until(Plan));
     let delivery = mirror(&mut sim).delivery(&before, &event);
@@ -292,7 +296,7 @@ fn decision_for_one_run_never_authorizes_another() {
     // Two runs of the same task wait for the same approval in view of the same evidence.
     let mut sim = stored();
     let process = sim.run.process().clone();
-    let created = sim.store().create("other", "task", process, None);
+    let created = sim.store().create("other", "task", process, None, false);
     let mut other = created.unwrap();
     sim.returns(Implement, needing_approval("c"));
     while !matches!(sim.run.next(), Next::Wait) {
@@ -546,7 +550,7 @@ fn programs_can_open_a_new_state_directory_together() {
                 store.save_snapshot(&snapshot).unwrap();
                 let process = snapshot.process("base", environment()).unwrap();
                 store
-                    .create(&format!("run {n}"), "task", process, None)
+                    .create(&format!("run {n}"), "task", process, None, false)
                     .unwrap();
             });
         }
@@ -676,11 +680,11 @@ fn snapshot_and_history_never_change() {
     // A run cannot follow a process that no snapshot stands for.
     let mut lenient = process.clone();
     lenient.checks.clear();
-    let result = sim.store().create("lenient", "task", lenient, None);
+    let result = sim.store().create("lenient", "task", lenient, None, false);
     assert!(matches!(result, Err(Error::OtherProcess)));
     let mut unknown = process;
     unknown.snapshot = Digest::of("nothing");
-    let result = sim.store().create("unknown", "task", unknown, None);
+    let result = sim.store().create("unknown", "task", unknown, None, false);
     assert!(matches!(result, Err(Error::NoSuchSnapshot(_))));
 
     sim.drive();
@@ -999,4 +1003,57 @@ fn flag_of_a_failed_attempt_is_recorded_exactly_once() {
     let flag = processfile::policy::ApprovalReason::Flag(Flag::DataLoss);
     assert_eq!(sim.wait(), &Wait::Approval([flag].into()));
     sim.store().replay("run").unwrap();
+}
+
+/// Focused rechecks (#53) are recorded when the run is created. Replay, restart and refresh never read the machine
+/// settings again, so changing them afterwards changes nothing for the run.
+#[test]
+fn focused_rechecks_stay_as_recorded_when_the_run_was_created() {
+    for focused in [true, false] {
+        let mut sim = Sim::stored_with(Limits::default(), focused);
+        assert_eq!(sim.run.focused_rechecks(), focused);
+        let history = sim.store().history("run").unwrap();
+        let Entry::Created {
+            focused_rechecks, ..
+        } = &history[0].entry
+        else {
+            panic!("no beginning")
+        };
+        assert_eq!(*focused_rechecks, focused);
+        let settings = mirror(&mut sim)
+            .directory
+            .path()
+            .join(processfile::settings::SETTINGS);
+        fs::write(&settings, format!("focused_rechecks: {}\n", !focused)).unwrap();
+        sim.until_refresh();
+        sim.step();
+        assert_ne!(sim.run.process().base, "base");
+        assert_eq!(sim.run.focused_rechecks(), focused);
+        assert_eq!(restart(&mut sim).focused_rechecks(), focused);
+        let replayed = sim.store().replay("run").unwrap();
+        assert_eq!(replayed, sim.run);
+        assert_eq!(replayed.focused_rechecks(), focused);
+    }
+}
+
+/// A run that was stored before focused rechecks (#53) existed has them off.
+#[test]
+fn run_recorded_without_focused_rechecks_has_them_off() {
+    let mut sim = stored();
+    let history = sim.store().history("run").unwrap();
+    let created = serde_json::to_value(&history[0].entry).unwrap();
+    assert!(
+        created["Created"].get("focused_rechecks").is_none(),
+        "{created}"
+    );
+    let state = serde_json::to_value(&sim.run).unwrap();
+    assert!(state.get("focused_rechecks").is_none());
+    let read: Entry = serde_json::from_value(created).unwrap();
+    assert!(matches!(
+        read,
+        Entry::Created {
+            focused_rechecks: false,
+            ..
+        }
+    ));
 }

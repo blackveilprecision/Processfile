@@ -41,6 +41,16 @@ pub fn one_run(out: &mut dyn Write, store: &Store, home: &Path, id: &str) -> Res
         writeln!(out, "  Decided by other rules ({rules}).")?;
     }
     let (first, start) = &history[0];
+    if let Entry::Created {
+        focused_rechecks: true,
+        ..
+    } = first.entry
+    {
+        writeln!(
+            out,
+            "  Rechecks: focused (#53), recorded when the run was created"
+        )?;
+    }
     let (last, end) = history.last().unwrap();
     let scope = if unfinished {
         " so far; the run has not ended"
@@ -559,6 +569,7 @@ mod tests {
         vec![record(Entry::Created {
             task: Digest::of("task"),
             process: Box::new(process),
+            focused_rechecks: false,
         })]
     }
 

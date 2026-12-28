@@ -325,6 +325,8 @@ struct Flight {
 /// The facts outside the engine, and what was reported to it.
 struct World {
     process: Process,
+    /// The run has focused rechecks (#53). Otherwise the rules before them apply.
+    focused: bool,
     target: String,
     /// The one merge that really happened.
     landed: Option<String>,
@@ -356,8 +358,9 @@ struct World {
 }
 
 impl World {
-    fn new(process: Process) -> Self {
+    fn new(process: Process, focused: bool) -> Self {
         World {
+            focused,
             target: process.base.clone(),
             process,
             landed: None,
@@ -529,7 +532,13 @@ impl World {
                 }
             }
             refs.into_iter().flatten().for_each(remember);
-            assert!(cited.iter().all(|r| tracked.cited.contains(r)));
+            if self.focused {
+                assert!(cited.iter().all(|r| tracked.cited.contains(r)));
+            } else {
+                // Without focused rechecks, nothing of #53 is recorded.
+                assert!(tracked.cited.is_empty() && tracked.held.is_empty());
+                assert!(tracked.follow_up.is_none());
+            }
             let earlier = before.findings().get(id);
             if !closed(tracked) || earlier.is_none_or(|t| t.reopened != tracked.reopened) {
                 self.relied.remove(id);
@@ -824,15 +833,17 @@ impl Walk {
         let process = snapshot.process("base", environment()).unwrap();
         // Some runs are stored too, and loaded again for every event. Each thread gets its share of them.
         let stored = (seed / THREADS).is_multiple_of(40);
+        // Two in three runs have focused rechecks (#53), the others the rules before them.
+        let focused = !seed.is_multiple_of(3);
         let open = Store::open_without_flush;
         let mirror =
-            stored.then(|| Mirror::with_grants("run", &snapshot, "base", open, &grants()).0);
+            stored.then(|| Mirror::created("run", &snapshot, "base", open, &grants(), focused).0);
         let walk = Walk {
             patience: random.below(8),
             random,
             mirror,
-            run: Run::new("run", "task", process.clone()),
-            world: World::new(process.clone()),
+            run: Run::created("run", "task", process.clone(), focused),
+            world: World::new(process.clone(), focused),
             events: Vec::new(),
             tally: Tally::new(),
         };
@@ -1066,7 +1077,7 @@ impl Walk {
         else {
             return;
         };
-        if counts {
+        if counts && self.world.focused {
             for (id, old) in before.findings() {
                 let (evidence, value, validation, escalates) =
                     match (&review.findings[..], review.rechecks.get(id)) {
@@ -1125,6 +1136,10 @@ impl Walk {
             };
             if counts {
                 let tracked = &self.run.findings()[&id];
+                assert!(
+                    self.world.focused || !closed(tracked),
+                    "{id:?} was raised and stays closed"
+                );
                 if closed(tracked) {
                     assert!(
                         tracked
@@ -1468,7 +1483,7 @@ impl Walk {
                     self.count("stored");
                 }
                 // The same recorded events lead to the same decisions.
-                let mut replay = Run::new("run", "task", process);
+                let mut replay = Run::created("run", "task", process, self.world.focused);
                 for event in self.events {
                     replay.apply("run", event).unwrap();
                 }

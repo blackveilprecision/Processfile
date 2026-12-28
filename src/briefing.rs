@@ -306,11 +306,19 @@ impl Briefing<'_> {
             ));
         }
         if let Some(since) = &self.work.since {
-            line(format!(
-                "\nThe scope is what has changed since the last review, at {since}: `git diff {since} {}`. Review the affected behavior and \
-                 dependencies and the open findings. Look further only as far as that requires.",
-                self.commit
-            ));
+            line(if self.run.focused_rechecks() {
+                format!(
+                    "\nThe scope is what has changed since the last review, at {since}: `git diff {since} {}`. Review the affected behavior and \
+                     dependencies and the open findings. Look further only as far as that requires.",
+                    self.commit
+                )
+            } else {
+                format!(
+                    "\nThe scope is what has changed since the last review, at {since}: `git diff {since} {}`. Look at more \
+                     only as far as that affects it.",
+                    self.commit
+                )
+            });
         }
         if !failures.is_empty() {
             line("\nEarlier attempts of this stage did not count:\n".into());
@@ -362,6 +370,11 @@ impl Briefing<'_> {
                  commit them. What Git ignores is left out, unless you list it. Run what shows that it works. List in \
                  `files` every file that you meant to change, add or delete, with its path from the root of the repository: \
                  the reviewer sees where that differs from what has changed. Work of an earlier attempt may already be here."
+            }
+            Stage::Review if !self.run.focused_rechecks() => {
+                "Examine the change against the task, the plan and the code around it. Raise what is wrong as findings, each \
+                 with what goes wrong because of it, and evidence. Assess the listed files, which contain tests or decide \
+                 what is tested. An empty list of findings is a good answer if nothing is wrong."
             }
             Stage::Review => {
                 "Examine the change against the task, the plan and the code around it. Raise what is wrong as findings, each \

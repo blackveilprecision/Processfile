@@ -400,6 +400,7 @@ pub fn status_json(store: &Store, home: &Path, run: &Run) -> Result<Value, Failu
         "decide_for": run.decision_point().id(),
         "commands": if other_rules.is_none() { commands(run, facts.busy, grants,&facts.authorization) } else { Vec::new() },
         "counters": run.counters(),
+        "focused_rechecks": run.focused_rechecks(),
     });
     if let Some(entry) = run.authorization() {
         status["authorization"] = json!(entry);
@@ -434,6 +435,12 @@ pub fn status(out: &mut dyn Write, store: &Store, home: &Path, run: &Run) -> Res
         facts.target,
         run.process().base
     )?;
+    if run.focused_rechecks() {
+        writeln!(
+            out,
+            "  Rechecks:  focused (#53), recorded when the run was created"
+        )?;
+    }
     if let Some(candidate) = run.candidate() {
         writeln!(out, "  Candidate: {}", candidate.commit)?;
         if let (_, Some(repository), _) = store.open_run(run.id())? {

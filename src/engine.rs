@@ -355,7 +355,6 @@ impl TrackedFinding {
         if to.settled() && to != Disposition::Allowed {
             self.resolve_holds();
         }
-        self.cite(&basis);
         self.disposition = to;
         self.basis = basis;
         self.relies_on = match to.settled() {
@@ -376,7 +375,6 @@ impl TrackedFinding {
     }
 
     fn restate(&mut self, finding: Finding) {
-        self.cite(&finding.evidence);
         if !self.forms().any(|form| *form == finding) {
             self.restated.push(finding);
         }
@@ -689,6 +687,9 @@ pub struct Run {
     process: Process,
     /// This process or an earlier one of the run has a role for a real agent. It stays so, whatever became of the attempts.
     real_runtime: bool,
+    /// Focused rechecks (#53), as the machine settings said when the run was created. Off, the rules are those before #53.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    focused_rechecks: bool,
     status: Status,
     candidate: Option<Candidate>,
     evidence: Vec<Evidence>,
@@ -726,11 +727,17 @@ pub struct Run {
 
 impl Run {
     pub fn new(id: &str, task: &str, process: Process) -> Self {
+        Self::created(id, task, process, false)
+    }
+
+    /// A new run, with focused rechecks (#53) on or off for its whole life.
+    pub fn created(id: &str, task: &str, process: Process, focused_rechecks: bool) -> Self {
         let mut run = Run {
             authorization: None,
             id: id.into(),
             task: Digest::of(task),
             real_runtime: process.real_runtime,
+            focused_rechecks,
             process,
             status: Status::Running,
             candidate: None,
@@ -770,6 +777,11 @@ impl Run {
 
     pub fn process(&self) -> &Process {
         &self.process
+    }
+
+    /// Whether focused rechecks (#53) were enabled when the run was created.
+    pub fn focused_rechecks(&self) -> bool {
+        self.focused_rechecks
     }
 
     pub fn status(&self) -> &Status {
@@ -1413,10 +1425,11 @@ impl Run {
         });
         let mut raised_again: BTreeSet<_> = lost.collect();
         for raised in &review.findings {
-            if raised
-                .follow_up
-                .as_ref()
-                .is_none_or(|f| f.when.trim().is_empty() || f.action.trim().is_empty())
+            if self.focused_rechecks
+                && raised
+                    .follow_up
+                    .as_ref()
+                    .is_none_or(|f| f.when.trim().is_empty() || f.action.trim().is_empty())
             {
                 return Some("a finding lacks follow-up timing or action");
             }
@@ -1598,7 +1611,13 @@ impl Run {
         let blocking = self.process.blocking_severity;
         // Decide once per finding. A single answer must supply both value and new evidence.
         // Match later entries against earlier wording without counting this review's citations.
-        let mut forms = self.findings.clone();
+        // Without focused rechecks nothing is held, and every answer acts as before #53.
+        let focused = self.focused_rechecks;
+        let mut forms = if focused {
+            self.findings.clone()
+        } else {
+            BTreeMap::new()
+        };
         let mut actionable = BTreeMap::new();
         let grounded = |old: &TrackedFinding, evidence: &[Reference], value: &Option<String>| {
             value.as_ref().is_some_and(|v| !v.trim().is_empty())
@@ -1628,7 +1647,8 @@ impl Run {
             .findings
             .iter()
             .filter(|(id, old)| {
-                old.kind() != FindingKind::Validation
+                focused
+                    && old.kind() != FindingKind::Validation
                     && !self.basis_lost(old)
                     && !actionable.contains_key(id)
             })
@@ -1657,7 +1677,9 @@ impl Run {
             let Some(tracked) = self.findings.get_mut(id) else {
                 continue;
             };
-            tracked.cite(evidence);
+            if focused {
+                tracked.cite(evidence);
+            }
             if matches!(recheck, Recheck::Holds { .. }) && stands && tracked.disposition.settled() {
                 tracked.resolve_holds();
             }
@@ -1717,7 +1739,7 @@ impl Run {
                     Some(Relation::CausedByFixOf(id)) => Some(id),
                     _ => None,
                 };
-                self.track(finding, None, caused_by, follow_up);
+                self.track(finding, None, caused_by, follow_up.filter(|_| focused));
                 continue;
             };
             if gated.contains(&id)
@@ -1735,12 +1757,15 @@ impl Run {
                 });
                 continue;
             }
-            tracked.follow_up = follow_up;
             // An answer that leaves it closed would contradict this, and make the review incomplete.
             let reason = actionable
                 .get(&id)
                 .cloned()
                 .unwrap_or_else(|| again(&finding));
+            if focused {
+                tracked.follow_up = follow_up;
+                tracked.cite(&finding.evidence);
+            }
             tracked.restate(finding);
             tracked.seen(&commit, Some(reason), blocking);
         }
@@ -1754,7 +1779,7 @@ impl Run {
                     finding,
                     Some(item),
                     None,
-                    Some(FollowUp {
+                    focused.then(|| FollowUp {
                         when: "Before merge".into(),
                         action: "Restore or replace the validation".into(),
                     }),
@@ -1763,6 +1788,9 @@ impl Run {
             };
             // Another loss in the same place was not considered when the finding was settled.
             let reason = again(&finding);
+            if focused {
+                tracked.cite(&finding.evidence);
+            }
             tracked.restate(finding);
             tracked.seen(&commit, Some(reason), blocking);
         }
@@ -1815,8 +1843,18 @@ impl Run {
     }
 
     /// The earlier finding that is raised again: the one it names, otherwise prefer exact content before ignoring severity.
+    /// Without focused rechecks, only the one it names or one with exactly the same content, as before #53.
     fn earlier(&self, raised: &Raised) -> Option<FindingId> {
-        Self::earlier_in(&self.findings, raised)
+        if self.focused_rechecks {
+            return Self::earlier_in(&self.findings, raised);
+        }
+        if let Some(Relation::Continues(id)) = raised.relation {
+            return Some(id);
+        }
+        let mut findings = self.findings.iter();
+        findings
+            .find(|(_, tracked)| tracked.forms().any(|form| *form == raised.finding))
+            .map(|(id, _)| *id)
     }
 
     fn earlier_in(
@@ -1867,7 +1905,9 @@ impl Run {
             reopened: Vec::new(),
             seen_in: commit,
         };
-        tracked.cite(&tracked.finding.evidence.clone());
+        if self.focused_rechecks {
+            tracked.cite(&tracked.finding.evidence.clone());
+        }
         tracked.disposition = tracked.unchallenged(self.process.blocking_severity);
         let id = FindingId(self.findings.len() as u32 + 1);
         self.findings.insert(id, tracked);
@@ -1883,6 +1923,9 @@ impl Run {
                     && self.challenged.contains(&id)
                 {
                     let disposition = policy::after_challenge(tracked.kind(), &answer);
+                    if self.focused_rechecks {
+                        tracked.cite(&answer.evidence);
+                    }
                     tracked.settle(disposition, answer.evidence, relies_on);
                 }
             }
@@ -1899,6 +1942,9 @@ impl Run {
                     continue;
                 };
                 let (disposition, provisional) = policy::after_arbitration(tracked.kind(), &ruling);
+                if self.focused_rechecks {
+                    tracked.cite(&ruling.answer.evidence);
+                }
                 tracked.settle(disposition, ruling.answer.evidence, relies_on);
                 if provisional {
                     let evidence = tracked.basis.clone();
@@ -2408,7 +2454,7 @@ impl Run {
                     .map(ApprovalReason::Path),
             );
         }
-        for (id, tracked) in &self.findings {
+        for (id, tracked) in self.findings.iter().filter(|_| self.focused_rechecks) {
             if tracked.held.iter().any(|h| !h.resolved) {
                 reasons.insert(ApprovalReason::ReviewerDisagrees(*id));
             }

@@ -312,10 +312,11 @@ pub struct FollowUp {
 /// A finding as a review reports it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Raised {
-    /// Required even if a challenger decides later that this does not block.
+    /// Required even if a challenger decides later that this does not block, but only where the operator enabled focused
+    /// rechecks.
     #[serde(default)]
     pub follow_up: Option<FollowUp>,
-    /// What is new and what acting on it now gains.
+    /// What is new and what acting on it now gains. Only counts where the operator enabled focused rechecks.
     #[serde(default)]
     pub value: Option<String>,
     pub finding: Finding,
@@ -368,7 +369,7 @@ pub enum Recheck {
     },
     /// Something relevant to a settled finding changed.
     Reopened {
-        /// What is new and what acting on it now gains.
+        /// What is new and what acting on it now gains. Only counts where the operator enabled focused rechecks.
         #[serde(default)]
         value: Option<String>,
         evidence: Vec<Reference>,

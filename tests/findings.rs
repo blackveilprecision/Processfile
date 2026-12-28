@@ -316,8 +316,8 @@ fn settled_decision_is_kept_only_if_a_later_review_confirms_it() {
 
     let unconfirmed = Recheck::Holds { evidence: vec![] };
     let changed = Recheck::Reopened {
-        value: Some("Dependency changed".into()),
-        evidence: vec![Reference::Commit("dependency".into())],
+        evidence: evidence(),
+        value: None,
     };
     for recheck in [unconfirmed, changed] {
         let mut sim = next_review(recheck);
@@ -338,8 +338,8 @@ fn reopened_finding_is_challenged_again_even_for_the_same_candidate() {
     sim.decide(Action::Repeat(Review, "look closer".into()))
         .unwrap();
     let reopened = Recheck::Reopened {
-        value: Some("Dependency changed".into()),
-        evidence: vec![Reference::Commit("dependency".into())],
+        evidence: evidence(),
+        value: None,
     };
     sim.returns(Review, review(vec![], vec![(1, reopened)]));
     sim.returns(Challenge, challenge(vec![(1, Conclusion::Confirmed)]));
@@ -500,12 +500,7 @@ fn other_words_can_make_a_finding_more_severe_but_never_less() {
     };
     let continues = |severity| {
         let raised = (with(severity), Relation::Continues(FindingId(1)));
-        let StageResult::Review(mut review) = review_of(vec![raised], vec![]) else {
-            unreachable!()
-        };
-        review.findings[0].value = Some("A new caller makes this common".into());
-        review.findings[0].finding.evidence = evidence();
-        StageResult::Review(review)
+        review_of(vec![raised], vec![])
     };
     // Too harmless to be challenged at first.
     let mut sim = Sim::new();
@@ -592,6 +587,10 @@ fn replaced_by(sim: &Sim, checks: &[&str], rechecks: Vec<(u32, Recheck)>) -> Sta
 
 /// Adds advisory checks: two after the implementation, one before the merge, and one at both times.
 fn advised() -> Sim {
+    advised_as(false)
+}
+
+fn advised_as(focused: bool) -> Sim {
     let mut process = process("base");
     for (name, triggers) in [
         ("first", vec![Trigger::PostImplementation]),
@@ -606,7 +605,10 @@ fn advised() -> Sim {
         };
         process.checks.insert(name.into(), check);
     }
-    Sim::with(process)
+    match focused {
+        true => Sim::focused_with(process),
+        false => Sim::with(process),
+    }
 }
 
 /// What checks said instead of passing. `None` stands for nothing at all.
@@ -1002,8 +1004,8 @@ fn review_cannot_raise_a_finding_and_leave_it_closed() {
             "reopened" => vec![(
                 1,
                 Recheck::Reopened {
-                    evidence: vec![Reference::Commit("changed".into())],
-                    value: Some("Changed dependency".into()),
+                    evidence,
+                    value: None,
                 },
             )],
             _ => vec![],
@@ -1038,12 +1040,6 @@ fn review_cannot_raise_a_finding_and_leave_it_closed() {
                 if contradiction {
                     assert!(failure.unwrap().contains("raised again"), "{case}");
                     assert_eq!(sim.run.findings(), &old, "{case}");
-                } else if before.settled()
-                    && answer == "none"
-                    && raised.0.kind == FindingKind::Ordinary
-                {
-                    assert_eq!(tracked.disposition, before, "{case}");
-                    assert_eq!(tracked.held.len(), 1);
                 } else if before == blocking {
                     // It is still there, and still has to be fixed.
                     assert_eq!(tracked.disposition, blocking, "{case}");
@@ -1180,8 +1176,8 @@ fn more_permissive_target_releases_no_finding_that_counted() {
         let reopened = vec![(
             1,
             Recheck::Reopened {
-                value: Some("Dependency changed".into()),
-                evidence: vec![Reference::Commit("dependency".into())],
+                evidence: evidence(),
+                value: None,
             },
         )];
         sim.returns(
@@ -1519,11 +1515,19 @@ fn result_of(sim: &Sim, name: &str) -> Reference {
 /// A run that waits for approval, after its only finding was closed because of these checks, and of a file if that is said.
 /// All advisory checks passed, except for these.
 fn closed_by(way: Closed, named: &[&str], file: bool, except: &[&str]) -> Sim {
+    closed_after(advised(), way, named, file, except)
+}
+
+/// The same, in a run with focused rechecks (#53).
+fn focused_closed_by(way: Closed, named: &[&str], file: bool, except: &[&str]) -> Sim {
+    closed_after(advised_as(true), way, named, file, except)
+}
+
+fn closed_after(mut sim: Sim, way: Closed, named: &[&str], file: bool, except: &[&str]) -> Sim {
     let failed: Vec<_> = except
         .iter()
         .map(|name| (*name, Some(CheckStatus::Failed)))
         .collect();
-    let mut sim = advised();
     for commit in ["one", "two"] {
         sim.returns(Implement, needing_approval(commit));
         sim.returns(Test, StageResult::Test(results(&EARLY, &failed)));
@@ -1907,7 +1911,7 @@ fn personal(sim: &Sim) {
 fn one_grounded_answer_sends_the_whole_objection_to_challenge() {
     for two_raised in [false, true] {
         for fresh_first in [false, true] {
-            let mut sim = closed_by(Closed::Refuted, &[], true, &[]);
+            let mut sim = focused_closed_by(Closed::Refuted, &[], true, &[]);
             let answer = |raised, fresh: bool| {
                 let refs = if fresh {
                     vec![Reference::Commit("caller".into())]
@@ -1950,7 +1954,7 @@ fn delegable(sim: &Sim) {
 #[test]
 fn supported_confirmation_resolves_only_the_held_disagreement() {
     for way in [Closed::Refuted, Closed::Allowed] {
-        let mut sim = closed_by(way, &[], true, &[]);
+        let mut sim = focused_closed_by(way, &[], true, &[]);
         sim.decide(Action::Repeat(Review, "again".into())).unwrap();
         sim.returns(Review, repeat(true, evidence(), None));
         sim.drive();
@@ -1987,7 +1991,7 @@ fn supported_confirmation_resolves_only_the_held_disagreement() {
 #[test]
 fn held_evidence_is_not_new_on_the_next_review() {
     for raised in [true, false] {
-        let mut sim = closed_by(Closed::Refuted, &[], true, &[]);
+        let mut sim = focused_closed_by(Closed::Refuted, &[], true, &[]);
         let first = vec![Reference::Commit("caller".into())];
         let gain = Some("The changed dependency breaks its caller");
         for (i, answer) in [
@@ -2043,7 +2047,7 @@ fn held_evidence_is_not_new_on_the_next_review() {
 
 #[test]
 fn citations_survive_holds_and_arbitration() {
-    let mut sim = Sim::new();
+    let mut sim = Sim::focused();
     sim.returns(Review, review(vec![finding("f")], vec![]));
     sim.returns(Challenge, challenge(vec![(1, Conclusion::Uncertain)]));
     let mut ruling = arbitrate(vec![(1, Conclusion::Nonblocking, Choice::Proceed)]);
@@ -2086,7 +2090,7 @@ fn held_wording_matches_without_raising_severity_on_refresh() {
         severity: Severity::Low,
         ..finding(s)
     };
-    let mut sim = Sim::new();
+    let mut sim = Sim::focused();
     sim.returns(Review, review(vec![low("original")], vec![]));
     sim.until(PreMerge);
     sim.decide(Action::Repeat(Review, "check".into())).unwrap();
@@ -2134,7 +2138,7 @@ fn validation_and_distinct_findings_still_get_a_challenge() {
         (FindingKind::Validation, FindingKind::Ordinary),
     ] {
         for severity in [Severity::Low, Severity::High] {
-            let mut sim = Sim::new();
+            let mut sim = Sim::focused();
             let first = Finding {
                 kind: initial,
                 severity,
@@ -2184,7 +2188,7 @@ fn timing_and_action_are_required_even_before_a_nonblocking_ruling() {
             action: "".into(),
         }),
     ] {
-        let mut sim = Sim::new();
+        let mut sim = Sim::focused();
         let StageResult::Review(mut r) = review(vec![finding("f")], vec![]) else {
             unreachable!()
         };
@@ -2204,7 +2208,7 @@ fn timing_and_action_are_required_even_before_a_nonblocking_ruling() {
 
 #[test]
 fn held_defect_requires_a_person_until_review_verifies_the_fix() {
-    let mut sim = Sim::new();
+    let mut sim = Sim::focused();
     sim.returns(Review, review(vec![finding("f")], vec![]));
     sim.returns(Challenge, challenge(vec![(1, Conclusion::Refuted)]));
     sim.until(PreMerge);
@@ -2233,7 +2237,7 @@ fn held_defect_requires_a_person_until_review_verifies_the_fix() {
 #[test]
 fn renewed_challenge_resolves_history_but_preserves_validation_safeguards() {
     for validation in [false, true] {
-        let mut sim = closed_by(Closed::Refuted, &[], true, &[]);
+        let mut sim = focused_closed_by(Closed::Refuted, &[], true, &[]);
         sim.decide(Action::Repeat(Review, "again".into())).unwrap();
         sim.returns(Review, repeat(true, evidence(), None));
         sim.drive();
@@ -2278,4 +2282,52 @@ fn renewed_challenge_resolves_history_but_preserves_validation_safeguards() {
             delegable(&sim);
         }
     }
+}
+
+/// Without focused rechecks (#53), which is the default, the rules before them apply: a review needs no follow-up, a bare
+/// repetition reopens a settled finding, nothing is held, and the new fields change nothing.
+#[test]
+fn without_focused_rechecks_the_earlier_rules_apply() {
+    assert!(!processfile::settings::Settings::default().focused_rechecks);
+    assert!(!Sim::new().run.focused_rechecks());
+    assert!(Sim::focused().run.focused_rechecks());
+
+    let mut sim = Sim::new();
+    let StageResult::Review(mut r) = review(vec![finding("f")], vec![]) else {
+        unreachable!()
+    };
+    r.findings[0].follow_up = None;
+    sim.returns(Review, StageResult::Review(r));
+    sim.returns(Challenge, challenge(vec![(1, Conclusion::Nonblocking)]));
+    assert_eq!(
+        sim.drive(),
+        [
+            Plan, CheckPlan, Implement, Test, Review, Challenge, PreMerge, Merge
+        ]
+    );
+    assert_eq!(sim.run.findings()[&FindingId(1)].follow_up, None);
+
+    // The same answers, without and with what only focused rechecks look at.
+    let answered = |raised: bool, filled: bool| {
+        let mut sim = closed_by(Closed::Refuted, &[], true, &[]);
+        let value = filled.then_some("A new caller fails");
+        let StageResult::Review(mut r) = repeat(raised, evidence(), value) else {
+            unreachable!()
+        };
+        for raised in &mut r.findings {
+            raised.follow_up = follow_up().filter(|_| filled);
+        }
+        sim.decide(Action::Repeat(Review, "again".into())).unwrap();
+        sim.returns(Review, StageResult::Review(r));
+        sim.until(Challenge);
+        sim.run.findings()[&FindingId(1)].clone()
+    };
+    for raised in [true, false] {
+        let bare = answered(raised, false);
+        assert_eq!(bare.disposition, Disposition::Open, "{raised}");
+        assert_eq!(bare.reopened.len(), 1);
+        assert!(bare.held.is_empty() && bare.cited.is_empty() && bare.follow_up.is_none());
+        assert_eq!(answered(raised, true), bare);
+    }
+    // A minor finding continued as blocking: other_words_can_make_a_finding_more_severe_but_never_less.
 }

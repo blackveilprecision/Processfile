@@ -19,6 +19,8 @@ pub struct Settings {
     /// Who may act in the user's place (§10).
     pub delegates: Vec<Grant>,
     pub authorizations: Vec<Authorization>,
+    /// Focused rechecks of #53 (docs/review-value.md) for runs created from now on. Off by default. It grants nothing.
+    pub focused_rechecks: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

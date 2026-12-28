@@ -33,7 +33,7 @@ One Rust executable, no daemon. `engine` and `policy` make every decision, witho
 
 `Processfile.yaml` sets format `version`, `target` branch, named `runtimes` (`type: codex` or `claude-code`, optionally `model`), `runtime` and `prompt` of all `roles` (`planner`, `plan_checker`, `implementer`, `reviewer`, `challenger`, `arbiter`), and `checks`, each with `command`, `run_on` (§9) and `required` status. Optional are `research`, `tests`, `review`, `approval`, `limits` (§4) and every `timeout` ([example](../examples/rust-project/Processfile.yaml)).
 
-**Machine settings** (`settings.yaml` beside engine state) are operator-controlled, outside the repository. `writable` adds writable locations (§6). Only here may operators grant delegation (`delegates`) and select one independent delegate (§10). Independent local 2.3 opt-ins enable dispatch, recovery (§12) and overlap (§9).
+**Machine settings** (`settings.yaml` beside engine state) are operator-controlled, outside the repository. `writable` adds writable locations (§6). Only here may operators grant delegation (`delegates`) and select one independent delegate (§10). Independent local opt-ins enable 2.3 dispatch, recovery (§12), overlap (§9) and focused rechecks (§7, recorded per run).
 
 Unknown or repeated settings are errors. Without `allow_no_required_checks`, at least one check must be required. Limits go to 100 (`stage_attempts` 1000), timeouts to 24h (default 30m). `blocking_severity` defaults to `high`, `feedback` (items retained per attempt) to 3.
 
@@ -85,11 +85,11 @@ After a run, what only `work` has (uncommitted files, staged content, stashes, c
 
 **Scope.** Initial, new-plan, new-base and person-requested reviews cover everything. Others cover changes since last review, affected behavior and dependencies, retaining unchanged items' assessments. Every review must answer, with evidence, each blocking finding that is open or was settled without a fix, even after a replan.
 
-**Identity.** Reviewers classify findings as new, continued or caused by an earlier fix, with follow-up timing and action. The engine checks feasibility alone, never meanings.
+**Identity.** Reviewers classify findings as new, continued or caused by an earlier fix. The engine checks feasibility alone, never meanings.
 
-Repeating a finding settled without a fix, or escalating a minor one to blocking, requires one answer about it with value assessment and previously uncited followable evidence. Otherwise repetitions are **held** separately, preserving disposition and severity until supported confirmation, fix or definitive settlement. Validation claims and findings losing supporting checks bypass holds.
+With focused rechecks, findings carry follow-up timing and action. Repeating one settled without a fix, or escalating a minor one to blocking, requires an answer combining value assessment and previously uncited followable evidence. Otherwise repetitions are **held** separately, preserving disposition and severity until supported confirmation, fix or definitive settlement. Validation claims and findings losing supporting checks bypass holds.
 
-Except when held, continued findings retain number, descriptions and at least severity. Closed ones reopen, recording candidate, reason and previous standing.
+Unless held, continued findings retain number, descriptions and at least severity. Closed ones reopen, recording candidate, reason and previous standing.
 
 **Evidence** refers to a file and lines, commit, check result, attempt or artifact. The engine marks references unresolvable for the examined candidate. Explanation alone supports nothing; the next participant judges the rest.
 
@@ -167,8 +167,8 @@ At recording, verify reasons, permissions and identifier (§4, including grant a
 The **merge**:
 
 1. In the clone, create the merge commit (parents: target, candidate; tree: the candidate's). Fetch it into the user's repository under a private reference.
-2. Lock the index of every checkout of the target, with this merge's unique mark. If an update would touch local changes or untracked or ignored files, pause, changing nothing.
-3. Record both commits, then move the branch, only if still at the base. This is the merge. The same transaction creates one run reference before the move and another after it.
+2. Lock every target checkout's index with this merge's unique mark. If an update would touch local changes or untracked or ignored files, pause, changing nothing.
+3. Record both commits, then move the branch, only if still at the base. This is the merge. The same transaction creates run references before and after the move.
 4. For each checkout, hold `HEAD` and the branch. Update its files if it is the same worktree, on target at the merge, and step 2 still finds no obstacle. Otherwise report it pending; the merge stands.
 
 **Interrupted merge.** Step 3's references show whether this merge moved the target. If Git died between updates, a person decides. Repeat if no merge occurred. Never repeat a completed merge, even if undone. Complete step 4 and report any reversal. Cancelling stops only unmerged runs. Remove only leftover locks with this merge's mark. Otherwise tell a person what to do.

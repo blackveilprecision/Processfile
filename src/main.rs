@@ -490,6 +490,9 @@ fn run(input: &Path, target: Option<&str>, reserve: bool) -> Result<u8, Trouble>
     let home = home()?;
     executor::confinable(&git, &home).map_err(Invalid)?;
     executor::startable(&git, &home, &definition.config).map_err(Invalid)?;
+    let focused_rechecks = processfile::settings::Settings::read(&home)
+        .map_err(Invalid)?
+        .focused_rechecks;
     let mut store = Store::open(&home)?;
     store.save_snapshot(&definition.snapshot)?;
     let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
@@ -500,7 +503,10 @@ fn run(input: &Path, target: Option<&str>, reserve: bool) -> Result<u8, Trouble>
         "Run {id} on `{}` at {}",
         definition.config.target, process.base
     );
-    store.create(&id, &task, process, Some(&repository))?;
+    store.create(&id, &task, process, Some(&repository), focused_rechecks)?;
+    if focused_rechecks {
+        println!("Focused rechecks: on (recorded for this run)");
+    }
     if reserve {
         println!(
             "Reserved. Set authorizations in settings.yaml and use processfile authorize {id} before processfile resume {id}."

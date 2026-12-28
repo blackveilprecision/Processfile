@@ -117,7 +117,7 @@ An implementer that is started again finds its files as they were, in the same s
 
 `limits.retries` changes the number of repetitions. Being cut off never uses up the retries of failures, or the other way round, but every start of a CLI uses your subscription.
 
-After a correction, review focuses on changed behavior, dependencies and open findings. `processfile report <run>` shows follow-ups and any [repeated objections that need your decision](docs/review-value.md).
+With `focused_rechecks: true` in `settings.yaml`, which is off by default, new runs get focused rechecks: after a correction, review focuses on changed behavior, dependencies and open findings, and a repetition without new grounds is held for your decision (`ReviewerDisagrees`, never delegable) instead of starting a round. `processfile report <run>` shows follow-ups and held repetitions. Remove the key to disable it for later runs. [How it works](docs/review-value.md).
 
 ### Let somebody else approve
 
