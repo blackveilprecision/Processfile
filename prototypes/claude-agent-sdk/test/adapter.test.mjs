@@ -235,35 +235,88 @@ test('each required file needs its own successful read', async t => {
   assert.equal((await run()).status, 'unknown')
   events[2].message.content.push({ type: 'tool_use', id: 'second', name: 'Read',
     input: { file_path: request.isolationHelper } })
-  events[3].message.content.push({ type: 'tool_result', tool_use_id: 'second', content: readFileSync(request.isolationHelper, 'utf8') })
+  const second = transcript(request.isolationHelper, 'plan-1', readFileSync(request.isolationHelper, 'utf8'))[3]
+  second.message.content[0].tool_use_id = 'second'
+  events.splice(4, 0, second)
   assert.equal((await run()).status, 'answered')
 })
 
 test('a partial Read cannot certify a multiline input', async t => {
   const { request, events, run } = setup(t)
-  const text = 'Greet a visitor\nInclude their name'
-  writeFileSync(request.inputs[0], text)
+  const full = events[3]
+  assert.equal(full.message.content[0].content, '     1→alpha\n     2→beta\n     3→')
+  assert.deepEqual(full.tool_use_result.file, { filePath: request.inputs[0],
+    content: 'alpha\nbeta\n', startLine: 1, numLines: 3, totalLines: 3 })
   events[2].message.content[0].input.limit = 1
+  events[3] = transcript(request.inputs[0], 'plan-1', 'alpha')[3]
+  events[3].tool_use_result.file.totalLines = 3
   const partial = await run()
   assert.equal(partial.status, 'unknown')
   assert.equal(partial.inputs[0].read, false)
   assert.equal(partial.answer, null)
   delete events[2].message.content[0].input.limit
-  events[3].message.content[0].content = text
+  events[3] = full
   assert.equal((await run()).status, 'answered')
 })
 
-for (const [name, options, content] of [
-  ['past EOF', { offset: 100000 }, 'File shorter than offset'],
-  ['default truncation', {}, 'Greet'],
-  ['missing content', {}, undefined],
-  ['range with apparent full content', { limit: 1 }, 'Greet a visitor'],
+test('Read evidence preserves UTF-8 bytes and line endings', async t => {
+  const { request, run } = setup(t)
+  const path = request.inputs[0]
+  writeFileSync(path, 'café\r\n')
+  const read = text => run(fake(transcript(path, 'plan-1', text)))
+  assert.equal((await read('café\n')).status, 'unknown')
+  assert.equal((await read('café\r\n')).status, 'answered')
+})
+
+for (const [name, change] of [
+  ['past EOF', (e, f, use) => {
+    use.input.offset = 100000
+    e[3].message.content[0].content = 'File shorter than offset'
+  }],
+  ['range with apparent full content', (e, f, use) => use.input.limit = 1],
+  ['page range', (e, f, use) => use.input.pages = '1'],
+  ['numbered display alone', e => delete e[3].tool_use_result],
+  ['raw display alone', (e, f) => {
+    e[3].message.content[0].content = f.content
+    delete e[3].tool_use_result
+  }],
+  ['malformed output', e => e[3].tool_use_result = null],
+  ['non-text output', e => e[3].tool_use_result.type = 'image'],
+  ['missing file', e => delete e[3].tool_use_result.file],
+  ['wrong path', (e, f) => f.filePath += '.other'],
+  ['wrong Read path', (e, f, use) => use.input.file_path = './task.md'],
+  ['wrong session', e => e[3].session_id = 'other'],
+  ['missing session', e => delete e[2].session_id],
+  ['missing result session', e => delete e[3].session_id],
+  ['wrong id', e => e[3].message.content[0].tool_use_id = 'other'],
+  ['reused id', e => e.splice(4, 0, e[2])],
+  ['duplicate result', e => e.splice(4, 0, e[3])],
+  ['conflicting error', e => {
+    const error = structuredClone(e[3])
+    error.message.content[0].is_error = true
+    e.splice(4, 0, error)
+  }],
+  ['ambiguous result', e => e[3].message.content.push({ type: 'tool_result', tool_use_id: 'other' })],
+  ['malformed success', e => e[3].message.content[0].is_error = 0],
+  ['missing display', e => delete e[3].message.content[0].content],
+  ['missing content', (e, f) => delete f.content],
+  ['non-string content', (e, f) => f.content = [f.content]],
+  ['wrong content', (e, f) => f.content = 'alpha\nBeta\n'],
+  ['default truncation', (e, f) => Object.assign(f, { content: 'alpha', numLines: 1, totalLines: 1 })],
+  ['token cap', (e, f) => f.truncatedByTokenCap = true],
+  ['non-text flag', (e, f) => f.notText = 'not_utf8'],
+  ['conflicting output', e => e[3].tool_use_result.error = 'denied'],
+  ['wrong start', (e, f) => f.startLine = 2],
+  ['wrong total', (e, f) => f.totalLines = 4],
+  ['string count', (e, f) => f.numLines = '3'],
+  ['zero counts', (e, f) => f.numLines = f.totalLines = 0],
+  ['trailing empty line omitted', (e, f) => f.numLines = f.totalLines = 2],
 ]) test('insufficient Read evidence: ' + name, async t => {
   const { events, run } = setup(t)
-  Object.assign(events[2].message.content[0].input, options)
-  events[3].message.content[0].content = content
+  change(events, events[3].tool_use_result.file, events[2].message.content[0])
   const result = await run()
   assert.equal(result.status, 'unknown')
+  assert.equal(result.inputs[0].read, false)
   assert.equal(result.answer, null)
 })
 

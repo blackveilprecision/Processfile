@@ -19,9 +19,9 @@ const elapsed = start => Math.round(performance.now() - start)
 
 function script(name, path, n) {
   const resumed = name === 'resume' && n === 2
-  const events = transcript(path, resumed ? 'plan-1' : 'plan-' + n)
+  const events = transcript(path, resumed ? 'plan-1' : 'plan-' + n,
+    read(join(repo, 'examples/greeting/approval.md')))
   const [init, limit, , , result] = events
-  events[3].message.content[0].content = read(join(repo, 'examples/greeting/approval.md'))
   if (name === 'no read') events.splice(2, 2)
   if (name === 'prose') delete result.structured_output
   if (name === 'overage') limit.rate_limit_info.isUsingOverage = true

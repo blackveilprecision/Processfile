@@ -108,13 +108,23 @@ zero. The turn deadline and cancellation still apply while waiting. Without
 a supplied deadline the prototype waits up to 30 seconds after the result.
 A signal, forced exit or unconfirmed termination cannot produce an answer.
 
-Each required input needs a Read on its resolved path without offset, limit
-or pages. The matching successful tool result must contain a text string whose
-UTF-8 bytes equal the entire file captured at preflight. This conservative
-offline check rejects chunks, notices and decorated output such as numbered
-lines. It shows the synthetic tool returned the file. It cannot prove
-the model used or understood it, or authenticate the transcript. The current
-CLI adapter discards these events. Both paths sum model tokens including cache
+Each required input needs a unique Read ID in the turn's session, the exact
+resolved path and no denial, offset, limit or pages. A user event in that
+session must carry a single successful matching `tool_result`. Reused IDs
+and duplicate results invalidate that evidence. The block's text is for
+display and may have line numbers. The adapter never strips them or uses
+display text as proof of the file's bytes.
+
+The SDK types the user event's top-level `tool_use_result` as `unknown`.
+The prototype accepts only a complete text result with the same file path,
+`startLine` 1 and positive `numLines` and `totalLines` equal to the number
+of elements after splitting `file.content` on LF, including a final empty
+element. The UTF-8 bytes must match the preflight snapshot exactly. A token
+cap flag indicating truncation, unexpected fields or missing evidence leave
+the read unverified. This checks what the synthetic tool returned. It cannot
+authenticate the transcript or prove the model used the file.
+
+The current CLI adapter discards these events. Both paths sum model tokens including cache
 writes and reads in input. Unknown totals stay null. Estimated cost is in
 millionths of a dollar. The SDK passes through session totals, while the
 engine subtracts prior usage of the same CLI session.

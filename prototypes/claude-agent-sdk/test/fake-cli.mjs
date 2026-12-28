@@ -5,6 +5,8 @@ import { createHash } from 'node:crypto'
 import { copyFileSync, chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
+const sample = 'alpha\nbeta\n'
+
 export function fixture(root) {
   const dir = name => {
     const path = join(root, name)
@@ -13,7 +15,7 @@ export function fixture(root) {
   }
   const cwd = dir('work')
   const input = join(cwd, 'task.md')
-  writeFileSync(input, 'Greet a visitor')
+  writeFileSync(input, sample)
   function executable(name) {
     const path = join(root, name)
     copyFileSync(new URL('../../../tests/fakes/none.sh', import.meta.url), path)
@@ -31,7 +33,10 @@ export function fixture(root) {
   return { request, ledger: { directory: dir('ledger'), limit: 2 } }
 }
 
-export function transcript(path, session_id = 'plan-1') {
+export function transcript(path, session_id = 'plan-1', content = sample) {
+  const lines = content.split('\n')
+  const display = lines.map((line, i) => String(i + 1).padStart(6) + '→' + line).join('\n')
+  const file = { filePath: path, content, startLine: 1, numLines: lines.length, totalLines: lines.length }
   const model = 'claude-sonnet-5-6'
   const tokens = (inputTokens, outputTokens, cacheReadInputTokens, cacheCreationInputTokens) =>
     ({ inputTokens, outputTokens, cacheReadInputTokens, cacheCreationInputTokens })
@@ -42,8 +47,8 @@ export function transcript(path, session_id = 'plan-1') {
       { type: 'tool_use', name: 'Read', id: 'read', input: { file_path: path } },
     ] } },
     { type: 'user', message: { role: 'user', content: [
-      { type: 'tool_result', tool_use_id: 'read', content: 'Greet a visitor' },
-    ] } },
+      { type: 'tool_result', tool_use_id: 'read', content: display },
+    ] }, tool_use_result: { type: 'text', file } },
     { type: 'result', subtype: 'success', is_error: false, total_cost_usd: 0.0125,
       modelUsage: { [model]: tokens(5, 50, 1000, 200), 'claude-haiku-5-5': tokens(1, 2, 0, 0) },
       structured_output: { content: 'THE PLAN: greet.sh accepts a name.', missing_information: null,

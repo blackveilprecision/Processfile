@@ -13,10 +13,13 @@ Cargo and project checks at the repository root.
 - `sh "$G" sh -c 'command -v claude codex'` resolved both temporary stubs.
 - `sh "$G" npm ci` installed 104 packages. The optional native CLI was absent.
 - `sh "$G" npm test` and `sh "$G" bwrap --unshare-net --dev-bind / / npm test`
-  each passed 48 tests after review. Seven new cases failed on the earlier
-  adapter. The suite now checks exact multiline content, ranged and truncated
-  reads, clean exit 2.5 seconds after the result, delayed nonzero and signal
-  exits, timeout, cancellation and failure to confirm termination.
+  each passed 77 tests. Nine cases failed when the numbered fixtures were
+  first run against the previous adapter, including a complete read rejected
+  and a raw display accepted without structured evidence. Tests cover
+  mismatched paths, sessions, IDs, counts and bytes, ambiguous results,
+  restricted and truncated reads, clean exit 2.5 seconds after the result,
+  delayed nonzero and signal exits, timeout, cancellation and failure to
+  confirm termination.
   In the original suite, changing the refusal to an answer and disabling the
   evidence check locally failed six tests. Both changes were reverted.
   The empty input regression also failed before preflight rejected that case.
@@ -33,6 +36,17 @@ Cargo and project checks at the repository root.
 - `sh "$G" sh scripts/check.sh` passed on Linux, including the paired demos.
   The unchanged architecture document triggered its existing size warning
   at 3,499 words, within the 3,500-word limit.
+
+## Read evidence
+
+The review reported numbered display text in 31 complete reads with CLI
+2.1.352. The synthetic fixture pairs that display format with a top-level
+`tool_use_result` for `alpha\nbeta\n` (three lines including the final empty
+line). The installed SDK's `sdk.d.ts` declares this field as unknown on
+`SDKUserMessage`. Its `sdk-tools.d.ts` describes the text variant of
+`FileReadOutput`, including the optional `truncatedByTokenCap` flag.
+The offline tests exercise this shape through the SDK. Compatibility with
+the pinned SDK's expected CLI 2.1.358 remains unverified.
 
 ## Matched cases
 
@@ -51,13 +65,13 @@ interventions are unknown because the SDK runs without an engine.
 
 | Case | CLI | CLI interventions | SDK |
 |---|---|---:|---|
-| Answer | completed · 496 · 1 · 1206/1000/52 | 0 | answered · 14 · 1 · 1206/1000/52 |
-| No read | completed · 486 · 1 · 1206/1000/52 | 0 | unknown · 4 · 1 · 1206/1000/52 |
-| Prose only | retries exhausted · 539 · 2 · 2412/2000/104 | 1 | incomplete · 3 · 1 · 1206/1000/52 |
-| Rejected, then resumed | usage limit then completed · 668 · 2 · 1306/1000/72 | 1 | usage_limited then answered · 9 · 2 · 1306/1000/72 |
-| Overage | usage limit · 332 · 1 · 1206/1000/52 | 1 | usage_limited · 4 · 1 · — |
-| Unknown failure | blocked · 366 · 1 · — | 1 | unknown · 3 · 1 · — |
-| Missing executable | refused before run · 141 · 0 · — | 1 | infrastructure · 0 · 0 · — |
+| Answer | completed · 408 · 1 · 1206/1000/52 | 0 | answered · 11 · 1 · 1206/1000/52 |
+| No read | completed · 405 · 1 · 1206/1000/52 | 0 | unknown · 3 · 1 · 1206/1000/52 |
+| Prose only | retries exhausted · 432 · 2 · 2412/2000/104 | 1 | incomplete · 3 · 1 · 1206/1000/52 |
+| Rejected, then resumed | usage limit then completed · 564 · 2 · 1306/1000/72 | 1 | usage_limited then answered · 9 · 2 · 1306/1000/72 |
+| Overage | usage limit · 295 · 1 · 1206/1000/52 | 1 | usage_limited · 2 · 1 · — |
+| Unknown failure | blocked · 290 · 1 · — | 1 | unknown · 3 · 1 · — |
+| Missing executable | refused before run · 89 · 0 · — | 1 | infrastructure · 0 · 0 · — |
 | Unwritable configuration | — | — | infrastructure · 0 · 0 · — |
 
 CLI starts exclude login/version probes and the unscripted check_plan pause

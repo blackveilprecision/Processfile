@@ -25,6 +25,18 @@ function file(path, mode) {
   return realpathSync(path)
 }
 
+// SDKUserMessage.tool_use_result is unknown. The block content is display text.
+function completeRead(output, path, bytes) {
+  const { type, file, ...extra } = output ?? {}
+  if (type !== 'text' || !file || Object.keys(extra).length) return false
+  const { filePath, content, startLine, numLines, totalLines, truncatedByTokenCap = false,
+    ...unknown } = file
+  return filePath === path && startLine === 1 && truncatedByTokenCap === false &&
+    !Object.keys(unknown).length && typeof content === 'string' && content.isWellFormed() &&
+    numLines > 0 && numLines === totalLines && numLines === content.split('\n').length &&
+    bytes.equals(Buffer.from(content, 'utf8'))
+}
+
 function takeSlot({ directory, limit }) {
   for (let i = 1; i <= limit; i++) {
     try {
@@ -69,7 +81,8 @@ export async function runTurn(r, { transport, ledger } = {}) {
     return finish('infrastructure', error.message)
   }
 
-  const pending = new Map()
+  // Keep consumed IDs until the terminal result. A duplicate invalidates earlier evidence.
+  const uses = new Map()
   const denied = new Set()
   function permitted(name, input) {
     if (name !== 'Read' || typeof input?.file_path !== 'string') return
@@ -142,24 +155,32 @@ export async function runTurn(r, { transport, ledger } = {}) {
         out.resetsAt = rejected || paid ? limit.resetsAt ?? null : null
         if (paid) stop('usage_limited')
       }
+      const sameSession = typeof out.sessionId === 'string' && event.session_id === out.sessionId
       if (event.type === 'assistant') {
         if (event.error === 'rate_limit') rejected = true
-        for (const block of event.message.content ?? [])
-          if (block.type === 'tool_use' && block.id &&
-              block.input?.offset === undefined && block.input?.limit === undefined &&
-              block.input?.pages === undefined)
-            pending.set(block.id, permitted(block.name, block.input))
+        for (const block of event.message.content ?? []) {
+          if (block.type !== 'tool_use') continue
+          const { id, input, name } = block
+          const path = input?.file_path
+          const valid = sameSession && !event.error && typeof id === 'string' && id.trim() &&
+            !uses.has(id) && required.has(path) && permitted(name, input) === path &&
+            input.offset === undefined && input.limit === undefined && input.pages === undefined
+          uses.set(id, valid ? { path, read: false } : null)
+        }
       }
       if (event.type === 'user' && Array.isArray(event.message.content)) {
-        for (const block of event.message.content) {
-          if (block.type !== 'tool_result') continue
+        const results = event.message.content.filter(block => block.type === 'tool_result')
+        for (const block of results) {
           const id = block.tool_use_id
-          const path = pending.get(id)
-          pending.delete(id)
-          if (block.is_error || denied.has(id) || typeof block.content !== 'string') continue
-          for (const input of out.inputs)
-            if (path === input.path && required.get(path).equals(Buffer.from(block.content)))
-              input.read = true
+          const use = uses.get(id)
+          if (!use || use.read || results.length !== 1 || !sameSession || event.error ||
+              (block.is_error !== undefined && block.is_error !== false) ||
+              typeof block.content !== 'string' || !block.content ||
+              !completeRead(event.tool_use_result, use.path, required.get(use.path))) {
+            uses.set(id, null)
+          } else {
+            use.read = true
+          }
         }
       }
       if (event.type === 'result') {
@@ -194,6 +215,10 @@ export async function runTurn(r, { transport, ledger } = {}) {
     return finish('incomplete', reason)
   if (!good || mismatch || !out.sessionId || result.session_id !== out.sessionId ||
       (r.continues && r.continues !== out.sessionId)) return finish('unknown', reason)
+  for (const [id, use] of uses)
+    if (use?.read && !denied.has(id))
+      for (const input of out.inputs)
+        if (input.path === use.path) input.read = true
   if (out.inputs.some(i => !i.read)) return finish('unknown', 'missing read evidence')
   out.answer = result.structured_output
   return finish('answered')
