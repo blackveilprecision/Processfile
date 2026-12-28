@@ -152,7 +152,7 @@ delegates:
     allow_reasons: [broken_compatibility, lasting_consequences]
 ```
 
-Every reason must be covered. Unclassified paths and real runtimes need no opt-in. Security, data loss, protected paths (including trusted and shared files), disputed validation, provisionally allowed findings and missing required checks always stay with you. `may` still limits the actions. Nothing becomes automatic.
+Every reason must be covered. Unclassified paths and real runtimes need no opt-in. Security, data loss, `human_paths`, shared files, disputed validation, provisionally allowed findings and missing required checks always stay with you. Trusted files have one exception below. `may` still limits the actions. Nothing becomes automatic.
 
 Before acting, the delegate must independently check the agreed scope, diff, checks and reviews. Read the reasons in `status` and examine flags and lasting decisions with `report` and `inspect`. Each opt-in covers every such flag or decision for the reviewed candidate, including flags from failed attempts. The engine cannot tell a small compatibility break from a large one. Leave spending, changes of scope or architecture, irreversible operations such as live migration and material disagreements to the owner. Neither `approve` nor `fix` authorizes them. Publishing a change gives no permission to apply it to irreplaceable data.
 
@@ -160,12 +160,62 @@ The engine checks the identifier, current grant, action and reasons when recordi
 
 Earlier versions refuse settings containing `may` and runs with decisions under grants that allow `fix`. Versions without `allow_reasons` also refuse settings containing it and runs with decisions under such grants.
 
+#### Authorize one trusted-file change in advance
+
+For example, to change only a model in `Processfile.yaml`, prepare the exact patch yourself and include it in the task. From the main checkout, reserve a run. This prints the run ID and base commit and starts nothing. Use that base and a separate Git index to compute the entire expected tree independently.
+
+```sh
+processfile run --input ../task.md --reserve
+base=0123456789abcdef0123456789abcdef01234567  # replace with the printed base
+(
+  set -e
+  scratch=$(mktemp -d)
+  export GIT_INDEX_FILE="$scratch/index"
+  git read-tree "$base"
+  git apply --cached ../change.patch
+  git write-tree
+)
+```
+
+Keep the first `delegates` grant above. In the same machine settings file, add this entry with your actual values. Use the full output of `git write-tree` and exactly one entry per run.
+
+```yaml
+authorizations:
+  - run: '1a2b3c4d'
+    repository: /home/ada/project
+    target: main
+    base: '0123456789abcdef0123456789abcdef01234567'
+    tree: '89abcdef0123456789abcdef0123456789abcdef'
+    delegate: reviewer
+    granted_by: Ada
+```
+
+Bind it **before** resuming. Substitute your run ID throughout.
+
+```sh
+processfile authorize 1a2b3c4d
+processfile resume 1a2b3c4d
+processfile status 1a2b3c4d
+processfile inspect 1a2b3c4d
+processfile report 1a2b3c4d
+```
+
+At approval, `status` checks the candidate and shows the delegate command if eligible. After independent review of scope, diff, checks and reviews, the delegate uses that command, for example `processfile decide 1a2b3c4d approve --for 946f58dba4a2 --as reviewer`. Inspect the events and approval evidence with `inspect` and the attribution with `report`.
+
+This covers only the trusted-file reason for one approval. It never covers `fix`, flags or other exceptional reasons, even with `allow_reasons`. Unclassified paths and real runtimes still need no opt-in. Required checks must pass. Git must be able to copy and strictly validate the trees, including unchanged files. Even an irregular old file mode can prevent delegation. A moved target, different content, extra path or different mode means you must decide yourself or reserve anew.
+
+To withdraw, remove the entry or grant before recording. Restoring identical settings restores unused authority. Recorded decisions stand. Use `cancel` before merge to stop the run. After interruption, repeating an identical binding or delivering the same decision again has no additional effect. Check `status` and use `resume` to continue. Once any attempt starts, even planning, you cannot add authorization. To replace a binding, cancel and reserve again. If fresh approval is needed after use, decide personally.
+
+Older programs refuse settings containing `authorizations` and cannot start stages with that file. They also refuse bound runs even after you remove the key.
+
 ## Commands
 
 | Command | Purpose |
 |---|---|
 | `processfile validate` | Check the process definition on the target branch, or with `--worktree` the files on disk |
 | `processfile run --input <file>` | Start a run, and work on it until it completes, pauses or needs a person |
+| `processfile run --input <file> --reserve` | Reserve a run before any attempt |
+| `processfile authorize <run>` | Bind advance authorization from machine settings before resuming |
 | `processfile status [run]` | Where runs stand, why, and what is possible now |
 | `processfile report <run>` | What one run achieved and took, including time, waiting, attempts, findings, decisions and usage. It only reads. |
 | `processfile metrics [run]` | [Measure runs](#measuring-runs), combine exports and compare with a baseline |
