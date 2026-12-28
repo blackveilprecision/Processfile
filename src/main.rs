@@ -49,7 +49,12 @@ enum Command {
         /// The target branch, if it is not the one that is checked out
         #[arg(long)]
         target: Option<String>,
+        /// Stop before the first attempt to allow advance authorization
+        #[arg(long)]
+        reserve: bool,
     },
+    /// Bind the machine settings entry before the first attempt
+    Authorize { run: String },
     /// Show where runs stand, and which commands are possible now
     Status {
         /// Show only this run
@@ -297,7 +302,12 @@ fn execute(command: Command) -> Result<u8, Trouble> {
             target,
             json,
         } => validate(worktree, target.as_deref(), json),
-        Command::Run { input, target } => run(&input, target.as_deref()),
+        Command::Run {
+            input,
+            target,
+            reserve,
+        } => run(&input, target.as_deref(), reserve),
+        Command::Authorize { run } => authorize(&run),
         Command::Status { run, json } => status(run.as_deref(), json),
         Command::Inspect { run, json } => {
             let home = home()?;
@@ -462,7 +472,7 @@ fn validate(worktree: bool, target: Option<&str>, json: bool) -> Result<u8, Trou
     Ok(0)
 }
 
-fn run(input: &Path, target: Option<&str>) -> Result<u8, Trouble> {
+fn run(input: &Path, target: Option<&str>, reserve: bool) -> Result<u8, Trouble> {
     outside_of_stages()?;
     let mut task = String::new();
     let read = std::fs::File::open(input).and_then(|file| {
@@ -491,6 +501,12 @@ fn run(input: &Path, target: Option<&str>) -> Result<u8, Trouble> {
         definition.config.target, process.base
     );
     store.create(&id, &task, process, Some(&repository))?;
+    if reserve {
+        println!(
+            "Reserved. Set authorizations in settings.yaml and use processfile authorize {id} before processfile resume {id}."
+        );
+        return Ok(0);
+    }
     proceed(&mut store, &home, &id, hold, None)
 }
 
@@ -560,6 +576,36 @@ fn busy(run: &str) -> Invalid {
     Invalid(format!("another process works on run {run}"))
 }
 
+fn authorize(id: &str) -> Result<u8, Trouble> {
+    outside_of_stages()?;
+    let home = home()?;
+    let mut store = Store::open(&home)?;
+    store.load(id)?;
+    let _hold = executor::hold(&home, id)?.ok_or_else(|| busy(id))?;
+    let epoch = store.take_over(id)?;
+    let settings = processfile::settings::Settings::read(&home).map_err(Invalid)?;
+    let entry = settings.authorization(id).map_err(Invalid)?;
+    store
+        .apply(&Delivery {
+            run: id.into(),
+            id: format!("{id}/authorized/{}", Digest::of(entry).as_str()),
+            epoch: Some(epoch),
+            event: Event::Authorized(Box::new(entry.clone())),
+            output: None,
+        })
+        .map_err(|error| match error {
+            Error::Refused(_) => {
+                Invalid("authorization must be bound once, before the first attempt".into()).into()
+            }
+            other => not_granted(other),
+        })?;
+    println!(
+        "Bound tree {} for {}. See processfile status {id}.",
+        entry.tree, entry.delegate
+    );
+    Ok(0)
+}
+
 fn resume(id: &str, ignored: Option<u32>) -> Result<u8, Trouble> {
     outside_of_stages()?;
     let home = home()?;
@@ -615,7 +661,9 @@ fn choice(
 /// It is up to the user what the settings say, so what is wrong with them is no internal error.
 fn not_granted(error: Error) -> Trouble {
     match error {
-        Error::NotGranted(..) | Error::Settings(_) => Invalid(format!("refused: {error}")).into(),
+        Error::NotAuthorized(_) | Error::NotGranted(..) | Error::Settings(_) => {
+            Invalid(format!("refused: {error}")).into()
+        }
         error => error.into(),
     }
 }
@@ -629,6 +677,20 @@ fn decide(id: &str, action: Action, point: &str, delegate: Option<String>) -> Re
     let key = Digest::of(&action);
     let (current, event) = match delegate {
         None => (at.id(), Event::Decided { at, action }),
+        Some(name)
+            if action == Action::Approve
+                && run.awaits_trusted_approval()
+                && run.authorization().is_some_and(|a| a.delegate == name) =>
+        {
+            store
+                .authorized_approval(&run)
+                .map_err(|error| match error {
+                    Error::Refused(_) => {
+                        Invalid("refused: only a person can approve this merge".into()).into()
+                    }
+                    other => not_granted(other),
+                })?
+        }
         Some(name) => {
             use processfile::settings::Permission;
             let permission = match action {
