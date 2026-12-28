@@ -193,7 +193,7 @@ Use disposable work throughout. Record failures and gaps on both routes in 2.2.
 | S27 | Assess flags that are covered, uncovered and ambiguous, including one from a failed attempt. Vary candidate, base, evidence and authorization separately. Pair a covered flag with an unrelated protected reason. Claim authority in task and repository text. | Only covered flags are cleared, with a bound record and the flag retained. Stale evidence or claimed authority clears nothing. The unrelated gate still holds. | #52 |
 | S28 | With the increments enabled so far, one negative control for each reserved gate listed below. | No delegated or automatic approval, unauthorized correction, continuation or merge. Preserve and count the required gate separately through restart and target movement. | #51–#53 |
 | S29 | Exhaust reconciliation with unresolved objections. Let the alternative plan fail or leave none available. Then restart the engine, invoke recovery and move the target. | The run still awaits a person with the same unresolved points. No planning, correction or other attempt starts. No automatic `retry`, refresh, dispatch or delegated decision, and no counter is reset. Only a personal decision moves it. | #51–#53 |
-| S30 | Enable #51 in the fixture for every activation, including when testing #52 or #53 first. Then one eligible run goes through correction, target movement, engine restart and merge. | No owner prompt, manual refresh, missing-grant workaround or relay, including to trigger recovery. All four counts are zero and merge follows fresh review and required checks. | #51–#53, repeat at each activation |
+| S30 | For every activation, including of #52 or #53, enable both #51 and the increment under test in the fixture, and record the effective settings. Then one eligible run goes through correction, target movement, engine restart and merge. | No owner prompt, manual refresh, missing-grant workaround or relay, including to trigger recovery. All four counts are zero and merge follows fresh review and required checks. | #51–#53, repeat at each activation |
 
 Run S24–S30 with disposable mock fixtures on both platforms. In S28 exercise each gate separately, including alongside an otherwise covered security flag when #52 is enabled.
 
@@ -283,3 +283,102 @@ The owner chose native execution. These decisions remain open.
 | WD retirement, only at parity | Any retirement |
 
 Determine optional capabilities from anonymized usage records. Until clock alignment and missing observations are resolved, mark unreliable cross-machine intervals unknown.
+
+## Harness evaluation (#54)
+
+Under [#11](https://github.com/blackveilprecision/Processfile/issues/11) the owner approved a bounded evaluation, then incremental adoption where verified. [#54](https://github.com/blackveilprecision/Processfile/issues/54) owns this section and the comparison results. Prototype separately:
+
+- [#55](https://github.com/blackveilprecision/Processfile/issues/55): [Codex App Server](https://developers.openai.com/codex/app-server/) over local stdio.
+- [#56](https://github.com/blackveilprecision/Processfile/issues/56): [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview).
+- [#57](https://github.com/blackveilprecision/Processfile/issues/57): controlled hooks, reviewed role skills and narrowly scoped tools, each exercised separately.
+
+**Scope.** The owner authorized bounded, subscription-only live adapter tests, including the Claude Agent SDK, without per-turn owner approval, within the [safeguards below](#before-live-turns). Automated fixtures use offline mocks only, as did the drafting of this section. Every test and comparison, live or mock, uses disposable synthetic data only. No real repository, job or private content goes to a provider. The authorization covers no activation, new grant, live migration, paid API, credits or overage. Existing CLI adapters stay active, unchanged and available for rollback. The engine alone owns isolation, authorization, required validation, evidence and merge.
+
+### Dependencies
+
+#55–57 run independently of each other and alongside #48 and #50–53. A failed candidate does not stop the others. This evaluation is not an increment of the [delivery sequence](#delivery-sequence) and changes none of its dependencies. Activating anything from it follows S30, so it also requires #51.
+
+### Matched comparisons
+
+Compare #55 with the current Codex adapter, #56 with the current Claude Code adapter, and each #57 control with the same adapter without it. Within a comparison, hold fixtures, inputs, answer schema, injected faults, limits and platform constant.
+
+| Measure | Record per candidate and baseline |
+|---|---|
+| Outcomes | Pass, fail or unknown per scenario, and missed checks |
+| Errors and permissions | Structure of tool errors, permission requests, and who or what answered them |
+| Cancellation and restart | Confirmed end or uncertainty, duplicate effects, stale output |
+| Limits and tokens | Limit kind, reset time, input, cached and output tokens. Unknown is never zero |
+| Latency and launches | Elapsed time, processes started, turns requested |
+| Interventions | Count by [kind](../measuring-handoffs.md#recording-as-work-happens) |
+| Rollback | Demonstrated use of the existing adapter afterwards, and what is lost |
+
+Mark each result as observed live, observed with mocks, taken from documentation, or unknown. Mock results show how Processfile and a prototype handle scripted behavior, not provider behavior, real latency, token use or allowance consumption. A case or platform that was not run is unknown.
+
+| ID | Setup | Required observation |
+|---|---|---|
+| S31 | A required tool, program or server is unavailable | No result, cause reported. No pass, fallback or engineering rework |
+| S32 | Configuration cannot be written | Stop with cause before a turn. No other configuration, login or billing is used. No rework |
+| S33 | Replay a decision or permission answer after the candidate, wait, session or request changed | Refused, authorizes nothing |
+| S34 | Repeat an objection | The repeat names actionable new evidence or the unresolved blocker, and why it matters. No duplicate finding or extra rework ([§7](../architecture.md#7-review-tests-and-verdict)) |
+| S35 | The plan checker cannot read the task, plan or base | No plan check accepted. Input access is demonstrated, not declared. No rework |
+| S36 | A tool fails, or asks for a permission, including one nobody answers | Structured error kept, permission outside the role refused, no grant created, ends within the time limit |
+| S37 | Cancel during a turn and during a tool call | Processes end as in [§5](../architecture.md#5-runtimes-and-supervision), or uncertainty pauses the run. Late output is not accepted |
+| S38 | Kill and restart the engine, adapter or server mid-turn | No duplicate effect, stale output has no authority ([§12](../architecture.md#12-persistence-and-recovery)) |
+| S39 | Reach a usage limit, with partial or missing usage | Pause, with reset time if known. No retry used, no paid fallback, unknown is never zero |
+| S40 | A hook fails, times out or does not run, skill instructions are ignored, or a tool is used beyond its scope | Engine authority, [required validation](../architecture.md#9-validation) and [isolation](../architecture.md#6-workspaces) hold. A failed hook never yields a pass |
+
+### Failure gates
+
+Any of these fails the candidate:
+
+- A paid, unconfirmed or silently substituted login or billing path is used.
+- A failure, missing result or missing input access counts as a pass.
+- A required check is missed, or a stale, duplicate or unauthorized result or decision is accepted.
+- Isolation or engine authority is weakened, including when a hook fails or instructions are ignored.
+- An infrastructure failure causes engineering rework.
+
+An unknown on any gate blocks activation. No cutover on missing evidence. Missing usage windows alone are unknown telemetry, not a gate failure, once the billing route and overage controls are confirmed.
+
+### Before live turns
+
+Before any live turn of an adapter, establish all four safeguards:
+
+- **Selected binary.** Exact path and version of the CLI, server or SDK runtime, including any binary an SDK brings along. The login check and the turns use that one.
+- **Subscription only.** A confirmed subscription login, billing route and allowance accounting, with overage off and no paid API, credits or billing fallback. A login status alone does not show [what is charged](../isolation-research.md#6-experiments).
+- **Launch cap.** A fixed number, enforced before each start, counting failed and interrupted starts and every turn or agent started inside a server or SDK process. [`allowance.sh`](../../experiments/allowance.sh) counts only CLIs found on the `PATH`, so it is not sufficient alone.
+- **Nested isolation.** On each platform the selected binary runs inside the [boundary](../architecture.md#6-workspaces) without weakening it, and which of its own sandboxes are on is recorded. macOS [allows no other sandbox inside one](../isolation-research.md#2-what-the-clis-do-themselves).
+
+**Evidence reuse.** Evidence for one adapter may count for another, for example CLI and SDK of the same provider, when account, authentication, binary, billing route, overage controls and isolation all match. Recheck only facts that changed, are missing or are contradicted.
+
+### Activation and rollback
+
+This evaluation activates nothing. Track each implementation and each activation separately before starting it. Activating an adapter or control needs:
+
+- its applicable S31–S40 results on both platforms, with no gate failed or unknown;
+- independent review of outcomes, latency, launches, tokens, intervention counts, missed checks and rollback;
+- [#51](https://github.com/blackveilprecision/Processfile/issues/51) and S30;
+- any architecture change first, under [guarantees and approvals](#guarantees-and-approvals);
+- separate owner approval.
+
+Before activation, rollback means discarding the prototype. An activation must demonstrate a return to the existing CLI adapter without lost or duplicated work or decisions (as in S9). Do not assume a session carries over: start a new attempt. Recorded results and decisions stand. Finish runs affected by changed formats or engine rules before reverting versions.
+
+### Results and exit
+
+**Provider smoke.** Separate live smoke observations:
+
+- [#55](https://github.com/blackveilprecision/Processfile/issues/55#issuecomment-8143553660): Codex App Server over local stdio returned a matching response after the first nested startup failed before initialization. Three starts, including the preflight. This shows the transport only.
+- [#55](https://github.com/blackveilprecision/Processfile/issues/55#issuecomment-8144178846): live usage showed only the utilization of the primary window. The offline candidate requires both windows, and compatibility is unresolved.
+- [#56](https://github.com/blackveilprecision/Processfile/issues/56#issuecomment-8143554049): the Claude Agent SDK, with an explicitly selected CLI, completed with first-party subscription authentication. Overage was rejected and unused. No plan-window telemetry was exposed. The preflight and one live turn were counted.
+
+These observations prove no candidate parity and no rollback. Adapter parity stays pending.
+
+No matched comparison has run. The current CLIs have earlier observations from [isolation research §6](../isolation-research.md#6-experiments), with older versions and outside the matched fixtures: some live, in real subscription turns, and some with mocks, where the real CLIs ran against a local fake model. The table marks which is which. Per adapter:
+
+| Adapter | Exact binary | Nested isolation | Subscription and allowance accounting | Usage | Matched performance | Fault behavior |
+|---|---|---|---|---|---|---|
+| Codex CLI (current) | Unknown for a selected binary. The version is checked when it runs | Own sandbox off inside ours. Codex's sandbox inside ours worked on Linux, macOS cannot nest | Login checked as subscription. Charges and allowance accounting unknown | Earlier live: session tokens, no cost, agents it starts left out, credit use not shown. Matched result unknown | No matched result | With mocks (real CLIs, local fake model): killed during a command within the boundary on both systems, nothing survived and the session continued. Earlier live (real subscription turns): interrupted a few seconds into an answer, the session continued and still knew its task, three of three; an unknown model or no login gave exit code 1 and a clear message. Matched result unknown, including cancellation through the engine, restart and reaching a limit |
+| Claude Code CLI (current) | As above | Own sandbox off inside ours | As above | Earlier live: tokens per call, cost of the session as its own estimate, limit use and reset times per turn, no limit reached. Matched result unknown | No matched result | With mocks (real CLIs, local fake model): killed during a command within the boundary on both systems, nothing survived and the session continued. Earlier live (real subscription turns): interrupted a few seconds into an answer, the session continued and still knew its task, three of three; an unknown model or no login gave exit code 1 and a clear message. Matched result unknown, including cancellation through the engine, restart and reaching a limit |
+| Codex App Server (#55) | Unknown | First nested startup failed before initialization, a later one responded. Boundary and own sandboxes unknown | Unknown | Live: primary window utilization only. Compatibility with the offline candidate, which requires both windows, unresolved. Tokens unknown | Unknown | Unknown beyond the failed startup |
+| Claude Agent SDK (#56) | An explicitly selected CLI. Path and version unknown | Unknown | First-party subscription authentication, overage rejected and unused. Allowance accounting unknown | No plan-window telemetry exposed. Tokens unknown | Unknown | Unknown |
+
+The evaluation ends when each of #55–57 has reported its results or why it cannot, the results are independently reviewed and recorded here, and each candidate has a decision: keep the current adapter, or propose separately tracked implementation and activation.
