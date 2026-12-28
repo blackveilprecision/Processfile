@@ -78,7 +78,11 @@ No credential lookup, login check or real executable probe is needed.
 ## Contract
 
 `runTurn(request, { transport, ledger })` takes one synthetic turn. See
-[test/fake-cli.mjs](test/fake-cli.mjs) for a complete request. Each launch
+[test/fake-cli.mjs](test/fake-cli.mjs) for a complete request. `timeoutMs`
+defaults to 600,000. The result adds `inputs` (`path` as given, `read`,
+`reason`, the first evidence rule that failed or null) and `exit` (`code`,
+`signal`, `confirmed`, the signals the adapter `sent` and the SDK kill calls
+it `deferred`). Each launch
 reserves a directory atomically and permanently in the disposable ledger,
 even on spawn failure. A helper presence check and a digest of a refusal
 stub exercise preflight only. No helper is invoked by the SDK adapter.
@@ -103,17 +107,47 @@ The callback checks resolved paths against the workspace and listed inputs.
 A real CLI may already allow a call without asking the callback. This policy
 cannot provide an isolation boundary.
 
-A terminal result remains provisional until the child exits cleanly with code
-zero. The turn deadline and cancellation still apply while waiting. Without
-a supplied deadline the prototype waits up to 30 seconds after the result.
-A signal, forced exit or unconfirmed termination cannot produce an answer.
+A terminal result remains provisional until the child exits by itself with
+code zero and no signal, before the deadline and any cancellation. Deadline
+first gives incomplete, cancellation first gives cancelled, a nonzero exit or
+a signal the adapter did not send gives unknown, all without an answer.
 
-Each required input needs a unique Read ID in the turn's session, the exact
-resolved path and no denial, offset, limit or pages. A user event in that
-session must carry a single successful matching `tool_result`. Reused IDs
-and duplicate results invalidate that evidence. The block's text is for
-display and may have line numbers. The adapter never strips them or uses
-display text as proof of the file's bytes.
+In the pinned SDK 0.3.358 (`sdk.mjs`, `ProcessTransport.shutDown`), leaving
+the iterator or aborting ends the child's stdin. If the child is still
+running 2,000 ms later, the SDK sends SIGTERM, then SIGKILL 5,000 ms after
+that. Its iterator `return()` also waits for the child. The adapter therefore
+stops waiting on the iterator at the terminal result and waits for the
+child's own exit. From then on it records the SDK's kill calls as deferred
+and does not forward them, so that a child that exits cleanly later than
+the SDK's grace keeps its answer. Before the terminal result the SDK's kill
+calls pass through. At the deadline or on cancellation the adapter itself
+sends SIGTERM, waits 1,000 ms, sends SIGKILL and waits 1,000 ms again. If no
+exit is seen, the status is unknown with reason `termination unresolved`,
+whatever the cause.
+
+Only messages before the terminal result count as evidence. An input at
+path `P`, the exact string given in `inputs`, is verified only if every Read
+naming it passes all of these rules, and there is at least one:
+
+- a. A `Read` tool_use with an ID used by no other tool_use in the turn, and
+  input whose only key is `file_path`, equal to `P`. A present `offset`,
+  `limit` or `pages`, even null, makes it restricted.
+- b. Exactly one `tool_result` refers to that ID, in a user message with no
+  other `tool_result`, with `is_error` absent or false, with content, and
+  with no recorded denial.
+- c. The tool_use and the user message carry the init and result session.
+- d. The user message's top-level `tool_use_result` is the complete text
+  result described below.
+- e. No conflict: any other Read naming `P`, or a path that resolves to the
+  same file, that fails a–d makes `P` unverified. A partial read followed by
+  a full one therefore fails closed.
+
+The bytes of `P` are captured in preflight, through the path as given. An
+input given through a symlinked directory is matched as that string, so the
+prompt and `inputs` must name the same path string. A Read of the resolved
+alias does not count. The CLI's `tool_result` text is numbered display text
+(`     1\talpha`). The adapter never strips the numbers or uses that text as
+proof of the file's bytes.
 
 The SDK types the user event's top-level `tool_use_result` as `unknown`.
 The prototype accepts only a complete text result with the same file path,
@@ -121,8 +155,10 @@ The prototype accepts only a complete text result with the same file path,
 of elements after splitting `file.content` on LF, including a final empty
 element. The UTF-8 bytes must match the preflight snapshot exactly. A token
 cap flag indicating truncation, unexpected fields or missing evidence leave
-the read unverified. This checks what the synthetic tool returned. It cannot
-authenticate the transcript or prove the model used the file.
+the read unverified. This checks that the tool returned the whole file. It
+cannot authenticate the transcript or prove the model used the file. Whether
+a real CLI emits `tool_use_result` in this shape is unverified, and a
+different shape fails closed as unknown.
 
 The current CLI adapter discards these events. Both paths sum model tokens including cache
 writes and reads in input. Unknown totals stay null. Estimated cost is in

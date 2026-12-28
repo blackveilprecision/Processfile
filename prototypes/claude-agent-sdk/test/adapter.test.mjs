@@ -1,10 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync,
+  writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { runTurn } from '../adapter.mjs'
-import { fake, fixture, transcript } from './fake-cli.mjs'
+import { fake, fixture, numbered, read, transcript } from './fake-cli.mjs'
 
 function setup(t) {
   const root = mkdtempSync(join(tmpdir(), 'turn-'))
@@ -27,6 +28,9 @@ test('selected executable, structured answer and usage', async t => {
   assert.deepEqual(result.usage, { input: 1206, cached: 1000, output: 52, estimated_cost: 12500 })
   assert.equal(cli.calls.length, 1)
   assert.equal(cli.calls[0].options.command, request.executable)
+  assert.equal(events[3].message.content[0].content, '     1\talpha\n     2\tbeta\n     3\t')
+  assert.deepEqual(result.inputs, [{ path: request.inputs[0], read: true, reason: null }])
+  assert.deepEqual(result.exit, { code: 0, signal: null, confirmed: true, sent: [], deferred: [] })
 })
 
 test('no transport, no real turn', async t => {
@@ -126,8 +130,8 @@ test('cancel, discard late answer, restart and exhaust slots', async t => {
   request.signal = controller.signal
   const cli = fake(events.slice(0, 4), { hang(send) {
     setImmediate(() => {
-      send(events[4])
       controller.abort()
+      send(events[4])
     })
   } })
   const result = await run(cli)
@@ -155,7 +159,7 @@ test('lost session only counts for a continuation', async t => {
 
 test('failure exits invalidate a result', async t => {
   const { events, run } = setup(t)
-  for (const end of [{ signal: 'SIGKILL' }, { code: 1 }])
+  for (const end of [{ exitSignal: 'SIGKILL' }, { exitCode: 1 }])
     assert.equal((await run(fake(events, end))).status, 'unknown')
 })
 
@@ -244,7 +248,7 @@ test('each required file needs its own successful read', async t => {
 test('a partial Read cannot certify a multiline input', async t => {
   const { request, events, run } = setup(t)
   const full = events[3]
-  assert.equal(full.message.content[0].content, '     1→alpha\n     2→beta\n     3→')
+  assert.equal(full.message.content[0].content, '     1\talpha\n     2\tbeta\n     3\t')
   assert.deepEqual(full.tool_use_result.file, { filePath: request.inputs[0],
     content: 'alpha\nbeta\n', startLine: 1, numLines: 3, totalLines: 3 })
   events[2].message.content[0].input.limit = 1
@@ -323,29 +327,118 @@ for (const [name, change] of [
 test('clean exit beyond SDK cleanup grace but within the turn deadline', async t => {
   const { request, events, run } = setup(t)
   request.timeoutMs = 5000
-  const cli = fake(events, { hang(_, end) { setTimeout(end, 2500, 0, null) } })
+  const cli = fake(events, { exitDelayMs: 3000 })
   const result = await run(cli)
-  assert.equal(result.status, 'answered')
+  assert.equal(result.status, 'answered', JSON.stringify(result))
   assert.deepEqual(result.answer, events[4].structured_output)
   assert.equal(cli.calls[0].child.killed, false)
+  assert.deepEqual(cli.calls[0].kills, [])
+  // The SDK asked to kill the child about two seconds after leaving its iterator.
+  assert.deepEqual(result.exit, { code: 0, signal: null, confirmed: true, sent: [], deferred: ['SIGTERM'] })
 })
 
-for (const [name, status] of [
-  ['nonzero', 'unknown'], ['signal', 'unknown'], ['timeout', 'incomplete'],
-  ['cancel', 'cancelled'], ['unconfirmed', 'unknown'],
+for (const [name, options, status, kills, reason] of [
+  ['deadline before exit', { exitDelayMs: 2000 }, 'incomplete', ['SIGTERM'], 'timeout'],
+  ['cancel before exit', { exitDelayMs: 2000 }, 'cancelled', ['SIGTERM'], null],
+  ['nonzero exit', { exitDelayMs: 20, exitCode: 1 }, 'unknown', [], 'unclean exit'],
+  ['own signal', { exitDelayMs: 20, exitSignal: 'SIGSEGV' }, 'unknown', [], 'unclean exit'],
+  ['ignored SIGTERM', { ignoreTerm: true, hang: true }, 'incomplete', ['SIGTERM', 'SIGKILL'], 'timeout'],
+  ['never exits', { neverExit: true, hang: true }, 'unknown', ['SIGTERM', 'SIGKILL'], 'termination unresolved'],
 ]) test('after result: ' + name, async t => {
   const { request, events, run } = setup(t)
   const controller = new AbortController()
   request.signal = controller.signal
-  request.timeoutMs = 300
-  const cli = fake(events, { hang(_, end) {
-    if (name === 'nonzero') setImmediate(end, 1, null)
-    if (name === 'signal') setImmediate(end, null, 'SIGKILL')
-    if (name === 'cancel') setImmediate(() => controller.abort())
-    if (name === 'unconfirmed') cli.calls[0].child.kill = () => false
-  } })
+  request.timeoutMs = name.startsWith('cancel') ? 5000 : 300
+  if (name.startsWith('cancel')) setTimeout(() => controller.abort(), 300)
+  const cli = fake(events, options)
   const result = await run(cli)
-  assert.equal(result.status, status)
+  assert.equal(result.status, status, JSON.stringify(result))
+  assert.equal(result.reason, reason)
   assert.equal(result.answer, null)
   assert.equal(result.usage.output, 52)
+  assert.deepEqual(cli.calls[0].kills, kills)
+  assert.equal(result.exit.confirmed, name !== 'never exits')
+})
+
+test('terminate is unresolved also before a result', async t => {
+  const { request, events, run } = setup(t)
+  request.timeoutMs = 100
+  const result = await run(fake(events.slice(0, 2), { neverExit: true, hang: true }))
+  assert.equal(result.status, 'unknown')
+  assert.equal(result.reason, 'termination unresolved')
+  assert.equal(result.exit.confirmed, false)
+})
+
+function rejected(name, change) {
+  test('insufficient Read evidence: ' + name, async t => {
+    const { events, request, run } = setup(t)
+    await change(events, request)
+    const result = await run()
+    assert.equal(result.status, 'unknown', JSON.stringify(result))
+    assert.equal(result.inputs[0].read, false)
+    assert.match(result.inputs[0].reason, /^[a-e]: /)
+    assert.equal(result.answer, null)
+  })
+}
+
+rejected('CRLF instead of LF', (e, r) => {
+  e.splice(2, 2, ...read(r.inputs[0], { content: 'alpha\r\nbeta\r\n' }))
+})
+rejected('content one byte off', (e, r) => e.splice(2, 2, ...read(r.inputs[0], { content: 'alpha\nbeta' })))
+rejected('stripped display without structured result', e => {
+  e[3].message.content[0].content = numbered('alpha\nbeta\n').replace(/^ *\d+\t/gm, '')
+  delete e[3].tool_use_result
+})
+rejected('resolved alias of a symlinked input', (e, r) => {
+  const link = join(dirname(r.cwd), 'link')
+  symlinkSync(r.cwd, link)
+  r.inputs = [join(link, 'task.md')]
+  e.splice(2, 2, ...read(join(r.cwd, 'task.md')))
+})
+rejected('null offset', e => e[2].message.content[0].input.offset = null)
+rejected('partial read besides a full one', (e, r) => {
+  const partial = read(r.inputs[0], { id: 'partial', content: 'alpha' })
+  partial[0].message.content[0].input.limit = 1
+  partial[1].tool_use_result.file.totalLines = 3
+  e.splice(4, 0, ...partial)
+})
+rejected('failed read besides a full one', (e, r) => {
+  const failed = read(r.inputs[0], { id: 'failed' })
+  failed[1].message.content[0].is_error = true
+  e.splice(2, 0, ...failed)
+})
+rejected('two full reads with different content', (e, r) => {
+  e.splice(4, 0, ...read(r.inputs[0], { id: 'second', content: 'alpha\ngamma\n' }))
+})
+rejected('reused ID: use, result, use, result', (e, r) => e.splice(4, 0, ...read(r.inputs[0])))
+rejected('reused ID: use, use, result', e => e.splice(3, 0, e[2]))
+
+test('an input named through a symlinked directory is matched as given', async t => {
+  const { request, ledger } = setup(t)
+  const link = join(dirname(request.cwd), 'link')
+  symlinkSync(request.cwd, link)
+  request.inputs = [join(link, 'task.md')]
+  const result = await runTurn(request, { transport: fake(transcript(request.inputs[0])).transport, ledger })
+  assert.equal(result.status, 'answered', JSON.stringify(result))
+  assert.deepEqual(result.inputs, [{ path: join(link, 'task.md'), read: true, reason: null }])
+})
+
+test('a full read after the terminal result does not count', async t => {
+  const { events, run } = setup(t)
+  const late = events.splice(2, 2)
+  events.push(...late)
+  const result = await run()
+  assert.equal(result.status, 'unknown')
+  assert.equal(result.inputs[0].reason, 'a: no Read of this path')
+})
+
+test('an unreadable input is an infrastructure failure', async t => {
+  const { request, ledger, run } = setup(t)
+  if (process.getuid?.() === 0) return t.skip('root can read any file')
+  chmodSync(request.inputs[0], 0)
+  const cli = fake([])
+  const result = await run(cli)
+  assert.equal(result.status, 'infrastructure')
+  assert.equal(cli.calls.length, 0)
+  assert.deepEqual(readdirSync(ledger.directory), [])
 })

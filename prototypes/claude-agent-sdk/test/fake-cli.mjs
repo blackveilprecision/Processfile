@@ -33,22 +33,33 @@ export function fixture(root) {
   return { request, ledger: { directory: dir('ledger'), limit: 2 } }
 }
 
-export function transcript(path, session_id = 'plan-1', content = sample) {
+const tokens = (inputTokens, outputTokens, cacheReadInputTokens, cacheCreationInputTokens) =>
+  ({ inputTokens, outputTokens, cacheReadInputTokens, cacheCreationInputTokens })
+
+// CLI-style numbered display text. The adapter must never use it as evidence.
+export const numbered = content =>
+  content.split('\n').map((line, i) => String(i + 1).padStart(6) + '\t' + line).join('\n')
+
+// A Read tool_use and its user message with a tool_result and a top-level tool_use_result.
+export function read(path, { id = 'read', content = sample, session = 'plan-1', display, structured } = {}) {
   const lines = content.split('\n')
-  const display = lines.map((line, i) => String(i + 1).padStart(6) + '→' + line).join('\n')
   const file = { filePath: path, content, startLine: 1, numLines: lines.length, totalLines: lines.length }
+  return [
+    { type: 'assistant', session_id: session, message: { role: 'assistant', content: [
+      { type: 'tool_use', name: 'Read', id, input: { file_path: path } },
+    ] } },
+    { type: 'user', session_id: session, message: { role: 'user', content: [
+      { type: 'tool_result', tool_use_id: id, content: display ?? numbered(content) },
+    ] }, tool_use_result: structured ?? { type: 'text', file } },
+  ]
+}
+
+export function transcript(path, session_id = 'plan-1', content = sample) {
   const model = 'claude-sonnet-5-6'
-  const tokens = (inputTokens, outputTokens, cacheReadInputTokens, cacheCreationInputTokens) =>
-    ({ inputTokens, outputTokens, cacheReadInputTokens, cacheCreationInputTokens })
   return [
     { type: 'system', subtype: 'init', model, apiKeySource: 'none', claude_code_version: '2.1.358' },
     { type: 'rate_limit_event', rate_limit_info: { status: 'allowed', resetsAt: 1798300000, isUsingOverage: false } },
-    { type: 'assistant', message: { role: 'assistant', content: [
-      { type: 'tool_use', name: 'Read', id: 'read', input: { file_path: path } },
-    ] } },
-    { type: 'user', message: { role: 'user', content: [
-      { type: 'tool_result', tool_use_id: 'read', content: display },
-    ] }, tool_use_result: { type: 'text', file } },
+    ...read(path, { content, session: session_id }),
     { type: 'result', subtype: 'success', is_error: false, total_cost_usd: 0.0125,
       modelUsage: { [model]: tokens(5, 50, 1000, 200), 'claude-haiku-5-5': tokens(1, 2, 0, 0) },
       structured_output: { content: 'THE PLAN: greet.sh accepts a name.', missing_information: null,
@@ -56,22 +67,29 @@ export function transcript(path, session_id = 'plan-1', content = sample) {
   ].map(event => ({ ...event, session_id }))
 }
 
-export function fake(events, { permissions = [], hang, code = 0, signal = null } = {}) {
+// Scenario options: exitDelayMs (the result line first, then exit on a timer; 0 is the
+// next tick), exitCode, exitSignal (dies by itself), ignoreTerm (exits only on SIGKILL),
+// neverExit (ignores every kill), hang (no automatic exit; a function gets send and end).
+export function fake(events, { permissions = [], hang, exitCode = 0, exitSignal = null,
+  exitDelayMs = 0, ignoreTerm = false, neverExit = false } = {}) {
   const calls = [], replies = []
   function transport(options) {
+    const kills = []
     const child = Object.assign(new EventEmitter(), {
       stdin: new PassThrough(), stdout: new PassThrough(), exitCode: null, signalCode: null,
       killed: false, kill(sig) {
+        kills.push(sig)
         child.killed = true
-        end(null, sig)
+        if (neverExit || (ignoreTerm && sig !== 'SIGKILL')) return true
+        setImmediate(end, null, sig)
         return true
       },
     })
-    calls.push({ options, child })
-    function end(exitCode, signalCode) {
+    calls.push({ options, child, kills })
+    function end(code, signal) {
       if (child.stdout.writableEnded) return
-      Object.assign(child, { exitCode, signalCode })
-      child.emit('exit', exitCode, signalCode)
+      Object.assign(child, { exitCode: code, signalCode: signal })
+      child.emit('exit', code, signal)
       child.stdout.end()
     }
     const send = message => child.stdout.write(JSON.stringify(message) + '\n')
@@ -82,8 +100,8 @@ export function fake(events, { permissions = [], hang, code = 0, signal = null }
         return
       }
       for (const event of events) send(event)
-      if (hang) hang(send, end)
-      else end(signal ? null : code, signal)
+      if (typeof hang === 'function') hang(send, end)
+      else if (!hang) setTimeout(end, exitDelayMs, exitSignal ? null : exitCode, exitSignal)
     }
     createInterface({ input: child.stdin }).on('line', line => {
       const message = JSON.parse(line)
