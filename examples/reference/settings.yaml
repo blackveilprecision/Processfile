@@ -4,7 +4,7 @@
 #   $PROCESSFILE_HOME
 #   $XDG_STATE_HOME/processfile
 #   ~/.local/state/processfile
-# Both lists default to empty, including when the file is missing or empty.
+# All lists default to empty, including when the file is missing or empty.
 # Unknown or repeated keys are errors. See docs/architecture.md §§3, 6 and 10.
 
 # Agents and checks can already write in their workspace, temporary directories
@@ -40,11 +40,24 @@ delegates:
 
 # A delegate can act only while a reviewed candidate awaits approval and every
 # reason qualifies. Real runtimes and paths outside automatic_paths and human_paths
-# need no extra reason. No grant covers security, data loss, human_paths, files
-# in the trusted snapshot, shared files, disputed validation, provisionally allowed
+# need no extra reason. No grant covers security, data loss, human_paths,
+# shared files, disputed validation, provisionally allowed
 # findings or the absence of required checks.
 #
 # Nothing becomes automatic. The delegate assesses scope and evidence independently.
 # Spending, scope or architecture changes, irreversible actions and material
 # disagreements remain the owner's decisions. The engine cannot verify identities.
 # Changing or withdrawing a grant leaves recorded decisions intact.
+
+# Only for trusted snapshot changes. Reserve, prepare the exact tree independently
+# with a temporary index (see README), replace these placeholders, then authorize
+# before resume. Requires the matching approve grant. One approval, never fix.
+# No allow_reasons apply here. Remove the entry to withdraw before recording.
+authorizations:
+  - run: '1a2b3c4d'
+    repository: /example/project
+    target: main
+    base: '0123456789abcdef0123456789abcdef01234567'
+    tree: '89abcdef0123456789abcdef0123456789abcdef'
+    delegate: example-reviewer
+    granted_by: Example Owner

@@ -1,16 +1,17 @@
 # How Processfile develops itself, for now on Linux only: macOS allows no boundary within another, which the tests need.
-# Each result is checked by the other CLI. No merge is automatic.
+# Astra checks plans and challenges findings. No merge is automatic.
 version: 1
 target: main
 
 runtimes:
   claude: { type: claude-code, model: claude-sonnet-5-6 }
+  opus:   { type: claude-code, model: claude-opus-5-5 }
   codex:  { type: codex, model: gpt-6.3-astra }
 
 roles:
-  planner:      { runtime: claude, prompt: examples/prompts/plan.md, timeout: 45m }
+  planner:      { runtime: opus,   prompt: examples/prompts/plan.md, timeout: 45m }
   plan_checker: { runtime: codex,  prompt: examples/prompts/check-plan.md, timeout: 45m }
-  implementer:  { runtime: codex,  prompt: examples/prompts/implement.md, timeout: 2h }
+  implementer:  { runtime: opus,   prompt: examples/prompts/implement.md, timeout: 2h }
   reviewer:     { runtime: claude, prompt: examples/prompts/review.md, timeout: 1h }
   challenger:   { runtime: codex,  prompt: examples/prompts/challenge.md, timeout: 45m }
   arbiter:      { runtime: claude, prompt: examples/prompts/arbitrate.md, timeout: 45m }
