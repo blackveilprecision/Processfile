@@ -18,6 +18,7 @@ pub struct Settings {
     pub writable: Vec<String>,
     /// Who may act in the user's place (§10).
     pub delegates: Vec<Grant>,
+    pub authorizations: Vec<Authorization>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -83,7 +84,67 @@ pub struct Grant {
     pub allow_reasons: BTreeSet<AllowedReason>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Authorization {
+    pub run: String,
+    pub repository: String,
+    pub target: String,
+    pub base: String,
+    pub tree: String,
+    pub delegate: String,
+    pub granted_by: String,
+}
+
+impl Authorization {
+    fn check(&self) -> Result<(), String> {
+        check_scope(
+            &self.delegate,
+            &self.granted_by,
+            &self.repository,
+            &self.target,
+        )?;
+        let hex = |s: &str| {
+            s.bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        };
+        if self.run.len() != 8
+            || !hex(&self.run)
+            || !matches!(self.base.len(), 40 | 64)
+            || self.tree.len() != self.base.len()
+            || !hex(&self.base)
+            || !hex(&self.tree)
+        {
+            return Err(
+                "expected full lowercase hexadecimal run, base and tree identifiers".into(),
+            );
+        }
+        if [&self.repository, &self.target, &self.granted_by]
+            .iter()
+            .any(|s| s.contains(['*', '?', '[']))
+        {
+            return Err("wildcards are not allowed".into());
+        }
+        Ok(())
+    }
+
+    pub fn covers(&self, git: &str, target: &str) -> bool {
+        covers(&self.repository, &self.target, git, target)
+    }
+}
+
 impl Settings {
+    pub fn authorization(&self, run: &str) -> Result<&Authorization, String> {
+        let mut entries = self.authorizations.iter().filter(|a| a.run == run);
+        let entry = entries
+            .next()
+            .ok_or_else(|| format!("no authorization for {run} (missing or withdrawn)"))?;
+        if entries.next().is_some() {
+            return Err(format!("several authorizations for {run}"));
+        }
+        Ok(entry)
+    }
+
     /// What the user has set for the state in this directory. Without the file, nothing.
     pub fn read(state: &Path) -> Result<Self, String> {
         let file = state.join(SETTINGS);
@@ -98,6 +159,11 @@ impl Settings {
         for grant in &settings.delegates {
             let checked = grant.check();
             checked.map_err(|e| format!("{}: delegates: {e}", file.display()))?;
+        }
+        for entry in &settings.authorizations {
+            entry
+                .check()
+                .map_err(|e| format!("{}: authorizations: {e}", file.display()))?;
         }
         Ok(settings)
     }
@@ -124,33 +190,50 @@ impl Grant {
         if self.may.is_empty() {
             return Err("`may` must name `approve`, `fix` or both".into());
         }
-        // It is part of a command that people copy.
-        let simple = |c: char| c.is_ascii_alphanumeric() || "-_.".contains(c);
-        if !self.delegate.starts_with(char::is_alphanumeric) || !self.delegate.chars().all(simple) {
-            let name = &self.delegate;
-            return Err(format!(
-                "`{name:?}` must consist of letters, digits, `-`, `_` and `.`"
-            ));
-        }
-        let person = self.granted_by.trim();
-        if person.is_empty() || person.contains(char::is_control) {
-            return Err("`granted_by` must name a person".into());
-        }
-        if person.eq_ignore_ascii_case(&self.delegate) {
-            return Err(format!("`{person}` cannot grant to themselves"));
-        }
-        if !self.repository.starts_with('/') {
-            return Err(format!("`{}` must begin with `/`", self.repository));
-        }
-        if self.target.is_empty() {
-            return Err("`target` must name a branch".into());
-        }
-        Ok(())
+        check_scope(
+            &self.delegate,
+            &self.granted_by,
+            &self.repository,
+            &self.target,
+        )
     }
-
     fn covers(&self, git: &str, target: &str) -> bool {
-        let repository = Path::new(&self.repository);
-        let git = real(Path::new(git));
-        self.target == target && (real(repository) == git || real(&repository.join(".git")) == git)
+        covers(&self.repository, &self.target, git, target)
     }
+}
+
+fn check_scope(
+    delegate: &str,
+    granted_by: &str,
+    repository: &str,
+    target: &str,
+) -> Result<(), String> {
+    // It is part of a command that people copy.
+    let simple = |c: char| c.is_ascii_alphanumeric() || "-_.".contains(c);
+    if !delegate.starts_with(char::is_alphanumeric) || !delegate.chars().all(simple) {
+        let name = delegate;
+        return Err(format!(
+            "`{name:?}` must consist of letters, digits, `-`, `_` and `.`"
+        ));
+    }
+    let person = granted_by.trim();
+    if person.is_empty() || person.contains(char::is_control) {
+        return Err("`granted_by` must name a person".into());
+    }
+    if person.eq_ignore_ascii_case(delegate) {
+        return Err(format!("`{person}` cannot grant to themselves"));
+    }
+    if !repository.starts_with('/') {
+        return Err(format!("`{}` must begin with `/`", repository));
+    }
+    if target.is_empty() {
+        return Err("`target` must name a branch".into());
+    }
+    Ok(())
+}
+
+fn covers(repository: &str, branch: &str, git: &str, target: &str) -> bool {
+    let repository = Path::new(repository);
+    let git = real(Path::new(git));
+    branch == target && (real(repository) == git || real(&repository.join(".git")) == git)
 }
