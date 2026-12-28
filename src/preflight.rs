@@ -147,6 +147,7 @@ fn cpu(before: &str, after: &str, total: u64) -> Option<Space> {
 fn top(text: &str, total: u64) -> Option<Space> {
     let line = text.lines().rev().find(|l| l.starts_with("CPU usage:"))?;
     let idle = line
+        .trim_end()
         .strip_suffix("% idle")?
         .split_whitespace()
         .last()?
@@ -478,6 +479,10 @@ mod tests {
             .unwrap()
             .free,
             3
+        );
+        assert_eq!(
+            top("CPU usage: 20% user, 5% sys, 75% idle \n", 4),
+            Some(Space { total: 4, free: 3 })
         );
         assert_eq!(
             memory("MemTotal: 10 kB\nMemAvailable: 5 kB").unwrap().free,
