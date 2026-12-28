@@ -1,10 +1,10 @@
 # Architecture for v0.1
 
-Rules marked 2.3 are approved ahead of implementation.
+2.3 rules are approved, awaiting implementation.
 
 ## 1. Central idea: obligations and evidence
 
-A run is an ordered list of **obligations**. Each needs **evidence**: a recorded result and its exact inputs. Except during overlap (§9), the engine runs the first obligation lacking valid, acceptable evidence.
+A run is an ordered list of **obligations**. Each needs **evidence** (recorded result and exact inputs). Except during overlap (§9), the engine runs the first obligation lacking valid, acceptable evidence.
 
 | Obligation: evidence | Inputs that must be unchanged |
 |---|---|
@@ -21,7 +21,7 @@ A run is an ordered list of **obligations**. Each needs **evidence**: a recorded
 | `approve`: approval | candidate, base, policy, digest of all evidence above |
 | `merge`: merge commit | everything above, and the target still equals the base |
 
-Inputs are compared by content digest, without run, attempt or time, so an unchanged plan keeps the implementation. A rejection, or a person repeating a valid stage, adds a numbered **request**, naming its cause and superseding older evidence.
+Content digests ignore run, attempt and time, so unchanged plans preserve implementation. A rejection, or a person repeating a valid stage, adds a numbered **request**, naming its cause and superseding older evidence.
 
 A stage's **definition** is the digest of its role, prompt, runtime and output schema. New planner and implementer definitions apply from the next turn and discard nothing.
 
@@ -33,7 +33,7 @@ One Rust executable, no daemon. `engine` and `policy` make every decision, witho
 
 `Processfile.yaml` sets format `version`, the `target` branch, named `runtimes` (`type: codex` or `claude-code`, optionally its `model`), the `runtime` and `prompt` of all `roles` (`planner`, `plan_checker`, `implementer`, `reviewer`, `challenger`, `arbiter`), and the `checks`, each with its `command`, `run_on` (§9) and whether it is `required`. Optional are `research`, `tests`, `review`, `approval`, `limits` (§4) and every `timeout` ([example](../examples/rust-project/Processfile.yaml)).
 
-**Machine settings** (`settings.yaml` beside engine state) are operator-controlled, outside the repository. `writable` adds writable locations (§6). Only here may the operator grant delegation (`delegates`) and select an independent delegate (§10). Dispatch and overlap (§9) are separate local 2.3 opt-ins here, manual and serial by default.
+**Machine settings** (`settings.yaml` beside engine state) are operator-controlled, outside the repository. `writable` adds writable locations (§6). Only here may the operator grant delegation (`delegates`) and select one independent delegate (§10). Separate local 2.3 opt-ins, off by default, enable dispatch, recovery (§12) and overlap (§9).
 
 Unknown or repeated settings are errors. Without `allow_no_required_checks`, at least one check must be required. Limits go to 100 (`stage_attempts` 1000), timeouts to 24h (default 30m). `blocking_severity` is `high` by default, and `feedback`, the feedback items kept per attempt, 3.
 
@@ -41,7 +41,7 @@ Unknown or repeated settings are errors. Without `allow_no_required_checks`, at 
 
 ## 4. States and outcomes
 
-A run is **`running`** while its holder works. A technical interruption, recorded with reason and known reset time, makes it **`paused`** until `resume`. A required authorization makes it **`awaiting_human`** until `decide`, listing valid actions. **`completed`** (merged) and **`stopped`** (cancelled, with reason) are final. Paused and waiting runs hold no process or lock. **Disagreement alone never waits for a person** (§8).
+A run is **`running`** while its holder works. A technical interruption, recorded with reason and known reset time, makes it **`paused`** until `resume`. A required authorization makes it **`awaiting_human`** until `decide`, listing valid actions. **`completed`** (merged) and **`stopped`** (cancelled, with reason) are final. Paused and waiting runs hold no lock or process except a dispatched delegate (§10). **Disagreement alone never waits for a person** (§8).
 
 | Result | Effect |
 |---|---|
@@ -57,21 +57,19 @@ A run is **`running`** while its holder works. A technical interruption, recorde
 
 **Human decisions** are `approve`, `fix`, `replan`, `repeat` (a stage), `retry` (extend an exhausted limit, or re-examine an unclear merge), `merged` or `not-merged` (what became of one), and `cancel`. One identifier from `status` binds each decision to run, revision, evidence and wait. Mismatches and commands from stages are refused with reasons. Only `approve` and `fix` can be delegated (§10).
 
-**Continuation (2.3).** The owner (§12) or its successor after interruption continues eligible work only after a durably recorded decision, exactly once across redelivery and restart. Holds, limits and lazy refresh (§11) still apply.
-
 ## 5. Runtimes and supervision
 
 The CLIs are used as installed; their login reaches no other process, record or log. Agents never write to macOS's login keychain. The engine disables self-loaded hooks, MCP servers, skills, memories, personal instructions and shell settings. Without a switch, the prompt gives the role precedence. Every attempt is a new session, unless continuing an interrupted or usage-limited turn of the same run, stage, role and inputs. If the CLI lost the session, the attempt is incomplete and the next begins anew. Attempts record session, model, CLI version and own usage, each only if the CLI shows it completely. Reported costs are estimates, not expenses. Pay-per-use logins are refused. An unrecognized CLI failure pauses the run at once.
 
-Each agent (including dispatched delegates) and check gets a **supervisor** process that outlives the engine. It holds a lock, records how to recognize the command's process group before it begins, enforces timeout and cancellation, ends leftovers, and writes the exit record once none are known. Linux's kernel ends every boundary process (§6), even if the supervisor is killed. The macOS supervisor ends all seen descendants, in any group. Only what certainly belongs to the command is signalled.
+Each agent (including dispatched delegates) and check gets a **supervisor** process that outlives the engine. It holds a lock, records the command's process-group identity before launch, enforces timeout and cancellation, ends leftovers, and writes the exit record once none are known. Linux's kernel ends every boundary process (§6), even if the supervisor is killed. The macOS supervisor ends all seen descendants, in any group. Only what certainly belongs to the command is signalled.
 
-After engine restart, an exit record means "collect the result", a held lock "wait", neither "interrupted". Survivors are then ended. While any may remain, or the computer's start cannot be identified, the run pauses, workspace untouched, unless a person disowns them. Only then does a new attempt continue from what is in `work`. A command whose end nobody saw has no result. Logs keep beginning and end; cuts never affect results.
+After engine restart, an exit record means "collect the result", a held lock "wait", neither "interrupted". Survivors are then ended. While any may remain, or the computer's start cannot be identified, the run pauses, workspace untouched, unless a person disowns them. Only then may another attempt continue from `work`. Unobserved command termination yields no result. Logs keep beginning and end; cuts never affect results.
 
 ## 6. Workspaces
 
-The engine has its own bare clone. Every workspace is a separate repository, without a remote, files shared with the clone, or anything of another run. The implementer writes in **`work`**. Other stages use **`check`**, one per concurrent stage (§9). Before every stage and after every non-passing check, it is remade and compared with the commit, including ignored files, so no leftover can pass a check. If that fails, nothing is examined.
+The engine owns a bare clone. Every workspace is a separate repository, without a remote, files shared with the clone, or anything of another run. The implementer writes in **`work`**. Other stages use **`check`**, one per concurrent stage (§9). Before every stage and after every non-passing check, it is remade and compared with the commit, including ignored files, so no leftover can pass a check. If that fails, nothing is examined.
 
-**Candidates** are the engine's commits of the files in `work`, whatever was committed there. Ignored files are build output, unless staged or listed by the implementer. The reviewer sees where the implementer's list of changed files differs, and what was ignored, for every candidate since the last completed review. Commits carry the engine's name unless an agent names an author. Without a candidate, the attempt is incomplete; the next continues from there.
+**Candidates** are engine commits of files in `work`, whatever was committed there. Ignored files are build output, unless staged or listed by the implementer. The reviewer sees where the implementer's list of changed files differs, and what was ignored, for every candidate since the last completed review. Commits carry the engine's name unless an agent names an author. Without a candidate, the attempt is incomplete; the next continues from there.
 
 **Git.** In its repositories and workspaces, the engine uses no user, agent or check configuration, nor attributes or ignore rules outside examined files. The user's repository uses user configuration. The engine runs hooks in neither.
 
@@ -85,15 +83,15 @@ After a run, what only `work` has (uncommitted files, staged content, stashes, c
 
 **Test inventory.** The engine lists every added, modified, deleted or renamed file whose path matches `tests.paths` or content `tests.content`, before or after the change. The reviewer must assess each as sound, replaced by a named passing check, or lost validation, a blocking *validation finding*.
 
-**Scope.** The first review of a plan or new base, and person-requested ones, cover the whole change. Others cover changes since the last reviewed candidate, keeping unchanged items' assessments. Every review must answer, with evidence, each blocking finding that is open or was settled without a fix, even after a replan.
+**Scope.** Initial, new-plan, new-base and person-requested reviews cover everything. Others cover changes since the last reviewed candidate, keeping unchanged items' assessments. Every review must answer, with evidence, each blocking finding that is open or was settled without a fix, even after a replan.
 
 **Identity.** Reviewers classify each finding as new, continuing an earlier finding or caused by its fix. The engine checks feasibility alone, never comparing meanings. A continued finding keeps its number, descriptions and at least its severity. A closed one reopens, recording candidate, reason and where it stood.
 
-**Evidence** refers to a file and lines, commit, check result, attempt or artifact. The engine marks what it does not find for the examined candidate. Explanation alone supports nothing; the next participant judges the rest.
+**Evidence** refers to a file and lines, commit, check result, attempt or artifact. The engine marks references it cannot resolve for the examined candidate. Explanation alone supports nothing; the next participant judges the rest.
 
-**Lasting evidence.** A test replacement counts while a check named for it passes on the current candidate. A finding stays closed while every passing check cited to close it still passes. Otherwise, or if the process lacks such a check, a focused review considers the test or finding again. A failing required check stops the run before that. All other evidence only supports a judgment, and may change.
+**Lasting evidence.** A test replacement counts while a check named for it passes on the current candidate. A finding stays closed while every passing check cited to close it still passes. Otherwise, or if the process lacks such a check, a focused review considers the test or finding again. Failing required checks stop progress first. Other evidence only supports judgment and may change.
 
-**Challenge.** Findings at or above `blocking_severity` go to a challenger in a separate session: confirmed, refuted, pre-existing, nonblocking or uncertain. An evidenced conclusion settles the finding; uncertainty or missing evidence makes it **disputed**. A new base changing that severity can make earlier findings blocking, never nonblocking. A review or challenge omitting an answer, or a review both raising and closing a finding, is incomplete.
+**Challenge.** Findings at or above `blocking_severity` go to a separate-session challenger: confirmed, refuted, pre-existing, nonblocking or uncertain. An evidenced conclusion settles the finding; uncertainty or missing evidence makes it **disputed**. A new base changing that severity can make earlier findings blocking, never nonblocking. A review or challenge omitting an answer, or a review both raising and closing a finding, is incomplete.
 
 **Verdict.** `replan` if a decision calls for it, else `fix` if any blocking finding is confirmed or decided that way, else `pass`. Other findings become follow-ups.
 
@@ -104,11 +102,11 @@ After a run, what only `work` has (uncommitted files, staged content, stashes, c
 - **Plan objections.** The arbiter refutes one with evidence, asks for a specific reconciliation, which is checked again, or provisionally overrules a mere preference, but never a wrong fact, missing requirement or invalid assumption. At the reconciliation limit, a new session makes one alternative plan from the requirements, the verified facts and why the earlier approach failed, which counts as a replan. If that fails, or none is left, a person decides.
 - **Findings** get the conclusions of §7. A confirmed one means `fix` or `replan`, whatever the arbiter prefers. For an uncertain one, it provisionally chooses `fix`, `proceed` or `replan`. One request covers all findings. A settled one reopens if a later review does not confirm its reasons.
 
-**Provisional decisions** let work continue under uncertainty, favoring the most reversible option. They, and planners' assumptions, record question, options, choice, evidence, confidence, consequences and correction.
+**Provisional decisions** let work continue under uncertainty, favoring the most reversible option. They and planners' assumptions record question, options, choice, evidence, confidence, consequences and correction.
 
 Decisions cannot replace evidence, pass failed checks or grant approval. A validation finding always leads to `fix`, unless challenger or arbiter shows nothing was lost.
 
-**Research** is off by default, as queries cannot be inspected. With `research` on and runtime support, any role may consult external sources, primary first. An entry needs a source, and records question, conclusions, conflicts and uncertainty. External text cannot change policy.
+**Research** is off by default, as queries cannot be inspected. With `research` on and runtime support, any role may consult external sources, primary first. Entries require a source and record question, conclusions, conflicts and uncertainty. External text cannot change policy.
 
 ## 9. Validation
 
@@ -118,7 +116,7 @@ Only exit 0 passes a required check. Missing command, timeout or skip is *no res
 
 **Overlap (2.3).** Only internal `review` and `test` may overlap, on identical frozen inputs in isolated workspaces. Checks remain serial. If dependencies, independence or isolation are uncertain, run serially. Both attempts count against limits and end before waiting or pausing. Exception: pause immediately under §5 for possible survivors or unidentified computer start. Stop the other attempt and leave uncertain workspaces untouched.
 
-Apply results in obligation order regardless of completion order. Review counts only after acceptable `test`. Required check failure supersedes review. A replacement check (§7) may be named before execution but counts only upon passing. Partial results permit no verdict, approval or merge. Stale or superseded results cannot satisfy obligations. Retain history and flags. Merge requires fresh review and all required checks passing on the final candidate and base.
+Apply results in obligation order regardless of completion order. Review counts only after acceptable `test`. Required check failure supersedes review. Review may name pending checks, but only passing checks can replace tests or support closure (§7). Partial results permit no verdict, approval or merge. Stale or superseded results cannot satisfy obligations. Retain history and flags. Merge requires fresh review and all required checks passing on the final candidate and base.
 
 **Shared files.** A check's `shared_files`, such as a manifest, are both process and product. A candidate changing one may change the check's meaning: the file is assessed like a test, and a person must approve.
 
@@ -132,17 +130,19 @@ Approval is automatic only if **every** changed path matches `automatic_paths` a
 - no required check, or a provisional plan decision whose consequences outlast reverting the code;
 - an *authorization flag* from any agent, even in a failed attempt, for security, data loss or compatibility.
 
-Otherwise approval requires a person or their **delegate**. A person grants authority in machine settings by naming the `delegate`, themselves (`granted_by`), `repository` (main checkout or Git common directory) and `target`. Optional `may` lists `approve` (default), `fix` (request correction) or both. Optional `allow_reasons` lists `broken_compatibility` (flag), `lasting_consequences` (plan decision) or both. Omission adds none. Empty lists, empty or unknown entries and repeated reasons are errors. Nobody grants to themselves. Repositories, stages and delegates cannot grant authority.
+Otherwise approval requires a person or their **delegate**. A person grants authority in machine settings by naming the `delegate`, themselves (`granted_by`), `repository` (main checkout or Git common directory) and `target`. Optional `may` lists `approve` (default), `fix` (request correction) or both. Optional `allow_reasons` lists `broken_compatibility` (flag), `lasting_consequences` (plan decision) or both. Omission adds none. Empty lists, empty or unknown entries and repeated reasons are errors. Nobody grants to themselves. Repositories, stages and delegates cannot grant authority or select delegates.
 
-Delegates act only while a reviewed candidate awaits approval and every reason is a path outside both lists, a real runtime or allowed by their grant. Allowed reasons add no permission to `may` and make nothing automatic. Other reasons, waits and pauses require a person. Delegated `fix` requires a nonblank message and requests implementation again, like a person's (§4). It approves nothing and raises no limit.
+Delegates act only while a reviewed candidate awaits approval and every reason is a path outside both lists, a real runtime or allowed by their grant. Allowed reasons extend neither `may` nor automation. Other reasons, waits and pauses require a person. Delegated `fix` requires a nonblank message and requests reimplementation (§4), approving nothing and raising no limit.
 
-**Dispatch (2.3).** After all checks the engine may launch only the selected delegate, whose exact existing grant must cover the current approval wait. They remain outside the run and stage boundary (§6), under §5 supervision, without expanded access or run lock. Dispatch confers neither authority nor approval.
+**Dispatch (2.3).** After all checks, the engine may launch only the selected delegate whose existing grant covers the current approval wait. They remain outside the run and stage boundary (§6), under §5 supervision, without expanded access or run lock. Dispatch grants neither authority nor approval.
 
-Persist dispatch identity and ownership before launch, preserving the decision identifier. Reconcile on restart. Dispatch at most once per approval wait across all grants. Before dispatch, confirm termination of any earlier delegate for this run. Uncertainty requires manual decision.
+Persist selection, dispatch identity and ownership under the grant-independent wait identifier before launch. Reconcile on restart. Dispatch at most once per wait across grants, restarts and duplicates, only after confirming earlier delegates for this run ended. Attempt limits bound corrections and dispatches.
+
+With dispatch enabled, only the selected delegate or a person may decide approval waits, even without launch. The first recorded decision wins. Missing authority before launch or at recording, failure, silence, uncertainty or material disagreement leaves the wait to a person without redispatch.
 
 Delegates independently assess scope and evidence, then record decisions directly under their grant and identifier. Spending, scope or architecture changes, irreversible operations (including live migration) and material disagreements remain the owner's decisions. The engine cannot judge these matters.
 
-The identifier (§4) includes the grant. At recording the engine checks settings, reasons, permissions and identifier, refusing changed, withdrawn, ambiguous or insufficient grants. Later withdrawal leaves decisions intact. Until merge, `cancel` stops the run. Records retain the grant and distinguish delegated from personal decisions, delegated from automatic approvals and corrections from approvals. Older programs refuse unknown grant fields. Under Trusted Local, names are declarations. The engine cannot verify who gives a command or wrote a grant.
+The identifier (§4) includes the grant. At recording the engine checks settings, reasons, permissions and identifier, refusing changed, withdrawn, ambiguous or insufficient grants. Later withdrawal leaves decisions intact. Until merge, `cancel` stops the run. Records retain the grant and distinguish delegated from personal decisions, delegated from automatic approvals and corrections from approvals. Older programs refuse unknown grant fields. Under Trusted Local, names are declarations. The engine cannot verify command issuers or grant authors.
 
 ## 11. Base movement and merge
 
@@ -150,7 +150,7 @@ The identifier (§4) includes the grant. At recording the engine checks settings
 
 **Refreshes are lazy.** The engine reads the target only before the final checks, again before approval, and in the merge. It snapshots the target alone, and merges the target into the candidate (needs Git 2.38) without moving a branch, so an interrupted refresh is repeated. Then all but plan and implementation repeat, those only if the plan is rejected. The run records process changes, what became stale, and why. Reread the target after preparation. Accept only a match, treating later movement as subsequent to refresh. Otherwise prepare again. Returning to the recorded base before acceptance consumes no refresh and preserves valid evidence and approval.
 
-**Conflicts** go to the implementer, as merged files with markers in `work`, once the plan is accepted on the new base. The resolved candidate's parents are always the previous candidate and new base. It may discard either side's changes. The reviewer is told both commits, what Git merged by itself, and where, by counting lines, all or part of either side's change is missing. A loss alone neither blocks nor needs a person, but lost validation must be assessed. Conflict markers left there make it incomplete, except examples a file already contained, even under an earlier name, and no more often.
+**Conflicts** go to the implementer, as merged files with markers in `work`, once the plan is accepted on the new base. The resolved candidate's parents are always the previous candidate and new base. It may discard either side's changes. Reviewers see both commits, Git's automatic merges and where line counts show either side's changes partly or wholly missing. A loss alone neither blocks nor needs a person, but lost validation must be assessed. Conflict markers left there make it incomplete, except examples a file already contained, even under an earlier name, and no more often.
 
 **An unusable target** pauses the run unchanged, consuming no limit, until `resume` finds it usable. It is unusable if gone, rewritten, already containing the whole change, moving during three consecutive preparations, using unsupported repository features (§12), or its definition is invalid or names another target or an unavailable runtime.
 
@@ -165,14 +165,16 @@ The **merge**:
 
 ## 12. Persistence and recovery
 
-The database holds each run's state, snapshots, append-only history of events and decisions, and artifact records. Unknown versions of any format are refused.
+The database holds run state, snapshots, append-only event and decision history, and artifact records. Unknown versions of any format are refused.
 
 **One event, one transaction.** An accepted event is recorded with decisions, artifact and new state, or not at all; its identifier makes redelivery harmless. An attempt is recorded before its launch, one at a time per run except in overlap (§9). A later owner continues it, but launches none of its commands again. Its outcome is accepted once; after a newer request, only a completed merge still counts.
 
-**Artifacts** are JSON files with complete result, inputs, executions, preparation time of workspaces and candidate, and optional notes (feedback, checkable judgments, research) that never reach the engine. Every completed agent turn, check stage and merge must have one, and a failed attempt one without a result. Each is digest-named and complete before any record refers to it. No decision depends on them; flaws are reported.
+**Artifacts** are JSON files with complete result, inputs, executions, preparation time of workspaces and candidate, and optional notes (feedback, checkable judgments, research) that never reach the engine. Each completed agent turn, check stage and merge needs one. Failed attempts need one without results. Each is digest-named and complete before any record refers to it. No decision depends on them; flaws are reported.
 
 **Provenance.** Decisions are stored with evidence, outcome and reason, events with snapshot and engine rules version. A run recorded under other rules can only be inspected, if its stored format is readable. Post-merge **defects** are recorded with run and merge commit; corrections to text or severity are added, never losing the first. A person's **feedback** on a provisional decision adds to its record. None of these changes anything else.
 
 **Recovery.** Ownership requires a lock shared with engine Git commands and an **epoch** raised per acquisition; older owners are refused. A decision by a person or delegate names its purpose instead.
 
-**Limitations.** The boundary prevents accidents, not tampering, and has [known gaps](isolation-research.md#8-limitations). On macOS, a process that detaches unseen, or outlives a killed supervisor in another group, can survive, still within the boundary. Only instructions keep agents from using logins, as for `git push`. Edits saved during a checkout update can be lost. Unusual test layouts go unnoticed. Submodules, named filters (such as LFS) and nested repositories outside ignored output are refused.
+**Continuation (2.3).** After a durable decision, continue eligible work exactly once. On process exit, recover automatically if enabled, otherwise through `resume`. Reacquire exclusive ownership, reread the run and recheck eligibility. Never repeat decisions or completed work. Pauses (including usage holds), waits, limits and lazy refresh (§11) still apply.
+
+**Limitations.** The boundary prevents accidents, not tampering, and has [known gaps](isolation-research.md#8-limitations). On macOS, a process that detaches unseen, or outlives a killed supervisor in another group, can survive, still within the boundary. Only instructions keep agents from using logins, as for `git push`. Checkout updates can lose concurrent edits. Unusual test layouts go unnoticed. Submodules, named filters (such as LFS) and nested repositories outside ignored output are refused.
