@@ -9,12 +9,14 @@ use std::{
         mpsc::{self, Receiver, Sender},
     },
     thread::{self, JoinHandle},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 const MAX: u64 = 16 * 1024 * 1024;
 /// Messages that the writer has not yet handed to the child.
 const PENDING: usize = 1024;
+/// How long `kill` waits for the writer.
+const WRITER: Duration = Duration::from_millis(200);
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
 pub struct Wire {
@@ -84,13 +86,20 @@ impl Wire {
             output,
         })
     }
-    /// Ends the child, then waits for the writer, which a blocked write no longer holds.
+    /// Ends the child, then waits a bounded time for the writer. A process that the child started may still hold
+    /// its stdin, so that a blocked write does not end: the writer is then left to end with that process.
     pub fn kill(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
         self.input = None;
         if let Some(writer) = self.writer.take() {
-            let _ = writer.join();
+            let end = Instant::now() + WRITER;
+            while !writer.is_finished() && Instant::now() < end {
+                thread::sleep(Duration::from_millis(1))
+            }
+            if writer.is_finished() {
+                let _ = writer.join();
+            }
         }
     }
     pub fn send(&self, value: Value) -> Result<(), Failed> {

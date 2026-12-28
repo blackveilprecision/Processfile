@@ -4,6 +4,7 @@ use std::{
     env, fs,
     io::{self, BufRead, Write},
     path::Path,
+    process::{Command, Stdio},
 };
 
 fn log(dir: &Path, event: Value) {
@@ -51,6 +52,9 @@ fn exec(s: &Value, args: &[String], dir: &Path) {
     if s["fault"] == "lost" && args.iter().any(|a| a == "resume") {
         eprintln!("no rollout found for thread id");
         std::process::exit(1)
+    }
+    if s["fault"] == "early" {
+        hang()
     }
     println!("{}", json!({"type":"thread.started","thread_id":"t"}));
     match s["fault"].as_str() {
@@ -139,8 +143,20 @@ fn server(s: &Value, dir: &Path) {
             ),
             Some("thread/start" | "thread/resume") => reply(json!({"thread":{"id":"t"}})),
             Some("turn/start") => {
-                if fault == "noStart" {
+                if fault == "noStart" || fault == "early" {
                     hang()
+                }
+                if fault == "stopReading" {
+                    // Holds the read end of stdin past the server's end, for a bounded time.
+                    let mut descendant = Command::new("/bin/sleep")
+                        .arg("10")
+                        .stdin(Stdio::inherit())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                        .unwrap();
+                    fs::write(dir.join("descendant"), descendant.id().to_string()).unwrap();
+                    std::thread::spawn(move || descendant.wait());
                 }
                 reply(json!({"turn":{"id":s["turn"],"status":"inProgress"}}));
                 if fault == "stale" {

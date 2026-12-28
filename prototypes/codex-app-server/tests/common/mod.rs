@@ -70,7 +70,7 @@ impl Case {
             "key" => data["login"] = json!("apiKey"),
             "unrelated" => data["tool"]["command"] = json!("printf ok"),
             "unread" => data["tool"] = Value::Null,
-            "cancel" | "late" => app.cancel_after = Some(Duration::from_millis(150)),
+            "cancel" | "late" | "early" => app.cancel_after = Some(Duration::from_millis(150)),
             "denied" => {
                 data["tool"]["exitCode"] = json!(1);
                 data["tool"]["aggregatedOutput"] =

@@ -150,6 +150,7 @@ fn current(c: &Case, session: Option<&str>) -> Sample {
         return Sample {
             probes,
             failure: Some(End::Blocked(e)),
+            session: session.map(Into::into),
             ..Default::default()
         };
     }
@@ -185,6 +186,7 @@ fn current(c: &Case, session: Option<&str>) -> Sample {
             return Sample {
                 probes,
                 failure: Some(End::FailedToStart(e.to_string())),
+                session: session.map(Into::into),
                 ..Default::default()
             };
         }
@@ -222,7 +224,8 @@ fn current(c: &Case, session: Option<&str>) -> Sample {
         turn: start.elapsed(),
         failure,
         usage: read.usage,
-        session: read.session,
+        // As src/executor.rs does: an attempt cut off before the provider names the thread keeps the prior one.
+        session: read.session.or(session.map(Into::into)),
         ..Default::default()
     }
 }
@@ -416,6 +419,21 @@ fn comparison() {
             b.turns,
             b.tool_failures
         );
+    }
+}
+
+#[test]
+fn early_cancel_keeps_session() {
+    let mut c = Case::new("cancel");
+    let first = pair(&mut c, None);
+    // The resumed attempt is cancelled before the CLI names its thread and before the turn starts.
+    c.data["fault"] = json!("early");
+    c.data["turn"] = json!("two");
+    let second = pair(&mut c, Some(&first));
+    for (s, prior) in second.iter().zip(&first) {
+        assert_eq!(s.label(), "interrupted");
+        assert_eq!(s.resume(), Some("t"));
+        assert_eq!(s.resume(), prior.resume());
     }
 }
 

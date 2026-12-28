@@ -26,12 +26,21 @@ environment reaching the fake. It provides no filesystem or network isolation.
 
 ## Wire verification
 
-The run prohibited web access and running a provider to generate a schema.
-Neither the [official guide][guide] nor the [upstream README][upstream] was
-retrieved. Retrieval dates, revisions and compatibility are unknown, so the
-wire protocol is **not** verified against official documentation. The
-table lists assumptions exercised against the same fake and the references
-still to check before relying on them.
+This run prohibited web access and running a provider to generate a schema.
+The implementer retrieved neither the [official guide][guide] nor the
+[upstream README][upstream]. The coordinator of the run checked the
+[guide] in a limited way and passed on these lifecycle facts: `initialize`
+then the `initialized` notification; `thread/start` or `thread/resume`;
+`turn/start`; `item/started` and `item/completed` notifications;
+`turn/interrupt` with `threadId` and `turnId`, answered by an empty success
+object; and a final `turn/completed` with status `interrupted`. The
+implementation was checked against them: it sends `initialized` only after
+the `initialize` response, starts or resumes a thread before `turn/start`,
+follows items by those two notifications, sends `turn/interrupt` with both
+IDs, relies on nothing in its answer, and reports `Reported` only after a
+`turn/completed` whose status is `interrupted`. No retrieval date, revision
+or field shape beyond these facts was passed on. Every other row stays
+unknown, and so does compatibility with a real server.
 
 [guide]: https://developers.openai.com/codex/app-server/
 [upstream]: https://github.com/openai/codex/blob/main/codex-rs/app-server/README.md
@@ -39,14 +48,19 @@ still to check before relying on them.
 | Assumption in the fixture | Reference to check | Verified against source |
 |---|---|---|
 | `app-server`, local stdio, newline-delimited JSON-RPC without `jsonrpc` | [guide] | unknown |
-| `initialize.clientInfo`, `userAgent`, `initialized` | [guide] | unknown |
+| `initialize`, then the `initialized` notification | [guide] | the coordinator's limited check |
+| `initialize.clientInfo`, `userAgent` | [guide] | unknown |
 | `account/read`, `refreshToken: false`, `account.type: chatgpt` | [guide] | unknown |
 | `account/rateLimits/read` and `account/rateLimits/updated`, primary and secondary `usedPercent`, `resetsAt`, credits `hasCredits`, `unlimited`, `balance` | [guide] | unknown |
-| `thread/start`, `thread/resume`, `threadId`, model, cwd, never approve, read-only sandbox | [guide] | unknown |
-| `turn/start`, text input, `outputSchema`, `turn/interrupt`, response IDs and event order | [guide] | unknown |
-| `item/started`, `item/completed`, agentMessage text and phase, commandExecution command, status, exitCode, aggregatedOutput and commandActions, sub-agent item types | [upstream] | unknown |
+| `thread/start` or `thread/resume`, then `turn/start` | [guide] | the coordinator's limited check |
+| `thread/start` and `thread/resume` parameters `threadId`, model, cwd, never approve, read-only sandbox; `thread.id` in the result | [guide] | unknown |
+| `turn/start` text input, `outputSchema`, `turn.id` in the result, response IDs and the order of other events | [guide] | unknown |
+| `turn/interrupt` with `threadId` and `turnId`, answered by an empty success object | [guide] | the coordinator's limited check |
+| `item/started` and `item/completed` notifications | [guide] | the coordinator's limited check |
+| Item fields `threadId`, `turnId` and `item`; agentMessage text and phase, commandExecution command, status, exitCode, aggregatedOutput and commandActions, sub-agent item types | [upstream] | unknown |
 | `thread/tokenUsage/updated`, `tokenUsage.total` inputTokens, cachedInputTokens, outputTokens | [guide] | unknown |
-| `turn/completed`, thread and turn IDs, completed, interrupted, failed, `error.codexErrorInfo`, usageLimitExceeded and reset fields | [upstream] | unknown |
+| A final `turn/completed` with status `interrupted` after an interrupt | [guide] | the coordinator's limited check |
+| `turn/completed` fields `threadId` and `turn.id`, `turn.status` completed and failed, `error.codexErrorInfo`, usageLimitExceeded and reset fields | [upstream] | unknown |
 | Command and file approval `decline`, legacy execCommandApproval and applyPatchApproval `denied`, unsupported requests including token refresh, permissions and tools get an error | [upstream] | unknown |
 | Tool-call items `mcpToolCall` and `dynamicToolCall` with `id`, `status` and a structured `error` | [upstream] | unknown |
 | Item statuses `inProgress`, `completed`, `failed`, `declined` | [upstream] | unknown |
@@ -74,8 +88,13 @@ turn. A resume that stops in preflight still names the continued thread.
 notification over the limit. Each preflight request and the whole turn have
 deadlines. A writer thread sends to the child through an unbounded queue. More
 than 1024 messages that the writer has not handed over yield Unknown. A child
-that stops reading only blocks that thread: the deadline kills the child, the
-write fails and the thread is joined. Server requests are always denied:
+that stops reading only blocks that thread: the deadline kills the child and
+waits at most 200 ms for the writer. A process that the child started may
+still hold its stdin, so that the write does not fail; the writer is then left
+to end with that process, and the result is not delayed. The test sends about
+500 KiB of denials to a server that stops reading and whose descendant holds
+stdin for up to 10 s; the run ends within the deadline, and the test then ends
+the descendant, which shows that it was still alive. Server requests are always denied:
 command and file approvals with `decline`, the legacy ones with `denied`,
 everything else with a JSON-RPC error. A burst of 1000 approvals, five times,
 is denied every time.
@@ -83,10 +102,13 @@ is denied every time.
 **Interrupt.** A cancel, the deadline or an unsafe limit update sends
 `turn/interrupt`, waits 200 ms, then kills the direct child. Every later
 message for that turn is counted as late and ignored, including a successful
-read, an answer and a completed turn. If a tool item had started and not
-completed, the record says `Reported` only when the server sent that item's
-end and then the interrupted turn within the grace period, and otherwise
-`Uncertain`. Even `Reported` is the server's word.
+read, an answer and a completed turn. A tool item whose start for that turn
+arrives only after the interrupt is still tracked, as one that may run. If any
+tool item had started, the record says `Reported` only when the server sent
+the end of every such item and then a turn with status `interrupted` within
+the grace period. Otherwise it says `Uncertain` and names a call whose end was
+not reported, or says that the interrupted turn was not reported. Even
+`Reported` is the server's word.
 
 **Tool failures.** Every completed tool item of the current turn that ended
 badly is kept in order: a command with a non-zero exit or status `failed` or
@@ -129,7 +151,10 @@ processes / turn requests. The last three rows measure the next attempt only.
 Resume and lost follow cancellation. Fresh follows a crash. A lost thread
 fails before turn/start, while the CLI has already launched exec resume.
 Resumed usage subtracts earlier reported totals. The cancelled fixture had
-none to subtract.
+none to subtract. As in `src/executor.rs`, the CLI side keeps the continued
+session when an attempt ends before the CLI names a thread;
+`early_cancel_keeps_session` cancels a resumed attempt that early on both
+sides, and both can still be resumed.
 
 | Scenario | CLI | Server | CLI ms | Server ms | Tokens each | CLI starts | Server starts | Server tool failures |
 |---|---|---|---:|---:|---|---|---|---:|
@@ -210,8 +235,10 @@ recommendation.
 
 ## Verification and rollback
 
-The three prototype checks passed on Linux with 23 tests, including 23
-matched comparison cases and the engine-policy test. The read-only
+The three prototype checks passed on Linux with 26 tests, including 23
+matched comparison cases and the engine-policy tests. Clippy there was 1.90;
+the `collapsible_match` warning that Clippy 1.99 gave on macOS is removed by
+a match guard, but neither that version nor macOS was run here. The read-only
 configuration and unreadable input cases ran as an unprivileged user. A
 privileged user that can still write or read there cannot establish those
 cases, and the tests say so.

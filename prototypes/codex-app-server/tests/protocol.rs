@@ -350,22 +350,36 @@ fn unanswered_permission_ends_in_time() {
     for fault in ["silent", "stopReading"] {
         let mut c = Case::new(fault);
         if fault == "stopReading" {
-            // Enough denials to fill the pipe, so that the writer blocks.
+            // About 500 KiB of denials, far more than a pipe holds, in fewer messages than the pending cap. A process
+            // that the server started keeps stdin open, so that the write stays blocked after the server is killed.
             let request = c.data["script"][0].clone();
-            c.data["script"] = (0..1000)
+            c.data["script"] = (0..500)
                 .map(|i| {
                     let mut r = request.clone();
-                    r["id"] = json!(i);
+                    r["id"] = json!(format!("{i:0>1024}"));
                     r
                 })
                 .collect();
         }
         let start = Instant::now();
         let o = c.run(None);
+        let elapsed = start.elapsed();
+        let mut killed = None;
+        if fault == "stopReading" {
+            let pid = fs::read_to_string(c.dir.join("descendant")).unwrap();
+            // Ends it, which is only possible if it was still alive, and holding stdin, when the run returned.
+            killed = std::process::Command::new("/bin/kill")
+                .arg(pid.trim())
+                .status()
+                .ok();
+        }
         assert!(
-            start.elapsed() < c.app.timeout + Duration::from_millis(1200),
+            elapsed < c.app.timeout + Duration::from_millis(1200),
             "{fault}"
         );
+        if fault == "stopReading" {
+            assert!(killed.unwrap().success());
+        }
         assert_eq!(o.ending, Ending::TimedOut, "{fault}");
         assert!(o.read.answer.is_err());
         assert!(!o.record.denials.is_empty());
@@ -422,6 +436,53 @@ fn cancel_during_tool_call() {
     assert!(o.record.input_failure.is_none());
     assert!(o.record.late >= 3);
     assert!(matches!(o.record.tool_end, ToolEnd::Uncertain(_)));
+}
+
+#[test]
+fn tool_started_after_interrupt() {
+    // The start crosses the interrupt, and no end follows: the call may run when the child is killed.
+    let mut c = Case::new("toolCancel");
+    let started = c.data["script"][0].clone();
+    c.data["script"] = json!([]);
+    let completed = json!({"method":"turn/completed","params":{"threadId":"t","turn":{"id":"one","status":"interrupted"}}});
+    c.data["after_interrupt"] = json!([started, completed]);
+    let o = c.run(None);
+    assert_eq!(o.ending, Ending::Cancelled);
+    assert!(matches!(o.record.tool_end, ToolEnd::Uncertain(ref r) if r.contains("tool call c")));
+    assert!(o.read.answer.is_err());
+    // A late start and end, then the interrupted turn, is only the server's word, and a late answer counts for nothing.
+    let mut c = Case::new("toolCancel");
+    let mut after = c.data["after_interrupt"].as_array().unwrap().clone();
+    let answer = c.data["answer"].to_string();
+    after.insert(0, started);
+    after.insert(
+        2,
+        json!({"method":"item/completed","params":{"threadId":"t","turnId":"one","item":{"id":"a","type":"agentMessage","text":answer}}}),
+    );
+    c.data["script"] = json!([]);
+    c.data["after_interrupt"] = json!(after);
+    let o = c.run(None);
+    assert_eq!(o.ending, Ending::Cancelled);
+    assert_eq!(o.record.tool_end, ToolEnd::Reported);
+    assert!(matches!(o.read.answer, Err(Failed::Unknown(_))));
+    assert_eq!(o.record.late, 4);
+}
+
+#[test]
+fn uncertain_names_the_open_call() {
+    // Calls c and d run at the cancel. The end of c is reported, that of d is not.
+    let mut c = Case::new("toolCancel");
+    let first = c.data["script"][0].clone();
+    let mut second = first.clone();
+    second["params"]["item"]["id"] = json!("d");
+    c.data["script"] = json!([first, second]);
+    let o = c.run(None);
+    assert_eq!(o.ending, Ending::Cancelled);
+    assert!(
+        matches!(o.record.tool_end, ToolEnd::Uncertain(ref r) if r.contains("tool call d")),
+        "{:?}",
+        o.record.tool_end
+    );
 }
 
 #[test]

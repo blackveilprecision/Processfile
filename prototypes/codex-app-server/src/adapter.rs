@@ -409,7 +409,8 @@ impl Client<'_> {
             .request("turn/interrupt", json!({"threadId":thread,"turnId":turn}));
         let end = Instant::now() + GRACE;
         let mut open = running.clone();
-        let mut reported = false;
+        let mut tools = !open.is_empty();
+        let mut interrupted = false;
         while let Ok(Some(v)) = self.next(end) {
             let p = &v["params"];
             let completed = v["method"] == "turn/completed";
@@ -422,24 +423,44 @@ impl Client<'_> {
                 continue;
             }
             self.record.late += 1;
-            if v["method"] == "item/completed"
-                && let Some(id) = p["item"]["id"].as_str()
-            {
-                open.remove(id);
+            // A start that crossed the interrupt is still a call that may run. Neither counts as evidence.
+            if let Some(id) = tool(&p["item"]) {
+                match v["method"].as_str() {
+                    Some("item/started") => {
+                        tools = true;
+                        open.insert(id.into());
+                    }
+                    Some("item/completed") => {
+                        open.remove(id);
+                    }
+                    _ => (),
+                }
             }
             if completed {
-                reported = open.is_empty() && p["turn"]["status"] == "interrupted";
+                interrupted = p["turn"]["status"] == "interrupted";
                 break;
             }
         }
         self.wire.kill();
-        match running.iter().next() {
-            None => ToolEnd::None,
-            Some(_) if reported => ToolEnd::Reported,
+        match open.iter().next() {
             Some(id) => ToolEnd::Uncertain(format!(
                 "cancelled during tool call {id}; its end was not observed"
             )),
+            None if !tools => ToolEnd::None,
+            None if interrupted => ToolEnd::Reported,
+            None => ToolEnd::Uncertain(
+                "cancelled during a tool call; the interrupted turn was not reported".into(),
+            ),
         }
+    }
+}
+/// The id of a tool item, which may run until its end is reported.
+fn tool(item: &Value) -> Option<&str> {
+    let kind = item["type"].as_str()?;
+    if matches!(kind, "commandExecution" | "mcpToolCall" | "dynamicToolCall") {
+        item["id"].as_str()
+    } else {
+        None
     }
 }
 const GRACE: Duration = Duration::from_millis(200);
@@ -503,8 +524,7 @@ impl Events {
     }
     fn item(&mut self, item: &Value, done: bool) -> Checked<()> {
         let kind = item["type"].as_str().ok_or(unknown("invalid item"))?;
-        let tool = matches!(kind, "commandExecution" | "mcpToolCall" | "dynamicToolCall");
-        if tool && let Some(id) = item["id"].as_str() {
+        if let Some(id) = tool(item) {
             if done {
                 self.running.remove(id);
             } else {
@@ -567,16 +587,14 @@ impl Events {
                     })
                 }
             }
-            "mcpToolCall" | "dynamicToolCall" => {
-                if !item["error"].is_null() || status == "failed" {
-                    self.tool_failures.push(ToolFailure {
-                        item_id: item["id"].clone(),
-                        item_type: kind.into(),
-                        status: status.clone(),
-                        exit_code,
-                        error: item["error"].clone(),
-                    })
-                }
+            "mcpToolCall" | "dynamicToolCall" if !item["error"].is_null() || status == "failed" => {
+                self.tool_failures.push(ToolFailure {
+                    item_id: item["id"].clone(),
+                    item_type: kind.into(),
+                    status: status.clone(),
+                    exit_code,
+                    error: item["error"].clone(),
+                })
             }
             _ => (),
         }
