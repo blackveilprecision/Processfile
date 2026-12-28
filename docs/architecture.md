@@ -4,7 +4,7 @@
 
 ## 1. Central idea: obligations and evidence
 
-A run is an ordered list of **obligations**. Each needs **evidence** (recorded result and exact inputs). Except during overlap (§9), the engine runs the first obligation lacking valid, acceptable evidence.
+Runs have ordered **obligations**, each requiring **evidence** (recorded result and exact inputs). Except during overlap (§9), the engine runs the first lacking valid, acceptable evidence.
 
 | Obligation: evidence | Inputs that must be unchanged |
 |---|---|
@@ -31,11 +31,11 @@ One Rust executable, no daemon. `engine` and `policy` make every decision, witho
 
 ## 3. Configuration
 
-`Processfile.yaml` sets format `version`, the `target` branch, named `runtimes` (`type: codex` or `claude-code`, optionally its `model`), the `runtime` and `prompt` of all `roles` (`planner`, `plan_checker`, `implementer`, `reviewer`, `challenger`, `arbiter`), and the `checks`, each with its `command`, `run_on` (§9) and whether it is `required`. Optional are `research`, `tests`, `review`, `approval`, `limits` (§4) and every `timeout` ([example](../examples/rust-project/Processfile.yaml)).
+`Processfile.yaml` sets format `version`, the `target` branch, named `runtimes` (`type: codex` or `claude-code`, optionally its `model`), the `runtime` and `prompt` of all `roles` (`planner`, `plan_checker`, `implementer`, `reviewer`, `challenger`, `arbiter`), and the `checks`, each with its `command`, `run_on` (§9) and `required` status. Optional are `research`, `tests`, `review`, `approval`, `limits` (§4) and every `timeout` ([example](../examples/rust-project/Processfile.yaml)).
 
-**Machine settings** (`settings.yaml` beside engine state) are operator-controlled, outside the repository. `writable` adds writable locations (§6). Only here may the operator grant delegation (`delegates`) and select one independent delegate (§10). Separate local 2.3 opt-ins, off by default, enable dispatch, recovery (§12) and overlap (§9).
+**Machine settings** (`settings.yaml` beside engine state) are operator-controlled, outside the repository. `writable` adds writable locations (§6). Only here may operators grant delegation (`delegates`) and select one independent delegate (§10). Independent local 2.3 opt-ins enable dispatch, recovery (§12) and overlap (§9).
 
-Unknown or repeated settings are errors. Without `allow_no_required_checks`, at least one check must be required. Limits go to 100 (`stage_attempts` 1000), timeouts to 24h (default 30m). `blocking_severity` is `high` by default, and `feedback`, the feedback items kept per attempt, 3.
+Unknown or repeated settings are errors. Without `allow_no_required_checks`, at least one check must be required. Limits go to 100 (`stage_attempts` 1000), timeouts to 24h (default 30m). `blocking_severity` defaults to `high`, `feedback` (items retained per attempt) to 3.
 
 **Trusted resolution.** `Processfile.yaml` and every file it names come from the base commit, never a checkout, into an immutable snapshot. A person chooses the target by checkout or `--target`; its definition must name it too, validly for Git. A check may list `trusted_files`, such as its script, which replace the candidate's copies while it runs.
 
@@ -61,7 +61,7 @@ A run is **`running`** while its holder works. A technical interruption, recorde
 
 The CLIs are used as installed; their login reaches no other process, record or log. Agents never write to macOS's login keychain. The engine disables self-loaded hooks, MCP servers, skills, memories, personal instructions and shell settings. Without a switch, the prompt gives the role precedence. Every attempt is a new session, unless continuing an interrupted or usage-limited turn of the same run, stage, role and inputs. If the CLI lost the session, the attempt is incomplete and the next begins anew. Attempts record session, model, CLI version and own usage, each only if the CLI shows it completely. Reported costs are estimates, not expenses. Pay-per-use logins are refused. An unrecognized CLI failure pauses the run at once.
 
-Each agent (including dispatched delegates) and check gets a **supervisor** process that outlives the engine. It holds a lock, records the command's process-group identity before launch, enforces timeout and cancellation, ends leftovers, and writes the exit record once none are known. Linux's kernel ends every boundary process (§6), even if the supervisor is killed. The macOS supervisor ends all seen descendants, in any group. Only what certainly belongs to the command is signalled.
+Each agent and check has a **supervisor** process outliving the engine. It holds a lock, records the command's process-group identity before launch, enforces timeout and cancellation, ends leftovers, and writes the exit record once none are known. Linux's kernel ends every boundary process (§6), even if the supervisor is killed. The macOS supervisor ends all seen descendants, in any group. Only what certainly belongs to the command is signalled.
 
 After engine restart, an exit record means "collect the result", a held lock "wait", neither "interrupted". Survivors are then ended. While any may remain, or the computer's start cannot be identified, the run pauses, workspace untouched, unless a person disowns them. Only then may another attempt continue from `work`. Unobserved command termination yields no result. Logs keep beginning and end; cuts never affect results.
 
@@ -69,7 +69,7 @@ After engine restart, an exit record means "collect the result", a held lock "wa
 
 The engine owns a bare clone. Every workspace is a separate repository, without a remote, files shared with the clone, or anything of another run. The implementer writes in **`work`**. Other stages use **`check`**, one per concurrent stage (§9). Before every stage and after every non-passing check, it is remade and compared with the commit, including ignored files, so no leftover can pass a check. If that fails, nothing is examined.
 
-**Candidates** are engine commits of files in `work`, whatever was committed there. Ignored files are build output, unless staged or listed by the implementer. The reviewer sees where the implementer's list of changed files differs, and what was ignored, for every candidate since the last completed review. Commits carry the engine's name unless an agent names an author. Without a candidate, the attempt is incomplete; the next continues from there.
+**Candidates** are engine commits of files in `work`, whatever was committed there. Ignored files are build output, unless staged or listed by the implementer. The reviewer sees where the implementer's list of changed files differs, and what was ignored, for every candidate since the last completed review. Commits carry the engine's name unless an agent names an author. Without a candidate, the attempt is incomplete. The next continues there.
 
 **Git.** In its repositories and workspaces, the engine uses no user, agent or check configuration, nor attributes or ignore rules outside examined files. The user's repository uses user configuration. The engine runs hooks in neither.
 
@@ -124,21 +124,23 @@ Apply results in obligation order regardless of completion order. Review counts 
 
 Approval is automatic only if **every** changed path matches `automatic_paths` and none of these applies:
 
-- a change to a file in the trusted snapshot, a shared file, or anything in `human_paths`;
+- changes to trusted snapshot files, shared files or paths in `human_paths`;
 - a validation finding settled without a fix, or a blocking one provisionally allowed;
-- any role had a real runtime at any time in the run;
+- any role ever had a real runtime this run;
 - no required check, or a provisional plan decision whose consequences outlast reverting the code;
 - an *authorization flag* from any agent, even in a failed attempt, for security, data loss or compatibility.
 
-Otherwise approval requires a person or their **delegate**. A person grants authority in machine settings by naming the `delegate`, themselves (`granted_by`), `repository` (main checkout or Git common directory) and `target`. Optional `may` lists `approve` (default), `fix` (request correction) or both. Optional `allow_reasons` lists `broken_compatibility` (flag), `lasting_consequences` (plan decision) or both. Omission adds none. Empty lists, empty or unknown entries and repeated reasons are errors. Nobody grants to themselves. Repositories, stages and delegates cannot grant authority or select delegates.
+Otherwise approval requires a person or their **delegate**. A person grants authority in machine settings by naming the `delegate`, themselves (`granted_by`), `repository` (main checkout or Git common directory) and `target`. Optional `may` lists `approve` (default), `fix` or both. Optional `allow_reasons` lists `broken_compatibility` (flag), `lasting_consequences` (plan decision) or both. Omission adds none. Empty lists, empty or unknown entries and repeated reasons are errors. Nobody grants to themselves. Repositories, stages and delegates cannot grant authority or select delegates.
 
 Delegates act only while a reviewed candidate awaits approval and every reason is a path outside both lists, a real runtime or allowed by their grant. Allowed reasons extend neither `may` nor automation. Other reasons, waits and pauses require a person. Delegated `fix` requires a nonblank message and requests reimplementation (§4), approving nothing and raising no limit.
 
-**Dispatch (2.3).** After all checks, the engine may launch only the selected delegate whose existing grant covers the current approval wait. They remain outside the run and stage boundary (§6), under §5 supervision, without expanded access or run lock. Dispatch grants neither authority nor approval.
+**Dispatch (2.3).** After all checks, the engine may launch only the selected delegate whose existing grant covers the current approval wait. The delegate remains outside the run and §6 boundary, without holding the run lock. Dispatch adds no access, authority or approval.
 
-Persist selection, dispatch identity and ownership under the grant-independent wait identifier before launch. Reconcile on restart. Dispatch at most once per wait across grants, restarts and duplicates, only after confirming earlier delegates for this run ended. Attempt limits bound corrections and dispatches.
+Before launch persist selection, dispatch identity and ownership under the grant-independent wait identifier. Reconcile on restart. Dispatch at most once per wait across grants, restarts and duplicates.
 
-With dispatch enabled, only the selected delegate or a person may decide approval waits, even without launch. The first recorded decision wins. Missing authority before launch or at recording, failure, silence, uncertainty or material disagreement leaves the wait to a person without redispatch.
+On Linux and macOS, §5 supervision must track and end all delegate descendants across process groups independently of §6, even after supervisor loss. Confirm delegate and descendant termination before continuation or further dispatch. If uncertain, stop for a person without redispatch. Attempt limits bound corrections and dispatches.
+
+With dispatch enabled, only the selected delegate or a person decides approval waits, even without launch. The first recorded decision wins. Missing authority before launch or at recording, failure, silence, uncertainty or material disagreement leaves the wait to a person without redispatch.
 
 Delegates independently assess scope and evidence, then record decisions directly under their grant and identifier. Spending, scope or architecture changes, irreversible operations (including live migration) and material disagreements remain the owner's decisions. The engine cannot judge these matters.
 
@@ -175,6 +177,6 @@ The database holds run state, snapshots, append-only event and decision history,
 
 **Recovery.** Ownership requires a lock shared with engine Git commands and an **epoch** raised per acquisition; older owners are refused. A decision by a person or delegate names its purpose instead.
 
-**Continuation (2.3).** After a durable decision, continue eligible work exactly once. On process exit, recover automatically if enabled, otherwise through `resume`. Reacquire exclusive ownership, reread the run and recheck eligibility. Never repeat decisions or completed work. Pauses (including usage holds), waits, limits and lazy refresh (§11) still apply.
+**Continuation (2.3).** Continue eligible work exactly once per durable decision. After engine exit, recover on the next eligible engine invocation if enabled, otherwise via `resume`. Reacquire exclusive ownership, reread the run and recheck eligibility. Never repeat decisions or completed work. Pauses (including usage holds), waits, limits and lazy refresh (§11) still apply.
 
-**Limitations.** The boundary prevents accidents, not tampering, and has [known gaps](isolation-research.md#8-limitations). On macOS, a process that detaches unseen, or outlives a killed supervisor in another group, can survive, still within the boundary. Only instructions keep agents from using logins, as for `git push`. Checkout updates can lose concurrent edits. Unusual test layouts go unnoticed. Submodules, named filters (such as LFS) and nested repositories outside ignored output are refused.
+**Limitations.** The boundary prevents accidents, not tampering, and has [known gaps](isolation-research.md#8-limitations). On macOS, boundary processes detaching unseen or outliving a killed supervisor in another group can survive within the boundary. Only instructions keep agents from using logins, as for `git push`. Checkout updates can lose concurrent edits. Unusual test layouts go unnoticed. Submodules, named filters (such as LFS) and nested repositories outside ignored output are refused.
