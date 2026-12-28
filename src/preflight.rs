@@ -197,6 +197,12 @@ fn output(command: &mut Command) -> Option<String> {
 }
 
 fn measure(home: &Path, resource: &str) -> Option<Space> {
+    #[cfg(test)]
+    if resource == "disk"
+        && let Ok(df) = fs::read_to_string(home.join("test-df"))
+    {
+        return disk(&df);
+    }
     #[cfg(feature = "faults")]
     if let Some(path) = std::env::var_os("PROCESSFILE_MEASURES") {
         let read = |name: &str| fs::read_to_string(Path::new(&path).join(name)).ok();
@@ -244,7 +250,8 @@ fn measure(home: &Path, resource: &str) -> Option<Space> {
 #[derive(Default)]
 struct Reserved {
     declared: Demand,
-    written: u64,
+    remaining_disk: u64,
+    own_written: u64,
 }
 
 fn judge(
@@ -255,16 +262,33 @@ fn judge(
 ) -> Result<(), Refusal> {
     let reserved = held.declared;
     let mut wait = Ok(());
-    for (name, n, limit, taken, headroom, written) in [
-        ("CPU", need.cpus, cap.cpus, reserved.cpus, 0, 0),
-        ("memory", need.memory, cap.memory, reserved.memory, 0, 0),
+    for (name, n, limit, taken, headroom, remaining, written) in [
+        (
+            "CPU",
+            need.cpus,
+            cap.cpus,
+            reserved.cpus,
+            0,
+            reserved.cpus,
+            0,
+        ),
+        (
+            "memory",
+            need.memory,
+            cap.memory,
+            reserved.memory,
+            0,
+            reserved.memory,
+            0,
+        ),
         (
             "disk",
             need.disk,
             cap.disk,
             reserved.disk,
             HEADROOM,
-            held.written,
+            held.remaining_disk,
+            held.own_written,
         ),
     ] {
         if n == 0 {
@@ -284,9 +308,10 @@ fn judge(
         if n > total.saturating_sub(headroom) || (limit != 0 && n > limit) {
             return Err(Refusal::Setup(detail));
         }
-        if n > free
-            .saturating_sub(headroom)
-            .saturating_sub(taken.saturating_sub(written))
+        // Free space already reflects written bytes. Caps still cover full claims.
+        let required = n.saturating_sub(written) + headroom;
+        if required > free
+            || remaining > free.saturating_sub(required)
             || (limit != 0 && n > limit.saturating_sub(taken))
         {
             wait = Err(Refusal::Capacity(detail));
@@ -302,7 +327,20 @@ struct Reservation {
     baseline: u64,
 }
 
+impl Reservation {
+    fn written(&self, directory: &Path) -> u64 {
+        size(directory)
+            .unwrap_or(0)
+            .saturating_sub(self.baseline)
+            .min(self.demand.disk)
+    }
+}
+
 fn size(directory: &Path) -> Option<u64> {
+    #[cfg(test)]
+    if let Ok(value) = fs::read_to_string(directory.join("test-size")) {
+        return value.parse().ok();
+    }
     output(Command::new("du").arg("-skx").arg(directory))?
         .split_whitespace()
         .next()?
@@ -361,13 +399,16 @@ impl<'a> Admission<'a> {
         Ok((lock, ledger.join(format!("{}.json", self.run))))
     }
 
-    fn reservation(&self, path: &Path, demand: Demand) -> Result<Reservation, Failure> {
-        let baseline = if path.try_exists()? {
-            let old: Reservation = serde_json::from_slice(&fs::read(path)?)?;
-            (old.attempt == self.attempt && old.demand.disk > 0).then_some(old.baseline)
-        } else {
-            None
-        };
+    fn previous(&self, path: &Path) -> Result<Option<Reservation>, Failure> {
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        let old: Reservation = serde_json::from_slice(&fs::read(path)?)?;
+        Ok((old.attempt == self.attempt && old.demand.disk > 0).then_some(old))
+    }
+
+    fn reservation(&self, previous: Option<Reservation>, demand: Demand) -> Reservation {
+        let baseline = previous.map(|old| old.baseline);
         let baseline = baseline.unwrap_or_else(|| {
             if demand.disk == 0 {
                 0
@@ -375,18 +416,18 @@ impl<'a> Admission<'a> {
                 size(&run_directory(self.home, self.run)).unwrap_or(u64::MAX)
             }
         });
-        Ok(Reservation {
+        Reservation {
             attempt: self.attempt,
             demand,
             baseline,
-        })
+        }
     }
 
     pub fn restore(&mut self, active: Demand) -> Result<(), Failure> {
         let demand = self.required.peak(active);
         if demand != Demand::default() {
             let (_lock, path) = self.lock()?;
-            write_whole(&path, &self.reservation(&path, demand)?)?;
+            write_whole(&path, &self.reservation(self.previous(&path)?, demand))?;
             // The running check needs its full reservation until collected.
             // Its advisory demand must not become a prerequisite of later work.
             self.current = self.required;
@@ -431,17 +472,24 @@ impl<'a> Admission<'a> {
             }
             held.declared.add(record.demand);
             if demand.disk > 0 && record.demand.disk > 0 {
-                let growth = size(&run_directory(self.home, run))
-                    .unwrap_or(0)
-                    .saturating_sub(record.baseline);
-                held.written = held.written.saturating_add(growth.min(record.demand.disk));
+                let written = record.written(&run_directory(self.home, run));
+                held.remaining_disk = held
+                    .remaining_disk
+                    .saturating_add(record.demand.disk - written);
             }
+        }
+        let previous = self.previous(&path)?;
+        if demand.disk > 0
+            && let Some(old) = &previous
+        {
+            // Only the existing reservation can give credit toward an extension.
+            held.own_written = old.written(&run_directory(self.home, self.run));
         }
         let cap = Demand::from_resources(&Settings::read(self.home)?.capacity);
         if let Err(reason) = judge(demand, cap, held, |name| measure(self.home, name)) {
             return Ok(Err(reason));
         }
-        write_whole(&path, &self.reservation(&path, demand)?)?;
+        write_whole(&path, &self.reservation(previous, demand))?;
         self.current = demand;
         Ok(Ok(()))
     }
@@ -482,6 +530,13 @@ mod tests {
         );
         assert_eq!(
             top("CPU usage: 20% user, 5% sys, 75% idle \n", 4),
+            Some(Space { total: 4, free: 3 })
+        );
+        assert_eq!(
+            top(
+                "CPU usage: 100% idle \nCPU usage: 20% user, 5% sys, 75% idle \n",
+                4
+            ),
             Some(Space { total: 4, free: 3 })
         );
         assert_eq!(
@@ -543,7 +598,8 @@ mod tests {
         let need = Demand { disk: 10, ..none };
         let held = |written| Reserved {
             declared: need,
-            written,
+            remaining_disk: need.disk - written,
+            own_written: 0,
         };
         let enough = |_: &str| {
             Some(Space {
@@ -563,6 +619,78 @@ mod tests {
             })),
             Err(Refusal::Setup(_))
         ));
+    }
+
+    #[test]
+    fn disk_growth_across_restart_and_extension() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let _a = crate::executor::hold(home, "a").unwrap().unwrap();
+        let _b = crate::executor::hold(home, "b").unwrap().unwrap();
+        let size = run_directory(home, "a").join("test-size");
+        let free = |mib: u64| {
+            let kb = (HEADROOM >> 10) + (mib << 10);
+            fs::write(
+                home.join("test-df"),
+                format!("header\n/dev/a 1048576 0 {kb} 0% /"),
+            )
+            .unwrap();
+        };
+        let disk = |mib: u64| Demand {
+            disk: mib << 20,
+            ..Demand::default()
+        };
+        let restart = || Admission::new(home, "a", 1, disk(100));
+        free(120);
+        fs::write(&size, (10_u64 << 20).to_string()).unwrap();
+        restart().admit().unwrap().unwrap();
+
+        free(60);
+        fs::write(&size, (70_u64 << 20).to_string()).unwrap();
+        let mut a = restart();
+        a.admit().unwrap().unwrap();
+        let mut b = Admission::new(home, "b", 1, disk(20));
+        assert!(matches!(
+            b.extend(disk(21)).unwrap(),
+            Err(Refusal::Capacity(_))
+        ));
+        b.admit().unwrap().unwrap();
+        restart().admit().unwrap().unwrap();
+        assert!(matches!(
+            a.extend(disk(101)).unwrap(),
+            Err(Refusal::Capacity(_))
+        ));
+        fs::write(home.join("settings.yaml"), "capacity: { disk: 119MiB }").unwrap();
+        assert!(matches!(
+            restart().admit().unwrap(),
+            Err(Refusal::Capacity(_))
+        ));
+        b.release().unwrap();
+        assert!(matches!(
+            a.extend(disk(120)).unwrap(),
+            Err(Refusal::Setup(_))
+        ));
+        fs::remove_file(home.join("settings.yaml")).unwrap();
+        assert!(matches!(
+            Admission::new(home, "a", 2, disk(100)).admit().unwrap(),
+            Err(Refusal::Capacity(_))
+        ));
+        fs::write(&size, "unknown").unwrap();
+        assert!(matches!(
+            restart().admit().unwrap(),
+            Err(Refusal::Capacity(_))
+        ));
+        fs::write(&size, (70_u64 << 20).to_string()).unwrap();
+        a.extend(disk(120)).unwrap().unwrap();
+
+        // Growth beyond the existing claim cannot fund a larger extension.
+        fs::write(&size, (150_u64 << 20).to_string()).unwrap();
+        free(10);
+        assert!(matches!(
+            a.extend(disk(131)).unwrap(),
+            Err(Refusal::Capacity(_))
+        ));
+        a.extend(disk(130)).unwrap().unwrap();
     }
 
     #[test]
