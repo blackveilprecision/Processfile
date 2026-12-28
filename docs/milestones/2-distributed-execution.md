@@ -234,17 +234,19 @@ The owner approved a bounded evaluation under [#11](https://github.com/blackveil
 - [#56](https://github.com/blackveilprecision/Processfile/issues/56) covers [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview).
 - [#57](https://github.com/blackveilprecision/Processfile/issues/57) covers controlled hooks, reviewed role skills and narrowly scoped tools.
 
-The evaluation uses only disposable synthetic data and offline mocks. Do not launch provider CLIs or servers, access credentials, call models or start real turns or nested agents. No new grants, activation or live migration are approved. Existing CLI adapters stay active, unchanged and available for rollback. The engine alone owns isolation, authorization, required validation, evidence and merge.
+Automated fixtures and this drafting run stay offline. Use only disposable synthetic data and mocks for them, without launching provider CLIs or servers, accessing credentials, calling models or starting real turns or nested agents.
+
+No new grants, activation or live migration are approved. Existing CLI adapters stay active, unchanged and available for rollback. The engine alone owns isolation, authorization, required validation, evidence and merge.
 
 ### Dependencies
 
-#55–57 run independently of each other, alongside #48 and #50–53. A failed prototype does not stop the others. This evaluation is not an increment of the [delivery sequence](#delivery-sequence) and changes none of its dependencies.
+Publish #48 and #50 before this brief update. #55–57 run independently of each other, alongside #48 and #50–53. A failed prototype does not stop the others. This evaluation is not an increment of the [delivery sequence](#delivery-sequence) and changes none of its dependencies.
 
 **Activation dependency.** Under S30 of [#50](https://github.com/blackveilprecision/Processfile/issues/50), every activation requires [#51](https://github.com/blackveilprecision/Processfile/issues/51). This includes activating #52, #53 and any adapter or control from this evaluation.
 
 ### Matched comparisons
 
-Compare #55 with the current Codex adapter, #56 with the current Claude Code adapter, and each control of #57 separately with the same adapter without it. Within a comparison, hold fixtures, inputs, answer schema, injected faults, limits and platform constant. Use fake CLIs for the baselines and offline mocks of the same cases for the candidates.
+Compare #55 with the current Codex adapter, #56 with the current Claude Code adapter, and each control of #57 separately with the same adapter without it. Within a comparison, hold fixtures, inputs, answer schema, injected faults, limits and platform constant. For automated fixtures, use fake CLIs for the baselines and offline mocks of the same cases for the candidates.
 
 | Measure | Record per candidate and baseline |
 |---|---|
@@ -256,7 +258,7 @@ Compare #55 with the current Codex adapter, #56 with the current Claude Code ada
 | Interventions | Count by [kind](../measuring-handoffs.md#recording-as-work-happens) |
 | Rollback | Demonstrated use of the existing adapter afterwards, and what is lost |
 
-Mock results show how Processfile and a prototype handle scripted behavior. They show no provider behavior, real latency, real token use or allowance consumption. Mark each result as observed with mocks, taken from documentation or unknown.
+Mock results show how Processfile and a prototype handle scripted behavior. They show no provider behavior, real latency, real token use or allowance consumption. Mark each result as observed with mocks, observed live, taken from documentation or unknown.
 
 Apply each scenario to every candidate it fits, on Linux and macOS. A case or platform that was not run is unknown.
 
@@ -287,12 +289,16 @@ An unknown on any gate blocks activation. No cutover on missing evidence.
 
 ### Before real turns
 
-No real turn is approved. Each requires separate owner approval and evidence of all four prerequisites.
+The owner authorized bounded, subscription-only live adapter tests, including Codex App Server and Claude Agent SDK, without per-turn owner approval. Before any live turn, require evidence for all four safeguards.
 
 - **Selected binary.** Record the exact path and version of each CLI, server or SDK runtime, including any bundled executable. Verify that the login check and turns use the same selected binary.
 - **Subscription only.** A confirmed subscription login and confirmed allowance accounting, with no paid API, credits, overage or billing fallback. A login status alone does not show [what is charged](../isolation-research.md#6-experiments).
 - **Launch cap.** Enforce a fixed cap before each start, including direct launches and every turn or agent started within a server or SDK process. Failures, interruptions and restarts restore no allowance. Block starts if counting is uncertain. [`allowance.sh`](../../experiments/allowance.sh) counts launches of CLIs found on the `PATH`, missing direct paths and internal starts.
 - **Nested isolation.** On each platform, verify that the selected binary runs within the [boundary](../architecture.md#6-workspaces) without weakening it. Record which of its own sandboxes are on. On macOS, [nesting sandboxes with different rules failed in earlier experiments](../isolation-research.md#2-what-the-clis-do-themselves).
+
+Reuse evidence across the CLI and SDK when the account, authentication method, selected binary, billing route, overage controls and isolation match. Recheck only facts that changed, are missing or conflict with other evidence. Block the turn while any safeguard remains uncertain.
+
+Record missing usage windows as unknown telemetry. Their absence alone neither signals a limit nor invalidates confirmed subscription allowance accounting. Pause on an actual limit as in S39.
 
 ### Activation and rollback
 
@@ -302,6 +308,6 @@ Before activation, rollback is discarding the prototype. An activation must demo
 
 ### Results and exit
 
-No results are recorded yet. All candidate and baseline measurements for this evaluation are unknown, as are subscription-only execution and allowance accounting for App Server and Agent SDK, the binary each would use and its nested isolation.
+Isolated provider smoke tests succeeded. Candidate parity with the current CLI adapters remains unverified. Matched measurements and independent reviews for #55–57 are pending. Record unverified results as unknown.
 
 To finish the evaluation, collect results or reasons for missing evidence from each of #55–57. Record the comparisons and independent reviews here. For each candidate, record the decision to keep the current adapter or propose separately tracked implementation and activation.
