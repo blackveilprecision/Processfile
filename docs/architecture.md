@@ -4,7 +4,7 @@ Rules marked 2.3 are approved ahead of implementation.
 
 ## 1. Central idea: obligations and evidence
 
-A run is an ordered list of **obligations**. Each needs **evidence**: a recorded result and its exact inputs. The engine always runs the stage of the first obligation without valid, acceptable evidence, apart from overlap (§9).
+A run is an ordered list of **obligations**. Each needs **evidence**: a recorded result and its exact inputs. Except during overlap (§9), the engine runs the first obligation lacking valid, acceptable evidence.
 
 | Obligation: evidence | Inputs that must be unchanged |
 |---|---|
@@ -33,7 +33,7 @@ One Rust executable, no daemon. `engine` and `policy` make every decision, witho
 
 `Processfile.yaml` sets format `version`, the `target` branch, named `runtimes` (`type: codex` or `claude-code`, optionally its `model`), the `runtime` and `prompt` of all `roles` (`planner`, `plan_checker`, `implementer`, `reviewer`, `challenger`, `arbiter`), and the `checks`, each with its `command`, `run_on` (§9) and whether it is `required`. Optional are `research`, `tests`, `review`, `approval`, `limits` (§4) and every `timeout` ([example](../examples/rust-project/Processfile.yaml)).
 
-**Machine settings** (`settings.yaml` beside engine state) belong to the user, never the repository. `writable` adds writable places (§6) and `delegates` names who may act for the user (§10). Users separately enable 2.3 dispatch (§10) and overlap (§9) here. Defaults are manual and serial.
+**Machine settings** (`settings.yaml` beside engine state) are operator-controlled, outside the repository. `writable` adds writable locations (§6). Only these settings grant delegation (`delegates`) and select the external reviewer (§10). Dispatch and overlap (§9) are separate local 2.3 opt-ins here, manual and serial by default.
 
 Unknown or repeated settings are errors. Without `allow_no_required_checks`, at least one check must be required. Limits go to 100 (`stage_attempts` 1000), timeouts to 24h (default 30m). `blocking_severity` is `high` by default, and `feedback`, the feedback items kept per attempt, 3.
 
@@ -57,13 +57,13 @@ A run is **`running`** while its holder works. A technical interruption, recorde
 
 **Human decisions** are `approve`, `fix`, `replan`, `repeat` (a stage), `retry` (extend an exhausted limit, or re-examine an unclear merge), `merged` or `not-merged` (what became of one), and `cancel`. One identifier from `status` binds each decision to run, revision, evidence and wait. Mismatches and commands from stages are refused with reasons. Only `approve` and `fix` can be delegated (§10).
 
-**Continuation (2.3).** Only after a decision is durably recorded does the owner (§12) continue eligible work, exactly once across redelivery and restart. After interruption the next owner continues. Holds, limits and lazy refresh (§11) still apply.
+**Continuation (2.3).** The owner (§12) or its successor after interruption continues eligible work only after a durably recorded decision, exactly once across redelivery and restart. Holds, limits and lazy refresh (§11) still apply.
 
 ## 5. Runtimes and supervision
 
 The CLIs are used as installed; their login reaches no other process, record or log. Agents never write to macOS's login keychain. The engine disables self-loaded hooks, MCP servers, skills, memories, personal instructions and shell settings. Without a switch, the prompt gives the role precedence. Every attempt is a new session, unless continuing an interrupted or usage-limited turn of the same run, stage, role and inputs. If the CLI lost the session, the attempt is incomplete and the next begins anew. Attempts record session, model, CLI version and own usage, each only if the CLI shows it completely. Reported costs are estimates, not expenses. Pay-per-use logins are refused. An unrecognized CLI failure pauses the run at once.
 
-Each agent and check gets a **supervisor** process that outlives the engine. It holds a lock, records how to recognize the command's process group before it begins, enforces timeout and cancellation, ends leftovers, and writes the exit record once none are known. Linux's kernel ends every boundary process (§6), even if the supervisor is killed. The macOS supervisor ends all seen descendants, in any group. Only what certainly belongs to the command is signalled.
+Each agent (including dispatched delegates) and check gets a **supervisor** process that outlives the engine. It holds a lock, records how to recognize the command's process group before it begins, enforces timeout and cancellation, ends leftovers, and writes the exit record once none are known. Linux's kernel ends every boundary process (§6), even if the supervisor is killed. The macOS supervisor ends all seen descendants, in any group. Only what certainly belongs to the command is signalled.
 
 After engine restart, an exit record means "collect the result", a held lock "wait", neither "interrupted". Survivors are then ended. While any may remain, or the computer's start cannot be identified, the run pauses, workspace untouched, unless a person disowns them. Only then does a new attempt continue from what is in `work`. A command whose end nobody saw has no result. Logs keep beginning and end; cuts never affect results.
 
@@ -77,7 +77,7 @@ The engine has its own bare clone. Every workspace is a separate repository, wit
 
 Reviewers, challengers and arbiters may write in `check`, to reproduce problems. Any other change of `HEAD` or a non-ignored file there makes the stage incomplete, and leaves a check without a result. All are kept as evidence and reach neither candidate nor other stages.
 
-**Boundary.** Agents and checks run within operating-system rules (`sandbox-exec`, `bwrap`). Without them, nothing starts. They can write only in their workspace, temporary directories, caches and packages of common tools, and, for agents, their CLI's files and login. An answer goes to a place of its attempt. Known settings among these, and programs on the `PATH`, are protected. Other runs, engine state, known key locations and secret-looking variables are hidden, except a CLI's own login. Known variables and settings that move build output are overridden. All else is readable, the network open.
+**Boundary.** Stage agents and checks run within operating-system rules (`sandbox-exec`, `bwrap`). Without them, no stage starts. They can write only in their workspace, temporary directories, caches and packages of common tools, and, for agents, their CLI's files and login. An answer goes to a place of its attempt. Known settings among these, and programs on the `PATH`, are protected. Other runs, engine state, known key locations and secret-looking variables are hidden, except a CLI's own login. Known variables and settings that move build output are overridden. All else is readable, the network open.
 
 After a run, what only `work` has (uncommitted files, staged content, stashes, commits) is kept in the engine's clone, and all workspaces removed. If that fails, everything stays. Logs and records always do.
 
@@ -87,7 +87,7 @@ After a run, what only `work` has (uncommitted files, staged content, stashes, c
 
 **Scope.** The first review of a plan or new base, and person-requested ones, cover the whole change. Others cover changes since the last reviewed candidate, keeping unchanged items' assessments. Every review must answer, with evidence, each blocking finding that is open or was settled without a fix, even after a replan.
 
-**Identity.** Once there are findings, a review says whether each one it raises is new, continues an earlier one, or was caused by the fix of one. The engine checks feasibility alone, never comparing meanings. A continued finding keeps its number, descriptions and at least its severity. A closed one reopens, recording candidate, reason and where it stood.
+**Identity.** Reviewers classify each finding as new, continuing an earlier finding or caused by its fix. The engine checks feasibility alone, never comparing meanings. A continued finding keeps its number, descriptions and at least its severity. A closed one reopens, recording candidate, reason and where it stood.
 
 **Evidence** refers to a file and lines, commit, check result, attempt or artifact. The engine marks what it does not find for the examined candidate. Explanation alone supports nothing; the next participant judges the rest.
 
@@ -136,7 +136,9 @@ Otherwise approval requires a person or their **delegate**. A person grants auth
 
 Delegates act only while a reviewed candidate awaits approval and every reason is a path outside both lists, a real runtime or allowed by their grant. Allowed reasons add no permission to `may` and make nothing automatic. Other reasons, waits and pauses require a person. Delegated `fix` requires a nonblank message and requests implementation again, like a person's (§4). It approves nothing and raises no limit.
 
-**Dispatch (2.3).** Only after all checks, at a current approval wait covered by an exact existing grant, may the engine launch an independent external delegate. This delegate is outside the run and holds no run lock. Dispatch confers neither authority nor approval. Persist dispatch identity and ownership before launch without changing the decision identifier. Reconcile on restart. Dispatch at most once per identifier, never while another delegate may remain active for this run. Uncertainty leaves the decision manual.
+**Dispatch (2.3).** After all checks the engine may launch an independent delegate only at a current approval wait covered by an exact existing grant. This external delegate remains outside the run and stage boundary (§6), under §5 supervision, without expanded access or run lock. Dispatch confers neither authority nor approval.
+
+Persist dispatch identity and ownership before launch, preserving the decision identifier. Reconcile on restart. Dispatch at most once per approval wait across all grants. Before dispatch, confirm termination of any earlier delegate for this run. Uncertainty requires manual decision.
 
 Delegates independently assess scope and evidence, then record decisions directly under their grant and identifier. Spending, scope or architecture changes, irreversible operations (including live migration) and material disagreements remain the owner's decisions. The engine cannot judge these matters.
 
@@ -159,7 +161,7 @@ The **merge**:
 3. Record both commits, then move the branch, only if it is still at the base. This is the merge. The same transaction creates one reference of the run before the move, and another after it.
 4. For each checkout, hold `HEAD` and the branch. If it is the same worktree, on the target and at the merge, and step 2 still finds nothing in the way, update its files. Otherwise report the update pending. The merge stands.
 
-**Interrupted merge.** The run's two references (step 3) show whether this merge moved the target. If Git was killed between moving them, a person decides. Repeat only if unmerged. Otherwise complete step 4 and report any reversal. Cancelling stops the run only if nothing was merged. A leftover lock is removed only if it has this merge's mark; otherwise tell a person what to do.
+**Interrupted merge.** Both run references (step 3) show whether this merge moved the target. If Git died between updates, a person decides. Repeat if no merge occurred. Never repeat a completed merge, even if undone. Complete step 4 and report any reversal. Cancelling stops the run only if nothing was merged. Remove only leftover locks bearing this merge's mark. Otherwise tell a person what to do.
 
 ## 12. Persistence and recovery
 
