@@ -41,7 +41,7 @@ Unknown or repeated settings are errors. Without `allow_no_required_checks`, at 
 
 ## 4. States and outcomes
 
-A run is **`running`** while its holder works. A technical interruption, recorded with reason and known reset time, makes it **`paused`** until `resume`. A required authorization makes it **`awaiting_human`** until `decide`, listing valid actions. **`completed`** (merged) and **`stopped`** (cancelled, with reason) are final. Paused and waiting runs hold no lock or process except a dispatched delegate (§10). **Disagreement alone never waits for a person** (§8).
+A run is **`running`** while its holder works. A technical interruption, recorded with reason and known reset time, makes it **`paused`** until `resume`. A required authorization makes it **`awaiting_human`** until `decide`, listing valid actions. **`completed`** (merged) and **`stopped`** (cancelled, with reason) are final. Pauses and waits retain no run lock. Only the dispatching engine, supervisor and delegate tree may remain (§10). **Disagreement alone never waits for a person** (§8).
 
 | Result | Effect |
 |---|---|
@@ -130,21 +130,21 @@ Approval is automatic only if **every** changed path matches `automatic_paths` a
 - no required check, or a provisional plan decision whose consequences outlast reverting the code;
 - an *authorization flag* from any agent, even in a failed attempt, for security, data loss or compatibility.
 
-Otherwise approval requires a person or their **delegate**. A person grants authority in machine settings by naming the `delegate`, themselves (`granted_by`), `repository` (main checkout or Git common directory) and `target`. Optional `may` lists `approve` (default), `fix` or both. Optional `allow_reasons` lists `broken_compatibility` (flag), `lasting_consequences` (plan decision) or both. Omission adds none. Empty lists, empty or unknown entries and repeated reasons are errors. Nobody grants to themselves. Repositories, stages and delegates cannot grant authority or select delegates.
+Otherwise a person or their **delegate** approves. Grants (§3) name the `delegate`, the granting person (`granted_by`), `repository` (main checkout or Git common directory) and `target`. Optional `may` lists `approve` (default), `fix` or both. Optional `allow_reasons` lists `broken_compatibility` (flag), `lasting_consequences` (plan decision) or both. Omission adds none. Empty lists, empty or unknown entries and repeated reasons are errors. Nobody grants to themselves. Repositories, stages and delegates cannot grant authority or select delegates.
 
 Delegates act only while a reviewed candidate awaits approval and every reason is a path outside both lists, a real runtime or allowed by their grant. Allowed reasons extend neither `may` nor automation. Other reasons, waits and pauses require a person. Delegated `fix` requires a nonblank message and requests reimplementation (§4), approving nothing and raising no limit.
 
-**Dispatch (2.3).** After all checks, the engine may launch only the selected delegate whose existing grant covers the current approval wait. The delegate remains outside the run and §6 boundary, without holding the run lock. Dispatch adds no access, authority or approval.
+**Dispatch (2.3).** After all checks, launch only the selected delegate whose existing grant covers this approval wait. Dispatch adds no access, authority or approval. Persist selection, dispatch identity and ownership before launch under the grant-independent wait identifier. Reconcile on restart. Dispatch at most once per wait across grants, restarts and duplicates. Attempt limits bound corrections and dispatches.
 
-Before launch persist selection, dispatch identity and ownership under the grant-independent wait identifier. Reconcile on restart. Dispatch at most once per wait across grants, restarts and duplicates.
+The delegate remains outside the run and §6 boundary under §5 supervision. Only for dispatched decisions, `decide` records and returns without continuing. Outside the delegate tree, the dispatching engine continues eligible work, or §12 recovery does after engine exit.
 
-On Linux and macOS, §5 supervision must track and end all delegate descendants across process groups independently of §6, even after supervisor loss. Confirm delegate and descendant termination before continuation or further dispatch. If uncertain, stop for a person without redispatch. Attempt limits bound corrections and dispatches.
+On Linux and macOS, continuation and further dispatch require proof the delegate and all descendants across process groups ended, even after supervisor loss. On uncertainty stop for a person without redispatch.
 
-With dispatch enabled, only the selected delegate or a person decides approval waits, even without launch. The first recorded decision wins. Missing authority before launch or at recording, failure, silence, uncertainty or material disagreement leaves the wait to a person without redispatch.
+With dispatch enabled, only the selected delegate or a person decides approval waits, launched or not. First recorded decision wins. Missing authority before launch or at recording, failure, silence, uncertainty or material disagreement reserves the wait for a person without redispatch.
 
-Delegates independently assess scope and evidence, then record decisions directly under their grant and identifier. Spending, scope or architecture changes, irreversible operations (including live migration) and material disagreements remain the owner's decisions. The engine cannot judge these matters.
+Delegates independently assess scope and evidence, then record decisions directly under their grant and identifier. Spending, scope or architecture changes, irreversible operations (including live migration) and material disagreements remain the owner's decisions. The engine cannot judge them.
 
-The identifier (§4) includes the grant. At recording the engine checks settings, reasons, permissions and identifier, refusing changed, withdrawn, ambiguous or insufficient grants. Later withdrawal leaves decisions intact. Until merge, `cancel` stops the run. Records retain the grant and distinguish delegated from personal decisions, delegated from automatic approvals and corrections from approvals. Older programs refuse unknown grant fields. Under Trusted Local, names are declarations. The engine cannot verify command issuers or grant authors.
+At recording the engine checks settings, reasons, permissions and grant-specific identifier (§4), refusing changed, withdrawn, ambiguous or insufficient grants. Later withdrawal leaves decisions intact. Until merge, `cancel` stops the run. Records retain the grant and distinguish delegated from personal decisions, delegated from automatic approvals and corrections from approvals. Older programs refuse unknown grant fields. Under Trusted Local, names are declarations. The engine cannot verify command issuers or grant authors.
 
 ## 11. Base movement and merge
 
@@ -175,8 +175,8 @@ The database holds run state, snapshots, append-only event and decision history,
 
 **Provenance.** Decisions are stored with evidence, outcome and reason, events with snapshot and engine rules version. A run recorded under other rules can only be inspected, if its stored format is readable. Post-merge **defects** are recorded with run and merge commit; corrections to text or severity are added, never losing the first. A person's **feedback** on a provisional decision adds to its record. None of these changes anything else.
 
-**Recovery.** Ownership requires a lock shared with engine Git commands and an **epoch** raised per acquisition; older owners are refused. A decision by a person or delegate names its purpose instead.
+**Recovery.** Ownership requires a lock shared with engine Git commands and an **epoch** raised per acquisition; older owners are refused. Personal and delegated decisions name their purpose instead.
 
-**Continuation (2.3).** Continue eligible work exactly once per durable decision. After engine exit, recover on the next eligible engine invocation if enabled, otherwise via `resume`. Reacquire exclusive ownership, reread the run and recheck eligibility. Never repeat decisions or completed work. Pauses (including usage holds), waits, limits and lazy refresh (§11) still apply.
+**Continuation (2.3).** Continue eligible work exactly once per durable decision. After engine exit, recover on the next eligible invocation if enabled, otherwise via `resume`. Reacquire exclusive ownership, reread the run and recheck eligibility. Never repeat decisions or completed work. Pauses (including usage holds), waits, limits and lazy refresh (§11) still apply.
 
-**Limitations.** The boundary prevents accidents, not tampering, and has [known gaps](isolation-research.md#8-limitations). On macOS, boundary processes detaching unseen or outliving a killed supervisor in another group can survive within the boundary. Only instructions keep agents from using logins, as for `git push`. Checkout updates can lose concurrent edits. Unusual test layouts go unnoticed. Submodules, named filters (such as LFS) and nested repositories outside ignored output are refused.
+**Limitations.** The boundary prevents accidents, not tampering, and has [known gaps](isolation-research.md#8-limitations). On macOS, unseen or separately grouped processes (including delegate descendants) may survive supervisor loss. Boundary survivors remain confined. Only instructions keep agents from using logins, as for `git push`. Checkout updates can lose concurrent edits. Unusual test layouts go unnoticed. Submodules, named filters (such as LFS) and nested repositories outside ignored output are refused.
