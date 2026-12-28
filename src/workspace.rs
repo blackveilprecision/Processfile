@@ -1093,6 +1093,75 @@ fn create_bare(user: &Git, place: &Path) -> Result<(), Failure> {
     }
 }
 
+/// An empty receiver ensures that Git checks even unchanged subtrees and blobs.
+/// Keep the directory alive until all comparisons against the verified objects finish.
+pub(crate) fn checked(
+    from: &Path,
+    commit: &str,
+    tree: Option<&str>,
+) -> Result<(TempDir, Git), Failure> {
+    let format = match commit.len() {
+        40 => "sha1",
+        64 => "sha256",
+        _ => return Err("invalid commit ID".into()),
+    };
+    let mut objects = vec![(commit, "refs/check/base")];
+    if let Some(tree) = tree {
+        objects.push((tree, "refs/check/tree"));
+    }
+    for (id, _) in &objects {
+        if id.len() != commit.len()
+            || !id
+                .bytes()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        {
+            return Err("invalid object ID".into());
+        }
+    }
+    let dir = tempfile::tempdir()
+        .map_err(|error| format!("cannot create temporary directory: {}", error.kind()))?;
+    let git = Git::at(from).engine(dir.path());
+    create(&git, dir.path(), format, true).map_err(
+        |_| "cannot initialize temporary Git repository, check permissions and disk space",
+    )?;
+    git.fetch_checked(from, &objects).map_err(|error| {
+        // Pack processes can report errors in different orders. Use the C-locale
+        // diagnostics only to explain a refusal, never to decide acceptance.
+        let message = error.to_string();
+        if message.contains("No space left on device") || message.contains("Permission denied") {
+            "cannot fetch Git objects, check permissions and disk space"
+        } else if [
+            "not our ref",
+            "unable to read ",
+            "bad tree object",
+            "bad object",
+            "fsck error",
+            "error in tree",
+            "is corrupt",
+            "missing blob",
+            "missing tree",
+        ]
+        .iter()
+        .any(|reason| message.contains(reason))
+        {
+            "invalid or missing Git objects, check the source repository with git fsck"
+        } else {
+            "cannot fetch Git objects for verification, check repository access and disk space"
+        }
+    })?;
+    if git.run(&["cat-file", "-t", commit])? != "commit" {
+        return Err("expected a commit".into());
+    }
+    if let Some(tree) = tree {
+        if git.run(&["cat-file", "-t", tree])? != "tree" {
+            return Err("expected a tree".into());
+        }
+        check_supported(&git, tree)?;
+    }
+    check_supported(&git, commit)?;
+    Ok((dir, git))
+}
+
 /// Creates a repository, whose own part is in `directory`, with settings that make its commits independent of the user's.
 fn create(git: &Git, directory: &Path, format: &str, bare: bool) -> Result<(), Failure> {
     fs::create_dir_all(git.directory())?;
@@ -1249,6 +1318,49 @@ mod tests {
         let commit = ["commit", "--quiet", "--allow-empty", "-m", message];
         git.run(&[&name[..], &commit].concat()).unwrap();
         git.run(&["rev-parse", "HEAD"]).unwrap()
+    }
+
+    #[test]
+    fn checked_reads_the_whole_tree_and_refuses_noncanonical_entries() {
+        let directory = tempfile::tempdir().unwrap();
+        let git = project(directory.path());
+        let base = commit(&git, "Base");
+        let from = git.directory();
+        let blob = git.run(&["rev-parse", "HEAD:test.sh"]).unwrap();
+        let tree = git.tree(&base).unwrap();
+        checked(from, &base, Some(&tree)).unwrap();
+        let raw = |entries: &[(&str, &str)]| {
+            let mut bytes = Vec::new();
+            for (entry, id) in entries {
+                bytes.extend(entry.as_bytes());
+                bytes.push(0);
+                for i in (0..id.len()).step_by(2) {
+                    bytes.push(u8::from_str_radix(&id[i..i + 2], 16).unwrap());
+                }
+            }
+            fs::write(from.join("raw"), bytes).unwrap();
+            git.run(&["hash-object", "--literally", "-t", "tree", "-w", "raw"])
+                .unwrap()
+        };
+        let missing = "1".repeat(blob.len());
+        let nested = raw(&[("100644 file", &missing)]);
+        for bad in [
+            raw(&[("40000 nested", &nested)]),
+            raw(&[("40000 absent", &missing)]),
+            raw(&[("100644 same", &blob), ("100644 same", &blob)]),
+            raw(&[("100644 z", &blob), ("100644 a", &blob)]),
+            raw(&[("100664 bad", &blob)]),
+            raw(&[("0100644 padded", &blob)]),
+            raw(&[("100644 .git", &blob)]),
+            raw(&[("100644 wrong", &tree)]),
+            raw(&[("40000 wrong", &blob)]),
+        ] {
+            assert!(checked(from, &base, Some(&bad)).is_err(), "{bad}");
+        }
+        let blob_file = from.join(".git/objects").join(&blob[..2]).join(&blob[2..]);
+        fs::remove_file(&blob_file).unwrap();
+        fs::write(blob_file, b"damaged").unwrap();
+        assert!(checked(from, &base, None).is_err());
     }
 
     /// A run on the latest commit of the project, prepared for its implementer.

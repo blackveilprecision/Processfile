@@ -373,12 +373,15 @@ fn decisions(out: &mut dyn Write, history: &[Timed], run: &Run) -> io::Result<()
         writeln!(out, "  none")?;
     }
     let mut delegated = history.iter().filter_map(|(event, _)| match &event.entry {
-        Entry::Event(Event::Delegated { at, grant }) => Some((event, at, grant)),
+        Entry::Event(Event::Delegated { at, grant }) => Some((event, at, grant, None)),
+        Entry::Event(Event::DelegatedAuthorized { at, grant, tree }) => {
+            Some((event, at, grant, Some(tree)))
+        }
         _ => None,
     });
     if let Some(first) = delegated.next() {
         writeln!(out, "\nApprovals by delegates")?;
-        for (event, at, grant) in std::iter::once(first).chain(delegated) {
+        for (event, at, grant, tree) in std::iter::once(first).chain(delegated) {
             writeln!(
                 out,
                 "  {} `{}` for {}, on `{}`, in answer to: {}",
@@ -388,6 +391,9 @@ fn decisions(out: &mut dyn Write, history: &[Timed], run: &Run) -> io::Result<()
                 grant.target,
                 why(&at.status)
             )?;
+            if let Some(tree) = tree {
+                writeln!(out, "    advance authorization for tree {tree}")?;
+            }
         }
     }
     let mut first = true;

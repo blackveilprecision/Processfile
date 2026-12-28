@@ -687,6 +687,9 @@ impl World {
             }
             Event::NotRefreshed { .. } => {}
             Event::MergeChecked { found, .. } => self.unclear = *found == MergeFound::Unknown,
+            Event::Authorized(_) | Event::DelegatedAuthorized { .. } => {
+                unreachable!("no advance authorization")
+            }
             Event::Delegated { .. } => unreachable!("only stale approvals are sent"),
             Event::DelegatedFix { .. } => self.approved.clear(),
             Event::Decided { action, .. } => {

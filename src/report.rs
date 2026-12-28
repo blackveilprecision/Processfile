@@ -98,7 +98,12 @@ fn possible(run: &Run) -> Vec<&'static str> {
     possible
 }
 
-fn commands(run: &Run, busy: bool, grants: &[Grant]) -> Vec<String> {
+fn commands(
+    run: &Run,
+    busy: bool,
+    grants: &[Grant],
+    authorization: &AuthorizationStatus,
+) -> Vec<String> {
     let mut commands = Vec::new();
     let abandoned = match run.status() {
         Status::Running => !busy,
@@ -121,6 +126,15 @@ fn commands(run: &Run, busy: bool, grants: &[Grant]) -> Vec<String> {
         ));
     }
     let at = run.decision_point();
+    if let Some(id) = &authorization.offer
+        && let Some(entry) = run.authorization()
+    {
+        commands.push(format!(
+            "processfile decide {} approve --for {id} --as {}",
+            run.id(),
+            entry.delegate
+        ));
+    }
     for grant in grants {
         let (at, grant) = (at.clone(), grant.clone());
         let (id, name) = (at.id_for(&grant), grant.delegate.clone());
@@ -171,6 +185,13 @@ fn explain_approval((by, counts): (&ApprovedBy, Option<bool>)) -> String {
     let by = match by {
         ApprovedBy::ByPerson(true) => "by a person".into(),
         ApprovedBy::ByPerson(false) => "by policy, which needed nobody for it".into(),
+        ApprovedBy::ByAuthorizedDelegate {
+            grant,
+            authorization,
+        } => format!(
+            "by the delegate `{}` for {} with advance authorization for tree {}",
+            grant.delegate, grant.granted_by, authorization.tree
+        ),
         ApprovedBy::ByDelegate(grant) => {
             format!(
                 "by the delegate `{}` for {}",
@@ -284,7 +305,40 @@ fn explain(reason: &ApprovalReason) -> String {
     }
 }
 
+#[derive(Default)]
+struct AuthorizationStatus {
+    state: String,
+    offer: Option<String>,
+}
+
+fn authorization_status(store: &Store, run: &Run) -> AuthorizationStatus {
+    let mut result = AuthorizationStatus::default();
+    result.state = if run.authorization().is_none() {
+        return result;
+    } else if run.authorization_used() {
+        "used".into()
+    } else if matches!(run.status(), Status::Completed | Status::Stopped) {
+        "inactive (run finished, unused)".into()
+    } else if !run.awaits_trusted_approval() {
+        match store.authorization_grant(run) {
+            Ok(_) => "bound".into(),
+            Err(error) => error.to_string(),
+        }
+    } else {
+        match store.authorized_approval(run) {
+            Ok((id, _)) => {
+                result.offer = Some(id);
+                "in force".into()
+            }
+            Err(processfile::store::Error::Refused(_)) => "another reason requires a person".into(),
+            Err(error) => error.to_string(),
+        }
+    };
+    result
+}
+
 struct Facts {
+    authorization: AuthorizationStatus,
     target: String,
     history: Vec<Recorded>,
     busy: bool,
@@ -297,6 +351,7 @@ fn facts(store: &Store, home: &Path, run: &Run) -> Result<Facts, Failure> {
     let snapshot = store.snapshot(&run.process().snapshot)?;
     let target = snapshot.config().map_err(|problem| problem.to_string())?;
     Ok(Facts {
+        authorization: authorization_status(store, run),
         target: target.target,
         history: store.history(run.id())?,
         busy: executor::is_held(home, run.id()),
@@ -343,9 +398,13 @@ pub fn status_json(store: &Store, home: &Path, run: &Run) -> Result<Value, Failu
         "process_works_on_it": facts.busy,
         "decided_by_other_rules": other_rules,
         "decide_for": run.decision_point().id(),
-        "commands": if other_rules.is_none() { commands(run, facts.busy, grants) } else { Vec::new() },
+        "commands": if other_rules.is_none() { commands(run, facts.busy, grants,&facts.authorization) } else { Vec::new() },
         "counters": run.counters(),
     });
+    if let Some(entry) = run.authorization() {
+        status["authorization"] = json!(entry);
+        status["authorization"]["state"] = json!(facts.authorization.state);
+    }
     if let Some((by, counts)) = approval(run, other_rules) {
         status["approval"] = json!(by);
         status["approval"]["counts"] = json!(counts);
@@ -449,7 +508,14 @@ pub fn status(out: &mut dyn Write, store: &Store, home: &Path, run: &Run) -> Res
         writeln!(out, "  Delegates: none can approve, because of {problem}")?;
     }
     let grants = facts.grants.as_deref().unwrap_or_default();
-    let commands = commands(run, facts.busy, grants);
+    if let Some(entry) = run.authorization() {
+        writeln!(
+            out,
+            "  Advance authorization: {} for {} by {}, base {}, tree {}",
+            facts.authorization.state, entry.delegate, entry.granted_by, entry.base, entry.tree
+        )?;
+    }
+    let commands = commands(run, facts.busy, grants, &facts.authorization);
     if !commands.is_empty() {
         writeln!(out, "  Possible now:")?;
         for command in commands {
@@ -1188,6 +1254,14 @@ fn describe(entry: &Entry) -> String {
         }
         Entry::Event(Event::Resumed { .. }) => "resumed".into(),
         Entry::Event(Event::Decided { action, .. }) => format!("a person decided: {action:?}"),
+        Entry::Event(Event::Authorized(a)) => format!(
+            "{} authorized {} to approve tree {} on base {} in advance",
+            a.granted_by, a.delegate, a.tree, a.base
+        ),
+        Entry::Event(Event::DelegatedAuthorized { grant, tree, .. }) => format!(
+            "the delegate `{}` of {} approved the merge under advance authorization for tree {tree}",
+            grant.delegate, grant.granted_by
+        ),
         Entry::Event(Event::DelegatedFix { grant, message, .. }) => format!(
             "the delegate `{}` of {} asked for a correction: {message:?}",
             grant.delegate, grant.granted_by
