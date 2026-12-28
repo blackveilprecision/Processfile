@@ -19,12 +19,13 @@ use crate::fault;
 use crate::git::{self, Definition, Failure, Git, branch};
 use crate::merge;
 use crate::model::{CheckStatus, Digest, Process, Stage};
+use crate::preflight::{Admission, Demand, Refusal};
 use crate::runtime::{self, Failed};
 use crate::store::{self, Delivery, Entry, Store};
 use crate::supervisor::{self, Occupied, Outcome, Progress, Standing, write_whole};
 use crate::workspace::{self, Claim, Combined, Workspace, clone_directory};
 use serde::{Deserialize, Serialize};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, TryLockError};
 use std::path::{Path, PathBuf};
@@ -152,6 +153,37 @@ pub fn occupied(home: &Path, run: &Run) -> Option<Occupied> {
 /// How one attempt went.
 type Attempted = (End, Option<Output>);
 
+struct Probe<'a> {
+    name: String,
+    checks: Vec<&'a String>,
+    required: bool,
+    command: &'a str,
+    files: &'a BTreeSet<String>,
+    seconds: u32,
+}
+
+struct Flight<'a> {
+    admission: Admission<'a>,
+    gaps: BTreeSet<String>,
+    unready: BTreeMap<String, String>,
+    probes: Vec<Execution>,
+}
+
+// Launches are serial in this fixed order. Never prepare the workspace for a gap:
+// a later execution may still be using it.
+fn passed_over(directory: &Path, order: &[(String, Demand)]) -> Result<BTreeSet<String>, Failure> {
+    let mut gaps = BTreeSet::new();
+    let mut later = false;
+    for (name, _) in order.iter().rev() {
+        if directory.join(name).try_exists()? {
+            later = true
+        } else if later {
+            gaps.insert(name.clone());
+        }
+    }
+    Ok(gaps)
+}
+
 struct Executor<'a> {
     store: &'a mut Store,
     home: &'a Path,
@@ -169,6 +201,7 @@ struct Executor<'a> {
     recovered: RefCell<Vec<String>>,
     /// Since the last attempt that was recorded.
     timings: RefCell<Timings>,
+    refused: Cell<bool>,
 }
 
 /// Adds how long this takes.
@@ -225,6 +258,7 @@ pub fn work(
         sequence,
         recovered: RefCell::default(),
         timings: timings.into(),
+        refused: Cell::new(false),
     };
     match executor.drive(report) {
         Ok(()) => {}
@@ -527,6 +561,7 @@ impl Executor<'_> {
 
     /// Carries out an attempt whose start is recorded, and records its end.
     fn conclude(&mut self, work: &Work, report: &mut dyn FnMut(&str)) -> Result<(), Failure> {
+        self.refused.set(false);
         let (end, output) = self.attempt(work)?;
         let kind = failure(&end);
         let name = work.stage.name();
@@ -542,7 +577,10 @@ impl Executor<'_> {
         fault::point("attempt-recorded");
         // An answer can be complete in its form, and still leave open what it had to say.
         let rejected = self.run.failures().contains_key(&work.attempt);
-        if let Some(kind) = kind.or(rejected.then_some("unanswered")).filter(|_| new) {
+        if let Some(kind) = kind
+            .or(rejected.then_some("unanswered"))
+            .filter(|_| new && !self.refused.get())
+        {
             self.note(work, kind);
         }
         Ok(())
@@ -638,14 +676,181 @@ impl Executor<'_> {
         ))
     }
 
+    fn refusal(&self, reason: Refusal) -> End {
+        self.refused.set(true);
+        reason.end()
+    }
+
     fn carry_out(&self, work: &Work, directory: &Path) -> Result<Attempted, Failure> {
-        match work.stage {
-            Stage::Test => self.checks(work, RunOn::PostImplementation, directory),
-            Stage::PreMerge => self.checks(work, RunOn::PreMerge, directory),
-            Stage::Merge => self.merge(work, directory),
-            Stage::Verdict | Stage::Approve => Err("the engine decides this by itself".into()),
-            _ => self.agent(work, directory),
+        let trigger = match work.stage {
+            Stage::Test => Some(RunOn::PostImplementation),
+            Stage::PreMerge => Some(RunOn::PreMerge),
+            Stage::Merge => return self.merge(work, directory),
+            Stage::Verdict | Stage::Approve => {
+                return Err("the engine decides this by itself".into());
+            }
+            _ => None,
+        };
+        let mut required = Demand::default();
+        let mut groups = Vec::<Probe>::new();
+        let mut commands = Vec::new();
+        for (name, check) in &self.config.checks {
+            if !trigger.map_or(check.required, |t| check.run_on.contains(&t)) {
+                continue;
+            }
+            if trigger.is_some() {
+                commands.push((name.clone(), Demand::of(check)))
+            }
+            if check.required {
+                required = required.peak(Demand::of(check))
+            }
+            let Some(command) = check.requires.as_ref().and_then(|r| r.command.as_deref()) else {
+                continue;
+            };
+            if let Some(group) = groups.iter_mut().find(|g| {
+                g.command == command
+                    && g.files == &check.trusted_files
+                    && g.seconds == check.timeout.seconds
+            }) {
+                group.required |= check.required;
+                group.checks.push(name);
+            } else {
+                groups.push(Probe {
+                    name: format!("ready.{name}"),
+                    checks: vec![name],
+                    required: check.required,
+                    command,
+                    files: &check.trusted_files,
+                    seconds: check.timeout.seconds,
+                });
+            }
         }
+        groups.sort_by_key(|g| !g.required);
+        if trigger.is_none() {
+            commands.push((self.role(work.stage).0.into(), Demand::default()))
+        }
+        let order = groups
+            .iter()
+            .map(|g| (g.name.clone(), Demand::default()))
+            .chain(commands)
+            .collect::<Vec<_>>();
+        let mut flight = Flight {
+            admission: Admission::new(self.home, self.run.id(), work.attempt, required),
+            gaps: passed_over(directory, &order)?,
+            unready: BTreeMap::new(),
+            probes: Vec::new(),
+        };
+        for (name, demand) in &order {
+            let place = directory.join(name);
+            if supervisor::progress(&place) == Progress::Executing
+                || supervisor::occupied(&place).is_some()
+            {
+                flight.admission.restore(*demand)?;
+            }
+        }
+        let (end, mut output) =
+            if let Some(end) = self.preflight(work, directory, &groups, &mut flight)? {
+                self.refused.set(true);
+                (end, None)
+            } else if let Some(trigger) = trigger {
+                self.checks(work, trigger, directory, &mut flight)?
+            } else {
+                self.agent(work, directory, &mut flight.admission)?
+            };
+        flight.admission.release()?;
+        if !flight.probes.is_empty() {
+            let out = output.get_or_insert_with(|| self.output(work));
+            flight.probes.append(&mut out.executions);
+            out.executions = flight.probes;
+        }
+        Ok((end, output))
+    }
+
+    fn shell(&self, work: &Work, name: &str, command: &str, seconds: u32) -> supervisor::Request {
+        supervisor::Request {
+            name: name.into(),
+            shown: command.into(),
+            program: "sh".into(),
+            arguments: vec!["-c".into(), command.into()],
+            directory: self.workspace.check.clone(),
+            environment: self.environment(work),
+            seconds,
+            input: None,
+            output: None,
+            boundary: Vec::new(),
+            withheld: BTreeSet::new(),
+        }
+    }
+
+    fn preflight(
+        &self,
+        work: &Work,
+        directory: &Path,
+        groups: &[Probe],
+        flight: &mut Flight,
+    ) -> Result<Option<End>, Failure> {
+        let base = &self.run.process().base;
+        for group in groups {
+            let name = &group.name;
+            let setup = |why: String| {
+                Refusal::Setup(format!(
+                    "check `{}` is not ready: `{}` {why}",
+                    group.checks[0], group.command
+                ))
+            };
+            let prepare = || -> Result<(), Failure> {
+                self.show(base)?;
+                let tree = self.workspace.overlaid(base, group.files)?;
+                self.fill(&self.workspace.clone.tree(base)?, &tree)
+            };
+            let outcome = if flight.gaps.contains(name) {
+                Some(Outcome::NotStarted(
+                    "probe was not started before interruption".into(),
+                ))
+            } else {
+                let request = self.shell(work, name, group.command, group.seconds);
+                if directory.join(name).try_exists()? {
+                    self.execute(directory, request, None)?
+                } else {
+                    if self.standing()? == Standing::Cancelled {
+                        return Ok(Some(End::Interrupted));
+                    }
+                    if let Err(reason) = flight.admission.admit()? {
+                        return Ok(Some(reason.end()));
+                    }
+                    match prepare() {
+                        Ok(()) => self.execute(directory, request, None)?,
+                        Err(e) => Some(Outcome::NotStarted(e.to_string())),
+                    }
+                }
+            };
+            let reason = match outcome {
+                Some(Outcome::Forestalled) => Refusal::withdrawn(name),
+                Some(Outcome::NeverBegan) | None => return Ok(Some(End::Interrupted)),
+                Some(Outcome::NotStarted(why)) => setup(why),
+                Some(Outcome::Ran(execution)) => {
+                    let code = execution.code;
+                    let ending = execution.ending;
+                    flight.probes.push(execution);
+                    match (ending, code) {
+                        (Ending::Exited, Some(0)) => continue,
+                        (Ending::Cancelled | Ending::Unseen, _) => {
+                            return Ok(Some(End::Interrupted));
+                        }
+                        (Ending::Exited, Some(n)) => setup(format!("exited with code {n}")),
+                        (Ending::Exited, None) => setup("ended by a signal".into()),
+                        _ => setup("reached the time limit".into()),
+                    }
+                }
+            };
+            if group.required {
+                return Ok(Some(reason.end()));
+            }
+            for check in &group.checks {
+                flight.unready.insert((*check).clone(), reason.reason());
+            }
+        }
+        Ok(None)
     }
 
     /// Runs a command within its boundary, or waits for it if it was launched before. `None` means that it is not wanted any
@@ -660,6 +865,9 @@ impl Executor<'_> {
         if !place.exists() {
             if self.standing()? == Standing::Cancelled {
                 return Ok(None);
+            }
+            if fault::no_boundary(&request.name) {
+                return Ok(Some(Outcome::NotStarted("no boundary".into())));
             }
             let workspace = &request.directory;
             match boundary(&self.user, self.home, workspace, directory, agent) {
@@ -721,13 +929,21 @@ impl Executor<'_> {
         }
     }
 
-    fn agent(&self, work: &Work, directory: &Path) -> Result<Attempted, Failure> {
+    fn agent(
+        &self,
+        work: &Work,
+        directory: &Path,
+        admission: &mut Admission,
+    ) -> Result<Attempted, Failure> {
         let mut output = self.output(work);
         let commit = self.commit(work.stage);
         let (name, _) = self.role(work.stage);
         if !directory.join(name).exists() {
             if self.standing()? == Standing::Cancelled {
                 return Ok((End::Interrupted, None));
+            }
+            if let Err(reason) = admission.admit()? {
+                return Ok((self.refusal(reason), None));
             }
             let prepared = timed(&mut self.timings.borrow_mut().workspace, || {
                 self.prepare(work, commit, directory)
@@ -911,6 +1127,7 @@ impl Executor<'_> {
             withheld: BTreeSet::new(),
         };
         let execution = match self.execute(directory, request, Some(kind))? {
+            Some(Outcome::Forestalled) => return Ok(Err(self.refusal(Refusal::withdrawn(name)))),
             Some(Outcome::Ran(execution)) => execution,
             Some(Outcome::NotStarted(reason)) => return Ok(Err(End::FailedToStart(reason))),
             Some(Outcome::NeverBegan) | None => return Ok(Err(End::Interrupted)),
@@ -1119,6 +1336,7 @@ impl Executor<'_> {
     fn environment(&self, work: &Work) -> BTreeMap<String, String> {
         BTreeMap::from([
             (RUN.into(), self.run.id().into()),
+            ("PROCESSFILE_BASE".into(), self.run.process().base.clone()),
             (ATTEMPT.into(), work.attempt.to_string()),
         ])
     }
@@ -1135,7 +1353,13 @@ impl Executor<'_> {
         timed(timing, || self.workspace.fill(present, tree))
     }
 
-    fn checks(&self, work: &Work, trigger: RunOn, directory: &Path) -> Result<Attempted, Failure> {
+    fn checks(
+        &self,
+        work: &Work,
+        trigger: RunOn,
+        directory: &Path,
+        flight: &mut Flight,
+    ) -> Result<Attempted, Failure> {
         let commit = self.commit(work.stage);
         let checks = self.config.checks.iter();
         let checks: Vec<_> = checks
@@ -1145,6 +1369,9 @@ impl Executor<'_> {
         if !checks.iter().any(|(name, _)| launched(name)) {
             if self.standing()? == Standing::Cancelled {
                 return Ok((End::Interrupted, None));
+            }
+            if let Err(reason) = flight.admission.admit()? {
+                return Ok((self.refusal(reason), None));
             }
             if let Err(e) = self.show(commit) {
                 return Ok(not_started(e));
@@ -1157,6 +1384,7 @@ impl Executor<'_> {
         // Which tree is in the workspace, apart from what Git ignores.
         let original = self.workspace.clone.tree(commit)?;
         let mut present = original.clone();
+        let mut refused = None::<Refusal>;
         for (name, check) in checks {
             let place = directory.join(name);
             let record = place.join("judged.json");
@@ -1171,6 +1399,26 @@ impl Executor<'_> {
                 continue;
             }
             if !launched(name) {
+                let skip = if flight.gaps.contains(name) {
+                    Some("not run: the attempt had gone past it before it was interrupted".into())
+                } else if let Some(why) = flight.unready.get(name) {
+                    Some(why.clone())
+                } else if let Some(reason) = &refused {
+                    Some(reason.reason())
+                } else if check.required {
+                    refused = flight.admission.admit()?.err();
+                    refused.as_ref().map(Refusal::reason)
+                } else {
+                    flight
+                        .admission
+                        .extend(Demand::of(check))?
+                        .err()
+                        .map(|r| r.reason())
+                };
+                if let Some(why) = skip {
+                    results.insert(name.clone(), CheckStatus::NoResult(why));
+                    continue;
+                }
                 if let Some(suspect) = suspect.take().filter(|_| unusable.is_none()) {
                     present = original.clone();
                     if let Err(e) = self.show(commit) {
@@ -1195,21 +1443,18 @@ impl Executor<'_> {
                     Err(e) => return Ok((End::Incomplete(e), Some(output))),
                 }
             }
-            let request = supervisor::Request {
-                name: name.clone(),
-                shown: check.command.clone(),
-                program: "sh".into(),
-                arguments: vec!["-c".into(), check.command.clone()],
-                directory: self.workspace.check.clone(),
-                environment: self.environment(work),
-                seconds: check.timeout.seconds,
-                input: None,
-                output: None,
-                boundary: Vec::new(),
-                withheld: BTreeSet::new(),
-            };
+            let request = self.shell(work, name, &check.command, check.timeout.seconds);
             let judged = match self.execute(directory, request, None)? {
                 Some(Outcome::NeverBegan) | None => return Ok((End::Interrupted, Some(output))),
+                Some(Outcome::Forestalled) => {
+                    present = trusted?;
+                    let reason = Refusal::withdrawn(name);
+                    results.insert(name.clone(), CheckStatus::NoResult(reason.reason()));
+                    if check.required {
+                        refused = Some(reason)
+                    }
+                    continue;
+                }
                 Some(Outcome::NotStarted(reason)) => Judged {
                     status: CheckStatus::NoResult(reason),
                     execution: None,
@@ -1241,6 +1486,13 @@ impl Executor<'_> {
             // may leave something: ordinary build output, which Git ignores.
             suspect = (judged.status != CheckStatus::Passed).then_some(name);
             results.insert(name.clone(), judged.status);
+        }
+        if let Some(reason) = refused
+            && !results.iter().any(|(name, status)| {
+                self.config.checks[name].required && *status == CheckStatus::Failed
+            })
+        {
+            return Ok((self.refusal(reason), Some(output)));
         }
         output.result = Some(match trigger {
             RunOn::PostImplementation => StageResult::Test(results),
@@ -1377,6 +1629,7 @@ pub fn summary(end: &End) -> String {
         End::Interrupted => "interrupted".into(),
         End::FailedToStart(reason) => format!("not started: {reason}"),
         End::UsageLimited { .. } => "usage limit reached".into(),
+        End::NoCapacity(reason) => format!("no capacity: {reason}"),
         End::Blocked(reason) => format!("blocked: {reason}"),
     }
 }
@@ -1389,6 +1642,21 @@ pub fn failure(end: &End) -> Option<&'static str> {
         End::Interrupted => Some("interrupted"),
         End::FailedToStart(_) => Some("not_started"),
         End::UsageLimited { .. } => Some("usage_limited"),
+        End::NoCapacity(_) => Some("no_capacity"),
         End::Blocked(_) => Some("blocked"),
     }
+}
+
+#[test]
+fn only_gaps_before_a_later_launch_are_passed_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let order = ["ready.a", "ready.b", "a", "b", "c"].map(|n| (n.to_string(), Demand::default()));
+    assert!(passed_over(dir.path(), &order).unwrap().is_empty());
+    for name in ["ready.b", "b"] {
+        fs::create_dir(dir.path().join(name)).unwrap();
+    }
+    assert_eq!(
+        passed_over(dir.path(), &order).unwrap(),
+        BTreeSet::from(["ready.a".into(), "a".into()])
+    );
 }

@@ -217,6 +217,7 @@ fn reason(status: &Status) -> Option<String> {
     Some(
         match status {
             Status::Paused { reason, .. } => match reason {
+                PauseReason::Capacity(_) => "no_capacity",
                 PauseReason::Blocked(_) => "blocked",
                 PauseReason::UsageLimited { .. } => "usage_limited",
                 PauseReason::RetriesExhausted(_) => "retries_exhausted",
@@ -455,6 +456,7 @@ const RESULTS: &[&str] = &[
     "not_started",
     "usage_limited",
     "blocked",
+    "no_capacity",
 ];
 const REASONS: &[&str] = &[
     "blocked",
@@ -465,6 +467,7 @@ const REASONS: &[&str] = &[
     "plan_deadlock",
     "limit",
     "unknown_merge",
+    "no_capacity",
 ];
 const MISSING: &[&str] = &["under_way", "nothing_recorded", "record_unreadable"];
 const DISPOSITIONS: &[&str] = &[

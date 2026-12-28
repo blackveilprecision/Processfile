@@ -93,6 +93,7 @@ enum Within {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 enum Exit {
+    Forestalled,
     NeverBegan,
     NotStarted(String),
     Ended {
@@ -145,6 +146,7 @@ impl std::error::Error for Occupied {}
 /// What came of an execution.
 #[derive(Debug)]
 pub enum Outcome {
+    Forestalled,
     /// An engine or a supervisor was cut off before the command began. Now it never will.
     NeverBegan,
     /// The command cannot be started, for this reason.
@@ -245,6 +247,7 @@ pub fn run(
         })
     };
     Ok(match exit {
+        Exit::Forestalled => Outcome::Forestalled,
         Exit::NeverBegan => Outcome::NeverBegan,
         Exit::NotStarted(reason) => Outcome::NotStarted(reason),
         Exit::Ended {
@@ -308,6 +311,10 @@ fn settle(
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
+    if directory.join("forestalled").try_exists()? {
+        write_whole(&record, &Exit::Forestalled)?;
+        return Ok(Exit::Forestalled);
+    }
     // Nobody saw the end. A supervisor that has yet to begin finds that its place is taken.
     let exit = match File::create_new(directory.join("child")) {
         Ok(_) => Exit::NeverBegan,
@@ -330,9 +337,13 @@ fn settle(
 
 /// The supervising process itself.
 pub fn supervise(directory: &Path) -> Result<(), Failure> {
+    fault::pause(directory);
     let lock = File::create(directory.join("lock"))?;
     lock.lock()?;
     fault::point("supervisor-locked");
+    if directory.join("forestalled").try_exists()? {
+        return Err("reservation withdrawn".into());
+    }
     // Fails if another supervisor was here before, whatever became of it.
     let claim = File::create_new(directory.join("child"))?;
     fault::point("supervisor-claimed");
@@ -780,7 +791,7 @@ fn stop_survivors(directory: &Path, ignored: Option<u32>) -> Result<Option<Strin
         return Ok(None);
     }
     let now = boot();
-    if launched.boot.is_some() && now.is_some() && launched.boot != now {
+    if restarted(launched.boot.as_deref(), now.as_deref()) {
         let done = format!("left process group {group} alone, because the computer was restarted");
         return Ok(Some(done));
     }
@@ -805,6 +816,31 @@ fn stop_survivors(directory: &Path, ignored: Option<u32>) -> Result<Option<Strin
     Ok(Some(format!(
         "waited for the last process of group {group}"
     )))
+}
+
+fn restarted(recorded: Option<&str>, now: Option<&str>) -> bool {
+    matches!((recorded,now),(Some(a),Some(b)) if a!=b)
+}
+
+/// True only when no command runs or can still start. The caller holds the run.
+pub(crate) fn forestall(directory: &Path) -> Result<bool, Failure> {
+    let lock = File::create(directory.join("lock"))?;
+    if lock.try_lock().is_err() {
+        return Ok(false);
+    }
+    let marker = directory.join("forestalled");
+    if marker.try_exists()? || directory.join("exit.json").try_exists()? {
+        return Ok(true);
+    }
+    if !directory.join("child").try_exists()? {
+        // A late supervisor must see the withdrawal before it can claim the command.
+        write_whole(&marker, &true)?;
+        return Ok(true);
+    }
+    let Some(child) = launched(directory)? else {
+        return Ok(true);
+    };
+    Ok(!signal(child.group, "0")? || restarted(child.boot.as_deref(), boot().as_deref()))
 }
 
 fn launched(directory: &Path) -> Result<Option<Launched>, Failure> {
@@ -1001,5 +1037,64 @@ mod tests {
                 assert_eq!(fs::read_to_string(file.path()).unwrap(), kept);
             }
         }
+    }
+
+    #[test]
+    fn forestalled_launch_cannot_start_or_cost_a_retry() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let request = request(dir);
+        write_whole(&dir.join("request.json"), &request).unwrap();
+        let lock = File::create(dir.join("lock")).unwrap();
+        lock.lock().unwrap();
+        assert!(!forestall(dir).unwrap());
+        assert!(!dir.join("forestalled").exists());
+        drop(lock);
+        assert!(forestall(dir).unwrap());
+        assert!(supervise(dir).is_err());
+        for _ in 0..2 {
+            assert!(matches!(
+                run(dir, &request, &wanted, None, &mut Vec::new()).unwrap(),
+                Outcome::Forestalled
+            ));
+        }
+        assert!(!dir.join("child").exists());
+        assert!(!dir.join("ran").exists());
+    }
+
+    #[test]
+    fn forestall_leaves_live_groups_alone() {
+        for (a, b) in [
+            (None, None),
+            (Some("a"), None),
+            (None, Some("b")),
+            (Some("a"), Some("a")),
+        ] {
+            assert!(!restarted(a, b));
+        }
+        assert!(restarted(Some("a"), Some("b")));
+        let temp = tempfile::tempdir().unwrap();
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        for (boot, dead) in [
+            (None, false),
+            (boot(), false),
+            (Some("earlier".into()), true),
+        ] {
+            let record = Launched {
+                supervisor: 0,
+                group: child.id(),
+                started: None,
+                boot,
+            };
+            write_whole(&temp.path().join("child"), &record).unwrap();
+            assert_eq!(forestall(temp.path()).unwrap(), dead);
+            assert!(child.try_wait().unwrap().is_none());
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
     }
 }

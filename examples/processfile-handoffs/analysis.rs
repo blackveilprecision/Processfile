@@ -440,6 +440,7 @@ impl Attempts {
                             | "incomplete"
                             | "usage_limited"
                             | "blocked"
+                            | "no_capacity"
                             | "refused"
                     )
                 {

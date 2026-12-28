@@ -14,6 +14,7 @@ pub const SETTINGS: &str = "settings.yaml";
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
+    pub capacity: crate::config::Resources,
     /// More places that agents and checks can write (§6).
     pub writable: Vec<String>,
     /// Who may act in the user's place (§10).

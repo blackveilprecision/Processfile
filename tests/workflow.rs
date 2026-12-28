@@ -1789,3 +1789,26 @@ fn delegated_corrections_require_permission_a_message_and_an_approval_wait() {
         &Status::AwaitingHuman(Wait::Limit(Limit::StageAttempts))
     );
 }
+
+#[test]
+fn capacity_waits_consume_no_limits() {
+    let mut definition = process("base");
+    definition.limits.retries = 0;
+    let mut sim = Sim::with(definition);
+    for _ in 0..10 {
+        sim.then(Implement, End::NoCapacity("disk".into()));
+    }
+    for _ in 0..10 {
+        sim.drive();
+        assert_eq!(
+            sim.run.status(),
+            &Status::Paused {
+                stage: Implement,
+                reason: PauseReason::Capacity("disk".into())
+            }
+        );
+        sim.resume().unwrap();
+    }
+    assert_eq!(sim.drive(), [Implement, Test, Review, PreMerge, Merge]);
+    assert_eq!(sim.run.status(), &Status::Completed);
+}

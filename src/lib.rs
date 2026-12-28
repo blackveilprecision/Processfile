@@ -23,6 +23,7 @@ pub mod git;
 pub mod merge;
 pub mod model;
 pub mod policy;
+mod preflight;
 pub mod provenance;
 pub mod resolution;
 pub mod runtime;

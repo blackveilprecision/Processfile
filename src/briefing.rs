@@ -191,7 +191,11 @@ impl Briefing<'_> {
                 "results": found,
             }));
             let executions = outputs.get(&attempt).map_or(&[][..], |o| &o.executions);
-            let failed = |e: &&Execution| found.get(&e.name) != Some(&CheckStatus::Passed);
+            let failed = |e: &&Execution| {
+                found
+                    .get(&e.name)
+                    .is_some_and(|status| *status != CheckStatus::Passed)
+            };
             for execution in executions.iter().filter(failed) {
                 for (kind, log) in [("stdout", &execution.stdout), ("stderr", &execution.stderr)] {
                     let name = format!("log-{attempt}-{}.{kind}", execution.name);
