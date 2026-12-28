@@ -33,11 +33,11 @@ One Rust executable, no daemon. `engine` and `policy` make every decision, witho
 
 `Processfile.yaml` sets format `version`, `target` branch, named `runtimes` (`type: codex` or `claude-code`, optionally `model`), `runtime` and `prompt` of all `roles` (`planner`, `plan_checker`, `implementer`, `reviewer`, `challenger`, `arbiter`), and `checks`, each with `command`, `run_on` (§9) and `required` status. Optional are `research`, `tests`, `review`, `approval`, `limits` (§4) and every `timeout` ([example](../examples/rust-project/Processfile.yaml)).
 
-**Machine settings** (`settings.yaml` beside engine state) are operator-controlled, outside the repository. `writable` adds writable locations (§6). Only here may operators grant delegation (`delegates`) and select one independent delegate (§10). Independent local opt-ins enable 2.3 dispatch, recovery (§12), overlap (§9) and focused rechecks (§7, recorded per run).
+**Machine settings** (`settings.yaml` beside engine state) are operator-controlled, outside the repository. `writable` adds writable locations (§6). Only here may operators grant delegation (`delegates`) and select one independent delegate (§10). Independent local opt-ins enable 2.3 dispatch, recovery (§12), overlap (§9) and focused rechecks (§7, recorded per run; disabling affects later runs).
 
 Unknown or repeated settings are errors. Without `allow_no_required_checks`, at least one check must be required. Limits go to 100 (`stage_attempts` 1000), timeouts to 24h (default 30m). `blocking_severity` defaults to `high`, `feedback` (items retained per attempt) to 3.
 
-**Trusted resolution.** `Processfile.yaml` and every file it names come from the base commit, never a checkout, into an immutable snapshot. A person chooses the target by checkout or `--target`; its definition must name it too, validly for Git. A check may list `trusted_files`, such as its script, which replace the candidate's copies while it runs.
+**Trusted resolution.** `Processfile.yaml` and every file it names come from the base commit, never a checkout, into an immutable snapshot. A person chooses the target by checkout or `--target`; its definition must name it too, validly for Git. A check's optional `trusted_files`, such as its script, replace the candidate's copies while it runs.
 
 ## 4. States and outcomes
 
@@ -83,11 +83,11 @@ After a run, what only `work` has (uncommitted files, staged content, stashes, c
 
 **Test inventory.** The engine lists additions, modifications, deletions and renames matching `tests.paths` or `tests.content` before or after the change. Reviewers must assess each as sound, replaced by a named passing check, or lost validation (blocking *validation finding*).
 
-**Scope.** Initial, new-plan, new-base and person-requested reviews cover everything. Others cover changes since last review, affected behavior and dependencies, retaining unchanged items' assessments. Every review must answer, with evidence, each blocking finding that is open or was settled without a fix, even after a replan.
+**Scope.** Initial, new-plan, new-base and person-requested reviews cover everything. Others cover changes since last review, affected behavior and dependencies, retaining unchanged items' assessments. Every review must answer, with evidence, each blocking finding open or settled without a fix, even after a replan.
 
 **Identity.** Reviewers classify findings as new, continued or caused by an earlier fix. The engine checks feasibility alone, never meanings.
 
-With focused rechecks, findings carry follow-up timing and action. Repeating one settled without a fix, or escalating a minor one to blocking, requires an answer combining value assessment and previously uncited followable evidence. Otherwise repetitions are **held** separately, preserving disposition and severity until supported confirmation, fix or definitive settlement. Validation claims and findings losing supporting checks bypass holds.
+Focused rechecks require findings' follow-up timing and action. Repeating one settled without a fix, or escalating a minor one to blocking, counts only with value assessment and never-cited evidence, judging each review's answers together. Otherwise repetitions are **held** apart, keeping disposition and severity, needing a person until challenge, accepted fix or supported confirmation. Validation claims and lost relied-on checks are never held.
 
 Unless held, continued findings retain number, descriptions and at least severity. Closed ones reopen, recording candidate, reason and previous standing.
 
@@ -162,7 +162,7 @@ At recording, verify reasons, permissions and identifier (§4, including grant a
 
 **Conflicts** go to the implementer, as marked merged files in `work`, once the plan is accepted on the new base. A resolved candidate's parents are previous candidate and new base. It may discard either side's changes. Reviewers see both commits, Git's automatic merges and where line counts show either side's changes partly or wholly missing. Loss alone neither blocks nor requires intervention. Assess lost validation. Conflict markers left there make it incomplete, except examples a file already contained, even under an earlier name, and no more often.
 
-**An unusable target** pauses the run unchanged, consuming no limit, until `resume` finds it usable. Unusable means gone, rewritten, containing the whole change, moving during three consecutive preparations, using unsupported features (§12), or having a definition that is invalid or names another target or unavailable runtime.
+**An unusable target** pauses the run unchanged, consuming no limit, until `resume` finds it usable. Unusable means gone, rewritten, containing the whole change, moving during three consecutive preparations, using unsupported features (§12), or an invalid definition or one naming another target or unavailable runtime.
 
 The **merge**:
 

@@ -786,8 +786,8 @@ fn show_follow_up(out: &mut dyn Write, tracked: &TrackedFinding) -> io::Result<(
         writeln!(out, "      Follow up ({}) {}", f.when, f.action)?;
     }
     for held in &tracked.held {
-        if held.resolved {
-            writeln!(out, "      Held on {} (resolved)", held.commit)?;
+        if let Some(resolved) = &held.resolved_in {
+            writeln!(out, "      Held on {}, resolved in {resolved}", held.commit)?;
         } else {
             writeln!(out, "      Held for personal approval on {}", held.commit)?;
         }
@@ -1134,6 +1134,10 @@ fn explain_result(result: &StageResult) -> Vec<String> {
                 let (what, evidence) = match recheck {
                     Recheck::Fixed { evidence } => ("is fixed", evidence),
                     Recheck::Holds { evidence } => ("stays as it is", evidence),
+                    Recheck::Reopened {
+                        evidence,
+                        value: None,
+                    } => ("is open again", evidence),
                     Recheck::Reopened { evidence, value } => {
                         return format!(
                             "reviewer asked to reopen finding {}, value: {}{}",

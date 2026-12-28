@@ -1042,10 +1042,10 @@ const FOCUSED_DUTIES: [&str; 7] = [
     "Report everything",
     "`follow_up`",
     "`value`",
-    "what acting now gains",
-    "Report repeats even without new evidence",
-    "Lost or weakened validation needs neither",
-    "Unresolved held repetitions require personal approval",
+    "what acting on it gains",
+    "A repetition that does not start one goes to a person",
+    "Lost or weakened validation always counts",
+    "withdraws that disagreement",
 ];
 
 /// Every agent answers what it was told to answer, and nothing else. The engine accepts that, and refuses it if anything

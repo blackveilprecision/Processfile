@@ -383,12 +383,14 @@ impl Briefing<'_> {
             Stage::Review => {
                 "Examine the change against the task, the plan and the code around it. Raise what is wrong as findings, each \
                  with what goes wrong because of it, and evidence. Assess the listed files, which contain tests or decide \
-                 what is tested. Report everything you find with the severity and kind you believe. Give `follow_up` \
-                 for each raised finding, saying when and how to address it if it does not block. When continuing a finding or \
-                 answering `Reopened`, say in `value` what is new and what acting now gains, and cite what shows it. \
-                 Report repeats even without new evidence. Lost or weakened validation needs neither new evidence nor a \
-                 value assessment. Do not also confirm closure of a finding you raise. Processfile decides whether to \
-                 start another round. Unresolved held repetitions require personal approval. \
+                 what is tested. Report everything you find, with the severity and kind that you believe. Give every \
+                 finding a `follow_up`: when and how to resolve it if it does not block. When you continue a finding or \
+                 answer `Reopened`, say in `value` what is new and what acting on it gains, and cite what shows the new \
+                 part. Processfile decides whether that starts another round. A repetition that does not start one goes to \
+                 a person, so nothing that you report is lost. Lost or weakened validation always counts. Do not also \
+                 confirm closure of a finding you raise. For a settled finding with an unresolved hold, a supported \
+                 `Holds`, or a supported `Fixed` on a changed candidate, withdraws that disagreement: raise it again with \
+                 what is new if you still hold it. \
                  An empty list of findings is a good answer if nothing is wrong."
             }
             Stage::Challenge => {
