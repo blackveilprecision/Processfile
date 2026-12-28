@@ -33,7 +33,7 @@ One Rust executable, no daemon. `engine` and `policy` make every decision, witho
 
 `Processfile.yaml` sets format `version`, the `target` branch, named `runtimes` (`type: codex` or `claude-code`, optionally its `model`), the `runtime` and `prompt` of all `roles` (`planner`, `plan_checker`, `implementer`, `reviewer`, `challenger`, `arbiter`), and the `checks`, each with its `command`, `run_on` (§9) and whether it is `required`. Optional are `research`, `tests`, `review`, `approval`, `limits` (§4) and every `timeout` ([example](../examples/rust-project/Processfile.yaml)).
 
-**Machine settings** (`settings.yaml` beside engine state) are operator-controlled, outside the repository. `writable` adds writable locations (§6). Only these settings grant delegation (`delegates`) and select the external reviewer (§10). Dispatch and overlap (§9) are separate local 2.3 opt-ins here, manual and serial by default.
+**Machine settings** (`settings.yaml` beside engine state) are operator-controlled, outside the repository. `writable` adds writable locations (§6). Only here may the operator grant delegation (`delegates`) and select an independent delegate (§10). Dispatch and overlap (§9) are separate local 2.3 opt-ins here, manual and serial by default.
 
 Unknown or repeated settings are errors. Without `allow_no_required_checks`, at least one check must be required. Limits go to 100 (`stage_attempts` 1000), timeouts to 24h (default 30m). `blocking_severity` is `high` by default, and `feedback`, the feedback items kept per attempt, 3.
 
@@ -136,7 +136,7 @@ Otherwise approval requires a person or their **delegate**. A person grants auth
 
 Delegates act only while a reviewed candidate awaits approval and every reason is a path outside both lists, a real runtime or allowed by their grant. Allowed reasons add no permission to `may` and make nothing automatic. Other reasons, waits and pauses require a person. Delegated `fix` requires a nonblank message and requests implementation again, like a person's (§4). It approves nothing and raises no limit.
 
-**Dispatch (2.3).** After all checks the engine may launch an independent delegate only at a current approval wait covered by an exact existing grant. This external delegate remains outside the run and stage boundary (§6), under §5 supervision, without expanded access or run lock. Dispatch confers neither authority nor approval.
+**Dispatch (2.3).** After all checks the engine may launch only the selected delegate, whose exact existing grant must cover the current approval wait. They remain outside the run and stage boundary (§6), under §5 supervision, without expanded access or run lock. Dispatch confers neither authority nor approval.
 
 Persist dispatch identity and ownership before launch, preserving the decision identifier. Reconcile on restart. Dispatch at most once per approval wait across all grants. Before dispatch, confirm termination of any earlier delegate for this run. Uncertainty requires manual decision.
 
