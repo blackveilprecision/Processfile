@@ -39,7 +39,7 @@ Unknown or repeated settings are errors. Without `allow_no_required_checks`, at 
 
 ## 4. States and outcomes
 
-A run is **`running`** while a process holds it and works, or reserved before its first attempt (§10). A technical interruption, recorded with reason and known reset time, makes it **`paused`** until `resume`. A required authorization makes it **`awaiting_human`** until `decide`; the valid actions are listed. **`completed`** (merged) and **`stopped`** (cancelled, with reason) are final. Paused and waiting runs hold no process or lock. **Disagreement alone never waits for a person** (§8).
+A run is **`running`** while a process holds it and works, or reserved with `run --reserve` before its first attempt (§10). A technical interruption, recorded with reason and known reset time, makes it **`paused`** until `resume`. A required authorization makes it **`awaiting_human`** until `decide`; the valid actions are listed. **`completed`** (merged) and **`stopped`** (cancelled, with reason) are final. Paused and waiting runs hold no process or lock. **Disagreement alone never waits for a person** (§8).
 
 | Result | Effect |
 |---|---|
@@ -124,15 +124,15 @@ Approval is automatic only if **every** changed path matches `automatic_paths` a
 - no required check, or a provisional plan decision whose consequences outlast reverting the code;
 - an *authorization flag* from any agent, even in a failed attempt, for security, data loss or compatibility.
 
-Otherwise a person approves, or a **delegate** acting for them, such as an agent outside the run. In machine settings, a person names the `delegate`, themselves (`granted_by`), `repository` (main checkout or Git common directory) and `target`. Optional `may` lists `approve` (the default), `fix` (correction) or both. Optional `allow_reasons` lists `broken_compatibility` (flag), `lasting_consequences` (plan decision) or both. Omission adds none. Empty or unknown values and repeated reasons are errors. Nobody grants to themselves; repositories, stages and delegates grant nothing.
+Otherwise approval requires a person or their **delegate**. In machine settings a person names themselves (`granted_by`), `delegate`, `repository` (main checkout or Git common directory) and `target`. Optional `may` lists `approve` (default), `fix` (correction) or both. Optional `allow_reasons` lists `broken_compatibility` (flag), `lasting_consequences` (plan decision) or both, defaulting to neither. Empty or unknown values and repeated reasons are errors. No self-grants. Repositories, stages and delegates grant nothing.
 
-Delegates act only while a reviewed candidate awaits approval and every reason is a path outside both lists, a real runtime or allowed by their grant. Other reasons, waits and pauses require a person. Allowed reasons extend neither `may` nor automation. Delegated `fix` needs a nonblank message, acts like a person's (§4), approves nothing and raises no limit.
+Delegates act only while a reviewed candidate awaits approval. Every reason must be an unclassified path (outside both lists), real runtime or grant opt-in. Other reasons, waits and pauses require a person. Opt-ins extend neither `may` nor automation. Delegated `fix` needs a nonblank message, acts like a person's (§4), approves nothing and raises no limit.
 
-**Advance authorization** is the sole trusted-file exception. Before the first attempt of a `run --reserve` run, `authorize` binds it to one unique settings `authorizations` entry: run, repository, target, base, delegate, `granted_by`, complete expected Git tree. That delegate may cover that reason in one approval, without `allow_reasons`, while the live target is at the base and the candidate's complete, well-formed tree matches.
+With **advance authorization**, the named delegate may cover trusted-file reasons instead of `allow_reasons` for one `approve` under the current grant. Before any attempt, `authorize` binds a reserved run to one unique settings `authorizations` entry specifying run, repository, target, base, delegate, `granted_by` and complete expected Git tree. The live target must equal the run's authorized base and the candidate's complete, well-formed tree must match.
 
 Delegates first assess scope and evidence independently. Spending, scope or architecture changes, irreversible operations (including live migration) and material disagreements remain the owner's decisions, which the engine cannot judge.
 
-The identifier (§4) includes grant and any authorization. At recording the engine refuses changed, withdrawn, ambiguous or insufficient settings authority. Later withdrawal leaves decisions intact. Records keep the authority and distinguish delegated, personal and automatic decisions, and corrections from approvals. Older programs refuse unknown grant fields, authorization settings and authorized runs. Under Trusted Local, names are declarations: the engine cannot verify who commands or grants.
+The identifier (§4) includes grant and any authorization. At recording the engine refuses changed, withdrawn, ambiguous or insufficient settings authority. Later withdrawal leaves decisions intact. Records keep the authority and distinguish delegated, personal and automatic decisions, and corrections from approvals. Older programs refuse unknown grant fields, authorization settings and authorized runs. Under Trusted Local, names are declarations. The engine cannot verify who commands or grants.
 
 ## 11. Base movement and merge
 

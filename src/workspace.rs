@@ -1118,10 +1118,37 @@ pub(crate) fn checked(
             return Err("invalid object ID".into());
         }
     }
-    let dir = tempfile::tempdir()?;
+    let dir = tempfile::tempdir()
+        .map_err(|error| format!("cannot create temporary directory: {}", error.kind()))?;
     let git = Git::at(from).engine(dir.path());
-    create(&git, dir.path(), format, true)?;
-    git.fetch_checked(from, &objects)?;
+    create(&git, dir.path(), format, true).map_err(
+        |_| "cannot initialize temporary Git repository, check permissions and disk space",
+    )?;
+    git.fetch_checked(from, &objects).map_err(|error| {
+        // Pack processes can report errors in different orders. Use the C-locale
+        // diagnostics only to explain a refusal, never to decide acceptance.
+        let message = error.to_string();
+        if message.contains("No space left on device") || message.contains("Permission denied") {
+            "cannot fetch Git objects, check permissions and disk space"
+        } else if [
+            "not our ref",
+            "unable to read ",
+            "bad tree object",
+            "bad object",
+            "fsck error",
+            "error in tree",
+            "is corrupt",
+            "missing blob",
+            "missing tree",
+        ]
+        .iter()
+        .any(|reason| message.contains(reason))
+        {
+            "invalid or missing Git objects, check the source repository with git fsck"
+        } else {
+            "cannot fetch Git objects for verification, check repository access and disk space"
+        }
+    })?;
     if git.run(&["cat-file", "-t", commit])? != "commit" {
         return Err("expected a commit".into());
     }

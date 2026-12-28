@@ -313,6 +313,8 @@ fn authorization_status(store: &Store, run: &Run) -> AuthorizationStatus {
         return result;
     } else if run.authorization_used() {
         "used".into()
+    } else if matches!(run.status(), Status::Completed | Status::Stopped) {
+        "inactive (run finished, unused)".into()
     } else if !run.awaits_trusted_approval() {
         match store.authorization_grant(run) {
             Ok(_) => "bound".into(),

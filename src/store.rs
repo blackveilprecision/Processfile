@@ -555,10 +555,8 @@ impl Store {
     /// Return the candidate checked, so the transaction can reject a concurrent replacement.
     fn verify_objects(&self, run: &Run, event: &Event) -> Result<Option<String>, Error> {
         let repository = repository_for(&self.db, run)?;
-        // Git's concurrent pack processes can report the same failure in different orders.
-        // Keep the status and inspection record stable across identical reads.
-        let invalid =
-            |_: git::Failure| Error::NotAuthorized("invalid or missing Git objects".into());
+        let verification =
+            |error: git::Failure| Error::NotAuthorized(format!("Git verification failed: {error}"));
         match event {
             Event::Authorized(entry) => {
                 if entry.base != run.process().base {
@@ -566,9 +564,11 @@ impl Store {
                 }
                 let (_dir, git) =
                     workspace::checked(Path::new(&repository), &entry.base, Some(&entry.tree))
-                        .map_err(invalid)?;
+                        .map_err(verification)?;
                 let snapshot = self.snapshot(&run.process().snapshot)?;
-                let changes = git.changes(&entry.base, &entry.tree).map_err(invalid)?;
+                let changes = git
+                    .changes(&entry.base, &entry.tree)
+                    .map_err(verification)?;
                 if !changes
                     .iter()
                     .any(|c| snapshot.files().contains_key(&c.path))
@@ -581,8 +581,8 @@ impl Store {
                 let entry = bound(run)?;
                 let commit = &run.candidate().ok_or(Refused::NotApplicable)?.commit;
                 let clone = workspace::clone_directory(&self.directory, &repository);
-                let (_dir, git) = workspace::checked(&clone, commit, None).map_err(invalid)?;
-                if *tree != entry.tree || git.tree(commit).map_err(invalid)? != entry.tree {
+                let (_dir, git) = workspace::checked(&clone, commit, None).map_err(verification)?;
+                if *tree != entry.tree || git.tree(commit).map_err(verification)? != entry.tree {
                     return Err(Error::NotAuthorized("candidate tree differs".into()));
                 }
                 Ok(Some(commit.clone()))

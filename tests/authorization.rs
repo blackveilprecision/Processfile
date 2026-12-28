@@ -126,6 +126,7 @@ fn only_the_model_changes() {
     assert_eq!(result.code, 0, "{}", result.text);
     assert_eq!(p.git(&["rev-parse", "main^{tree}"]), c.tree);
     c.set("");
+    assert_eq!(p.status(&c.run)["authorization"]["state"], "used");
     for name in ["status", "inspect", "report"] {
         let text = c.command(name, 0);
         assert!(
@@ -537,7 +538,10 @@ fn incomplete_candidate_objects_refuse_even_the_expected_tree() {
         assert!(object.is_file(), "{object:?}");
         fs::remove_file(object).unwrap();
         assert!(c.offer().is_none());
-        assert!(c.refused(&c.approve(&delivery.id)).contains("Git objects"));
+        assert!(
+            c.refused(&c.approve(&delivery.id))
+                .contains("invalid or missing Git objects")
+        );
         assert!(Store::open(&p.home()).unwrap().apply(&delivery).is_err());
     }
 }
@@ -573,8 +577,60 @@ fn incomplete_and_malformed_expected_trees_are_refused_at_binding() {
     contents.extend(vec![1; c.tree.len() / 2]);
     fs::write(p.path("../raw"), contents).unwrap();
     let malformed = p.git(&["hash-object", "--literally", "-t", "tree", "-w", "../raw"]);
-    for id in [incomplete, malformed] {
+    // A complete tree can still fail Git's strict validation.
+    let blob = p.git(&["rev-parse", "main:Processfile.yaml"]);
+    let invalid_name = tree(format!("100644 blob {blob}\t.git\n"));
+    for id in [incomplete, malformed, invalid_name] {
         c.set(&c.settings.replace(&c.tree, &id));
-        assert!(c.refused(&["authorize", &c.run]).contains("Git objects"));
+        assert!(
+            c.refused(&["authorize", &c.run])
+                .contains("invalid or missing Git objects")
+        );
     }
+
+    let submodule = tree(format!("160000 commit {}\tmodule\n", c.base));
+    c.set(&c.settings.replace(&c.tree, &submodule));
+    assert!(
+        c.refused(&["authorize", &c.run])
+            .contains("submodules are not supported: module")
+    );
+}
+
+#[test]
+fn unused_authorization_is_inactive_after_personal_approval_or_cancellation() {
+    for (action, code) in [("approve", 0), ("cancel", 12)] {
+        let c = reserved();
+        c.wait();
+        c.project.decide(&c.run, action, code);
+        let state = "inactive (run finished, unused)";
+        assert_eq!(c.project.status(&c.run)["authorization"]["state"], state);
+        assert!(c.command("status", 0).contains(state));
+        assert!(c.offer().is_none());
+    }
+}
+
+#[test]
+fn verification_needs_temporary_storage_at_binding_and_approval() {
+    let c = reserved();
+    let p = &c.project;
+    let missing = p.path("missing");
+    let env = [("TMPDIR", missing.to_str().unwrap())];
+    let failure = "Git verification failed: cannot create temporary directory";
+    let result = p.cli_with(&["authorize", &c.run], &env);
+    assert_eq!(result.code, 2);
+    assert!(result.text.contains(failure), "{}", result.text);
+    assert!(p.status(&c.run)["authorization"].is_null());
+    c.wait();
+    let id = c.offer().unwrap();
+    let status = p.cli_with(&["status", &c.run], &env);
+    assert_eq!(status.code, 0);
+    assert!(status.text.contains(failure), "{}", status.text);
+    assert!(!status.text.contains("--as reviewer"));
+    let before = p.inspect(&c.run);
+    let result = p.cli_with(&c.approve(&id), &env);
+    assert_eq!(result.code, 2);
+    assert!(result.text.contains(failure), "{}", result.text);
+    assert_eq!(p.inspect(&c.run), before);
+    assert_eq!(p.main(), c.base);
+    assert_eq!(c.offer(), Some(id));
 }
