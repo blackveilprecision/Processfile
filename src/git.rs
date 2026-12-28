@@ -474,20 +474,52 @@ impl Git {
     }
 
     pub fn fetch_all(&self, from: &Path, commits: &[(&str, &str)]) -> Result<(), Failure> {
-        let mut arguments: Vec<&OsStr> = [
-            "fetch",
-            "--quiet",
-            "--no-tags",
-            "--no-prune",
-            "--no-recurse-submodules",
-            "--no-write-fetch-head",
-            // The user can have allowed Git to use a repository of somebody else, which the engine does not read. Whoever
-            // names it here has used it already.
-            "--upload-pack=git -c safe.directory=* upload-pack",
-            "--end-of-options",
-        ]
-        .map(OsStr::new)
-        .into();
+        self.fetch_objects(from, commits, false)
+    }
+
+    /// Force index-pack to validate the entire transfer even for a tiny pack.
+    pub fn fetch_checked(&self, from: &Path, objects: &[(&str, &str)]) -> Result<(), Failure> {
+        self.fetch_objects(from, objects, true)
+    }
+
+    fn fetch_objects(
+        &self,
+        from: &Path,
+        commits: &[(&str, &str)],
+        checked: bool,
+    ) -> Result<(), Failure> {
+        let mut arguments: Vec<&OsStr> = Vec::new();
+        if checked {
+            arguments.extend(
+                [
+                    "-c",
+                    "fetch.fsckObjects=true",
+                    "-c",
+                    "fetch.fsck.badFilemode=error",
+                    "-c",
+                    "fetch.unpackLimit=1",
+                ]
+                .map(OsStr::new),
+            );
+        }
+        arguments.push(OsStr::new("fetch"));
+        if checked {
+            arguments.push(OsStr::new("--depth=1"));
+        }
+        arguments.extend(
+            [
+                "--quiet",
+                "--no-tags",
+                "--no-prune",
+                "--no-recurse-submodules",
+                "--no-write-fetch-head",
+                // The user can have allowed Git to use a repository of somebody else, which the engine does not read. Whoever
+                // names it here has used it already.
+                "--upload-pack=git -c safe.directory=* upload-pack",
+                "--end-of-options",
+            ]
+            .map(OsStr::new),
+        );
         arguments.push(from.as_os_str());
         let commits = commits.iter();
         let refspecs = commits.map(|(commit, reference)| format!("+{commit}:{reference}"));

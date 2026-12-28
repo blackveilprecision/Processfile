@@ -380,7 +380,7 @@ fn record(store: &Store, id: &str) -> Result<Record, Failure> {
         by: match by {
             ApprovedBy::ByPerson(true) => "person",
             ApprovedBy::ByPerson(false) => "policy",
-            ApprovedBy::ByDelegate(_) => "delegate",
+            ApprovedBy::ByDelegate(_) | ApprovedBy::ByAuthorizedDelegate { .. } => "delegate",
         }
         .into(),
         counts,
