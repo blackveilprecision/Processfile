@@ -46,7 +46,7 @@ We accept occasional rework in exchange for progress, but never failed validatio
 
 ## Relationship to Work Distributor
 
-[Work Distributor](https://github.com/blackveilprecision/work-distributor) (WD) queues agent sessions and commands, runs them on several machines and reports back. It leaves planning, review, retries and merging to its caller. Processfile is that caller: it decides what should run next and whether the result is good enough. It may eventually replace WD, which stays in service until Processfile matches the functionality we depend on. The [assessment](work-distributor-assessment.md) records what we keep and why.
+[Work Distributor](https://github.com/blackveilprecision/work-distributor) (WD) queues agent sessions and commands, runs them on several machines and reports back. It leaves planning, review, retries and merging to its caller. Processfile is that caller: it decides what should run next and whether the result is good enough. Processfile will replace WD with native execution. WD stays in service until Processfile demonstrates parity for the work we rely on and the owner separately approves retirement. The [assessment](work-distributor-assessment.md) records what we keep and why.
 
 ## Long-term capabilities
 
@@ -68,7 +68,7 @@ We accept occasional rework in exchange for progress, but never failed validatio
 
 **1a, 1b and 1c: v0.1.** A complete local workflow, first with a [deterministic mock runtime](milestones/1a-mock-workflow.md), then with [real agents](milestones/1b-real-agents.md), then [refined over about five real changes](milestones/1c-operational-refinement.md).
 
-**2: Distributed execution and WD parity.** Runs use several machines according to capability and load. Independent work continues while other runs are paused or await a person, and open decisions are gathered for one later review. Only at [parity](work-distributor-assessment.md) is retiring WD considered.
+**2: Distributed execution and WD parity.** The goal is to replace WD with native Processfile execution. Runs use several machines according to capability and load. Independent work continues while other runs are paused or await a person, and open decisions are gathered for one later review. Only at [parity](work-distributor-assessment.md) is retiring WD considered, and retirement needs the owner's separate approval.
 
 **3: Efficient validation.** Measured bottlenecks decide what comes first: test profiles, affected-test selection, result and build reuse, parallel checks, or selective review after the base moves. Selection is compared with full runs before it gates a merge.
 
