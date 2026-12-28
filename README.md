@@ -99,7 +99,33 @@ processfile run --input "$task"
 4. `processfile validate --worktree` checks what is on disk. Commit it to the target: a run only ever uses what is committed there. `processfile validate` checks that.
 5. Write the task into a file, with what has to be true afterwards, and give it to `processfile run --input`.
 
-[Configuration](docs/architecture.md#3-configuration) lists all settings and their defaults, such as `limits`, `timeout` and `blocking_severity`.
+[Configuration](docs/architecture.md#3-configuration) describes the core settings and their defaults, such as `limits`, `timeout` and `blocking_severity`.
+
+### Check prerequisites
+
+A check in the base revision can declare what it needs. Each field under `requires` is optional.
+
+```yaml
+checks:
+  unit:
+    command: sh test.sh
+    run_on: [post_implementation]
+    required: true
+    trusted_files: [test.sh]
+    requires:
+      command: command -v cargo && test -w "$HOME/.cargo"
+      cpus: 2
+      memory: 2GiB
+      disk: 5GiB
+```
+
+Keep probes cheap and use trusted locations. They run on the recorded base inside the check boundary with the check's trusted files and timeout. Probes with identical commands, trusted files and timeouts run once per attempt. A nested command can use `git rev-parse "$PROCESSFILE_BASE^{commit}"` to select that base, even if the target moves.
+
+Before each agent turn, Processfile checks all required prerequisites. Before testing or checking for merge it checks those for that trigger. An advisory check that cannot run gets no result and blocks nothing. A successful probe never counts as validation.
+
+Use positive whole CPU counts and whole sizes in MiB or GiB. Declare peak additional disk space on the filesystem holding the state directory. For each resource the attempt reserves the largest requirement among the relevant required checks. Advisory checks can increase that reservation. Processfile samples available resources, accounts for other reservations and keeps 256 MiB of disk headroom. To restrict the combined claims further, set e.g. `capacity: { cpus: 4, memory: 8GiB, disk: 20GiB }` in `settings.yaml`. CPU and memory already in use may also count as reserved.
+
+For integration, #59 owns the architecture and milestone brief. #60 can use the engine's `setup:` blocks and `ready.*` executions. A setup change after a passing probe can still cause a product failure in the check. The next attempt probes again. Same-candidate revalidation after such failures belongs to #62. For S22, reservations cover one state directory. Queuing, automatic wake-up, measuring peak and retained bytes by filesystem and cache cleanup remain for 2.4.
 
 ### While it runs
 
@@ -107,6 +133,8 @@ processfile run --input "$task"
 
 | What happened | What the run does |
 |---|---|
+| A required probe fails, a resource cannot be measured or a demand can never fit | The run pauses for setup. Inspect the reason and logs, repair the environment and use `resume` |
+| Capacity is temporarily short | The run pauses until you use `resume`. Another run can withdraw a pending launch after an interruption to reclaim its reservation. This also pauses the affected run once for capacity without spending a retry |
 | An agent's turn was cut off, by a crash or by whoever killed it | The turn continues in its session, or in a new one if the CLI cannot do that. It may repeat its last command. After two repetitions in a row, the run pauses |
 | An agent gave no usable answer, or reached its time limit | A new session tries again. After two repetitions in a row, the run pauses |
 | The subscription has no usage left | The run pauses and shows the reset time, if the CLI names it. `resume` after that continues the session |
@@ -251,8 +279,8 @@ These are all the non-null words for attempts, run and interval reasons, absent 
 
 | Field | Values |
 | --- | --- |
-| `result` | `under_way`, `succeeded`, `rejected_plan`, `refused`, `checks_not_passed`, `target_moved`, `not_merged`, `unknown`, `incomplete`, `interrupted`, `not_started`, `usage_limited`, `blocked` |
-| `why` | `blocked`, `usage_limited`, `retries_exhausted`, `approval`, `missing_information`, `plan_deadlock`, `limit`, `unknown_merge` |
+| `result` | `under_way`, `succeeded`, `rejected_plan`, `refused`, `checks_not_passed`, `target_moved`, `not_merged`, `unknown`, `incomplete`, `interrupted`, `not_started`, `usage_limited`, `blocked`, `no_capacity` |
+| `why` | `blocked`, `usage_limited`, `retries_exhausted`, `approval`, `missing_information`, `plan_deadlock`, `limit`, `unknown_merge`, `no_capacity` |
 | `missing` | `under_way`, `nothing_recorded`, `record_unreadable` |
 | `severity` | `low`, `medium`, `high`, `critical` |
 | `disposition` | `open`, `disputed`, `blocking`, `blocking_replan`, `rejected`, `pre_existing`, `nonblocking`, `allowed`, `minor`, `fixed` |

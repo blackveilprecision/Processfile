@@ -657,3 +657,32 @@ fn conflicting_endpoint_does_not_hide_reversal() {
         );
     }
 }
+
+#[test]
+fn capacity_resume_counts_as_a_retry() {
+    let mut data = base();
+    let r = &mut data["runs"][0];
+    r["why"] = json!("no_capacity");
+    r["pauses"] = json!([{"from":at(25),"to":at(30),"ms":5*M,"why":"no_capacity"}]);
+    r["attempts"] = json!([]);
+    for (i, (stage, result)) in [
+        ("implement", "succeeded"),
+        ("test", "checks_not_passed"),
+        ("implement", "no_capacity"),
+        ("implement", "succeeded"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        r["attempts"].as_array_mut().unwrap().push(
+            json!({"stage":stage,"result":result,"number":i+1,"from":at(i as i64*10),"ms":5*M}),
+        );
+    }
+    let p = cli::Project::new(cli::APPROVAL);
+    p.write("../export", &data.to_string());
+    cli::ok(&p, &["metrics", "--from", "../export", "--json"]);
+    let counts = &run(&data, &[])["all"]["attempts"];
+    assert_eq!(counts["retries"], 1);
+    assert_eq!(counts["rework"], 1);
+    assert_eq!(counts["unattributed"], 0);
+}

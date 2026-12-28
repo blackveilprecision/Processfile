@@ -141,6 +141,7 @@ const RESULTS: &[&str] = &[
     "not_started",
     "usage_limited",
     "blocked",
+    "no_capacity",
 ];
 const REASONS: &[&str] = &[
     "blocked",
@@ -151,6 +152,7 @@ const REASONS: &[&str] = &[
     "plan_deadlock",
     "limit",
     "unknown_merge",
+    "no_capacity",
 ];
 fn id(s: &str) -> bool {
     (1..=64).contains(&s.len())
