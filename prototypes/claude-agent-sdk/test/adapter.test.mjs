@@ -1,0 +1,240 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { runTurn } from '../adapter.mjs'
+import { fake, fixture, transcript } from './fake-cli.mjs'
+
+function setup(t) {
+  const root = mkdtempSync(join(tmpdir(), 'turn-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const { request, ledger } = fixture(root)
+  const events = transcript(request.inputs[0])
+  const run = (cli = fake(events)) => runTurn(request, { transport: cli.transport, ledger })
+  return { request, ledger, events, run }
+}
+
+test('selected executable, structured answer and usage', async t => {
+  const { request, events, run } = setup(t)
+  const cli = fake(events)
+  const result = await run(cli)
+  assert.equal(result.status, 'answered', JSON.stringify(result))
+  assert.deepEqual(result.answer, events.at(-1).structured_output)
+  assert.equal(result.sessionId, 'plan-1')
+  assert.equal(result.model, request.model)
+  assert.equal(result.version, '2.1.358')
+  assert.deepEqual(result.usage, { input: 1206, cached: 1000, output: 52, estimated_cost: 12500 })
+  assert.equal(cli.calls.length, 1)
+  assert.equal(cli.calls[0].options.command, request.executable)
+})
+
+test('no transport, no real turn', async t => {
+  const { request, ledger } = setup(t)
+  const result = await runTurn(request, { ledger })
+  assert.equal(result.status, 'refused')
+  assert.deepEqual(Object.values(result.blockers), Array(5).fill('unknown'))
+  assert.deepEqual(readdirSync(ledger.directory), [])
+})
+
+test('clean environment, no fallback', async t => {
+  const keys = ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_USE_BEDROCK']
+  for (const key of keys) process.env[key] = 'dummy'
+  t.after(() => { for (const key of keys) delete process.env[key] })
+  const { events, run, request } = setup(t)
+  const cli = fake(events)
+  await run(cli)
+  const { env, args } = cli.calls[0].options
+  for (const key of keys) assert.equal(env[key], undefined)
+  assert.equal(env.HOME, request.home)
+  assert.equal(env.CLAUDE_CONFIG_DIR, request.configDir)
+  assert.ok(!args.some(arg => arg.includes('fallback')))
+  for (const arg of ['--tools=Read', '--max-turns=4', '--permission-mode=default',
+    '--strict-mcp-config', '--setting-sources=']) assert.ok(args.includes(arg))
+})
+
+test('only permitted reads, following symlinks', async t => {
+  const { events, run, request } = setup(t)
+  const link = join(request.cwd, 'link')
+  symlinkSync(request.executable, link)
+  const permissions = [request.executable, link, request.inputs[0], request.inputs[0]].map((file_path, i) => ({
+    tool_name: i === 2 ? 'Bash' : 'Read', input: { file_path }, tool_use_id: i === 3 ? 'read' : String(i),
+  }))
+  const cli = fake(events, { permissions })
+  const result = await run(cli)
+  assert.deepEqual(cli.replies.map(r => r.behavior), ['deny', 'deny', 'deny', 'allow'])
+  assert.equal(result.denials.length, 3)
+  assert.equal(result.status, 'answered')
+})
+
+for (const [name, change, status] of [
+  ['no read', e => e.splice(2, 2), 'unknown'],
+  ['failed read', e => e[3].message.content[0].is_error = true, 'unknown'],
+  ['unmatched read', e => e[3].message.content[0].tool_use_id = 'other', 'unknown'],
+  ['other file', (e, r) => e[2].message.content[0].input.file_path = r.cwd, 'unknown'],
+  ['paid source', e => e[0].apiKeySource = 'user', 'refused'],
+  ['overage', e => e[1].rate_limit_info.isUsingOverage = true, 'usage_limited'],
+  ['missing structured output', e => delete e[4].structured_output, 'incomplete'],
+  ['structured retries', e => e[4].subtype = 'error_max_structured_output_retries', 'incomplete'],
+  ['wrong session', e => e[4].session_id = 'different', 'unknown'],
+  ['wrong continuation', (_, r) => r.continues = 'different', 'unknown'],
+  ['no result', e => e.pop(), 'unknown'],
+  ['unrecognized failure', e => e[4].is_error = true, 'unknown'],
+]) test(name, async t => {
+  const { events, request, run } = setup(t)
+  change(events, request)
+  const result = await run()
+  assert.equal(result.status, status)
+  assert.equal(result.answer, null)
+  if (name === 'overage' || name === 'paid source') assert.equal(result.usage.input, null)
+})
+
+test('a denied ID cannot provide evidence', async t => {
+  const { events, run, request } = setup(t)
+  const cli = fake(events, { permissions: [
+    { tool_name: 'Read', input: { file_path: request.executable }, tool_use_id: 'read' },
+  ] })
+  assert.equal((await run(cli)).status, 'unknown')
+})
+
+test('missing values stay unknown', async t => {
+  const { events, run } = setup(t)
+  delete events[4].modelUsage['claude-haiku-5-5'].inputTokens
+  assert.deepEqual((await run()).usage, { input: null, cached: 1000, output: 52, estimated_cost: 12500 })
+})
+
+test('rejection and reset, unless successful', async t => {
+  const { events, run } = setup(t)
+  events[1].rate_limit_info.status = 'rejected'
+  const result = await run(fake(events.slice(0, 2)))
+  assert.equal(result.status, 'usage_limited')
+  assert.equal(result.resetsAt, 1798300000)
+  assert.equal((await run()).status, 'answered')
+})
+
+test('timeout ends a hanging turn', async t => {
+  const { events, request, run } = setup(t)
+  request.timeoutMs = 80
+  const cli = fake(events.slice(0, 1), { hang() {} })
+  assert.equal((await run(cli)).status, 'incomplete')
+  assert.ok(cli.calls[0].child.killed)
+})
+
+test('cancel, discard late answer, restart and exhaust slots', async t => {
+  const { events, request, run, ledger } = setup(t)
+  const controller = new AbortController()
+  request.signal = controller.signal
+  const cli = fake(events.slice(0, 4), { hang(send) {
+    setImmediate(() => {
+      send(events[4])
+      controller.abort()
+    })
+  } })
+  const result = await run(cli)
+  assert.equal(result.status, 'cancelled')
+  assert.equal(result.sessionId, 'plan-1')
+  assert.equal(result.answer, null)
+  assert.ok(cli.calls[0].child.killed)
+  delete request.signal
+  request.continues = result.sessionId
+  const resumed = fake(events)
+  assert.equal((await run(resumed)).status, 'answered')
+  assert.ok(resumed.calls[0].options.args.includes('--resume=plan-1'))
+  assert.deepEqual(readdirSync(ledger.directory).sort(), ['1', '2'])
+  assert.equal((await run(resumed)).status, 'refused')
+  assert.equal(resumed.calls.length, 1)
+})
+
+test('lost session only counts for a continuation', async t => {
+  const { events, request, run } = setup(t)
+  Object.assign(events[4], { is_error: true, result: 'No conversation found with session ID plan-1' })
+  assert.equal((await run()).status, 'unknown')
+  request.continues = 'plan-1'
+  assert.equal((await run()).status, 'incomplete')
+})
+
+test('failure exits invalidate a result', async t => {
+  const { events, run } = setup(t)
+  for (const end of [{ signal: 'SIGKILL' }, { code: 1 }])
+    assert.equal((await run(fake(events, end))).status, 'unknown')
+})
+
+test('missing ledger refuses before launch', async t => {
+  const { events, request } = setup(t)
+  const cli = fake(events)
+  assert.equal((await runTurn(request, cli)).status, 'refused')
+  assert.equal(cli.calls.length, 0)
+})
+
+for (const field of ['executable', 'isolationHelper', 'configDir', 'tmpDir', 'inputs', 'executableDigest'])
+  test('preflight ' + field, async t => {
+    const { events, request, ledger, run } = setup(t)
+    if (field === 'inputs') rmSync(request.inputs[0])
+    else if (field.endsWith('Dir')) request[field] = request.executable
+    else request[field] += '.missing'
+    const cli = fake(events)
+    const result = await run(cli)
+    assert.equal(result.status, 'infrastructure')
+    assert.equal(result.answer, null)
+    assert.equal(result.starts, 0)
+    assert.deepEqual(readdirSync(ledger.directory), [])
+    assert.equal(cli.calls.length, 0)
+  })
+
+test('failed spawn still consumes the slot', async t => {
+  const { run, ledger } = setup(t)
+  const result = await run({ transport() { throw Object.assign(Error('spawn'), { code: 'ENOENT' }) } })
+  assert.equal(result.status, 'infrastructure', JSON.stringify(result))
+  assert.equal(result.answer, null)
+  assert.deepEqual(readdirSync(ledger.directory), ['1'])
+})
+
+test('repeated objections stay with their request', async t => {
+  const { events, request, run } = setup(t)
+  const objections = { objections: ['required evidence missing'] }
+  events[4].structured_output = objections
+  for (const requestId of ['first', 'second']) {
+    request.requestId = requestId
+    const result = await run()
+    assert.equal(result.requestId, requestId)
+    assert.deepEqual(result.answer, objections)
+    assert.equal(result.starts, 1)
+  }
+})
+
+test('adapter cannot directly spawn and no platform CLI was installed', () => {
+  const at = path => new URL('../' + path, import.meta.url)
+  assert.doesNotMatch(readFileSync(at('adapter.mjs'), 'utf8'), /child_process/)
+  assert.ok(!existsSync(at('node_modules/.bin/claude')))
+  assert.ok(!readdirSync(at('node_modules/@anthropic-ai')).some(name => name.startsWith('claude-agent-sdk-')))
+})
+
+for (const info of [{ overageInUse: true }, { errorCode: 'credits_required' }])
+  test('stop immediately on ' + Object.keys(info)[0], async t => {
+    const { events, run } = setup(t)
+    Object.assign(events[1].rate_limit_info, info)
+    const cli = fake(events.slice(0, 2), { hang() {} })
+    const result = await run(cli)
+    assert.equal(result.status, 'usage_limited')
+    assert.equal(result.answer, null)
+    assert.ok(cli.calls[0].child.killed)
+  })
+
+test('an empty input list cannot bypass evidence', async t => {
+  const { request, run } = setup(t)
+  request.inputs = []
+  const result = await run()
+  assert.equal(result.status, 'infrastructure')
+  assert.equal(result.starts, 0)
+  assert.equal(result.answer, null)
+})
+
+test('each required file needs its own successful read', async t => {
+  const { request, run, events } = setup(t)
+  request.inputs.push(request.isolationHelper)
+  assert.equal((await run()).status, 'unknown')
+  events[2].message.content.push({ type: 'tool_use', id: 'second', name: 'Read',
+    input: { file_path: request.isolationHelper } })
+  events[3].message.content.push({ type: 'tool_result', tool_use_id: 'second', content: 'stub' })
+  assert.equal((await run()).status, 'answered')
+})

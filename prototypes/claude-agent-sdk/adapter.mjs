@@ -1,0 +1,176 @@
+import { query } from '@anthropic-ai/claude-agent-sdk'
+import { createHash } from 'node:crypto'
+import { accessSync, constants, mkdirSync, mkdtempSync, readFileSync, realpathSync,
+  rmdirSync, statSync } from 'node:fs'
+import { isAbsolute, join, relative, resolve } from 'node:path'
+
+function usage(result) {
+  const models = Object.values(result?.modelUsage ?? {})
+  function sum(...fields) {
+    const values = models.flatMap(model => fields.map(key => model?.[key]))
+    return values.length && values.every(n => Number.isSafeInteger(n) && n >= 0)
+      ? values.reduce((a, b) => a + b) : null
+  }
+  const cost = result?.total_cost_usd
+  return {
+    input: sum('inputTokens', 'cacheCreationInputTokens', 'cacheReadInputTokens'),
+    cached: sum('cacheReadInputTokens'), output: sum('outputTokens'),
+    estimated_cost: models.length && Number.isFinite(cost) && cost >= 0 ? Math.round(cost * 1e6) : null,
+  }
+}
+
+function file(path, mode) {
+  if (!isAbsolute(path) || !statSync(path).isFile()) throw Error('expected absolute file')
+  accessSync(path, mode)
+  return realpathSync(path)
+}
+
+function takeSlot({ directory, limit }) {
+  for (let i = 1; i <= limit; i++) {
+    try {
+      mkdirSync(join(directory, String(i)))
+      return true
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error
+    }
+  }
+  return false
+}
+
+export async function runTurn(r, { transport, ledger } = {}) {
+  const out = {
+    requestId: r.requestId, answer: null, sessionId: null, model: null, version: null,
+    usage: usage(), inputs: [], denials: [], starts: 0, resetsAt: null, blockers: {},
+  }
+  const finish = (status, reason = null) => ({ ...out, status, reason })
+  if (typeof transport !== 'function') {
+    out.blockers = { firstPartySubscription: 'unknown', noPaidFallbackOrCredits: 'unknown',
+      accountLaunchAccounting: 'unknown', binaryIdentity: 'unknown', nestedIsolation: 'unknown' }
+    return finish('refused', 'real turns disabled')
+  }
+  if (!ledger?.directory || !Number.isSafeInteger(ledger.limit)) return finish('refused', 'no ledger')
+  if (r.signal?.aborted) return finish('cancelled')
+
+  let cwd
+  try {
+    file(r.executable, constants.X_OK)
+    if (createHash('sha256').update(readFileSync(r.executable)).digest('hex') !== r.executableDigest)
+      return finish('infrastructure', 'wrong executable digest')
+    file(r.isolationHelper, constants.X_OK)
+    cwd = realpathSync(r.cwd)
+    for (const dir of [r.configDir, r.tmpDir, ledger.directory])
+      rmdirSync(mkdtempSync(join(dir, '.probe-')))
+    if (!r.inputs?.length) return finish('infrastructure', 'no required inputs')
+    out.inputs = r.inputs.map(path => ({ path: file(path, constants.R_OK), read: false }))
+    if (!takeSlot(ledger)) return finish('refused', 'allowance exhausted')
+  } catch (error) {
+    return finish('infrastructure', error.message)
+  }
+
+  const pending = new Map()
+  const denied = new Set()
+  function permitted(name, input) {
+    if (name !== 'Read' || typeof input?.file_path !== 'string') return
+    try {
+      const path = realpathSync(resolve(cwd, input.file_path))
+      const rel = relative(cwd, path)
+      if ((!rel.startsWith('../') && rel !== '..') || out.inputs.some(i => i.path === path))
+        return path
+    } catch { /* unresolved paths are denied */ }
+  }
+  async function canUseTool(name, input, { toolUseID }) {
+    if (permitted(name, input)) return { behavior: 'allow', updatedInput: input }
+    denied.add(toolUseID)
+    out.denials.push({ name, toolUseID })
+    return { behavior: 'deny', message: 'outside read policy' }
+  }
+
+  const abortController = new AbortController()
+  let stopped, child, failure, result, rejected = false, mismatch = false
+  function stop(status) {
+    if (stopped) return
+    stopped = status
+    abortController.abort()
+    if (child && child.exitCode === null && !child.signalCode) child.kill('SIGTERM')
+  }
+  const cancel = () => stop('cancelled')
+  r.signal?.addEventListener('abort', cancel)
+  const timer = r.timeoutMs == null ? null : setTimeout(() => stop('incomplete'), r.timeoutMs)
+  try {
+    const stream = query({ prompt: r.prompt, options: {
+      pathToClaudeCodeExecutable: r.executable,
+      spawnClaudeCodeProcess(options) {
+        child = transport(options)
+        out.starts++
+        child.on('error', error => { failure = error })
+        return child
+      },
+      env: { PATH: '/usr/bin:/bin', HOME: r.home, CLAUDE_CONFIG_DIR: r.configDir,
+        TMPDIR: r.tmpDir, CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1' },
+      cwd, model: r.model, resume: r.continues, maxTurns: r.maxTurns, abortController,
+      outputFormat: { type: 'json_schema', schema: r.schema },
+      tools: ['Read'], permissionMode: 'default', settingSources: [], mcpServers: {},
+      strictMcpConfig: true, canUseTool,
+    } })
+    for await (const event of stream) {
+      if (stopped) break
+      if (event.type === 'system' && event.subtype === 'init') {
+        out.sessionId ??= event.session_id
+        out.model = event.model
+        out.version = event.claude_code_version
+        if (event.apiKeySource !== 'none') stop('refused')
+      }
+      if (event.session_id && out.sessionId && event.session_id !== out.sessionId) mismatch = true
+      if (event.type === 'rate_limit_event') {
+        const limit = event.rate_limit_info
+        rejected = limit.status === 'rejected'
+        const paid = limit.isUsingOverage || limit.overageInUse || limit.errorCode === 'credits_required'
+        out.resetsAt = rejected || paid ? limit.resetsAt ?? null : null
+        if (paid) stop('usage_limited')
+      }
+      if (event.type === 'assistant') {
+        if (event.error === 'rate_limit') rejected = true
+        for (const block of event.message.content ?? [])
+          if (block.type === 'tool_use' && block.id)
+            pending.set(block.id, permitted(block.name, block.input))
+      }
+      if (event.type === 'user' && Array.isArray(event.message.content)) {
+        for (const block of event.message.content) {
+          if (block.type !== 'tool_result') continue
+          const id = block.tool_use_id
+          const path = pending.get(id)
+          pending.delete(id)
+          if (!block.is_error && !denied.has(id))
+            for (const input of out.inputs) if (path === input.path) input.read = true
+        }
+      }
+      if (event.type === 'result') {
+        result = event
+        out.usage = usage(event)
+        break
+      }
+      if (stopped) break
+    }
+  } catch (error) {
+    failure ??= error
+  } finally {
+    clearTimeout(timer)
+    r.signal?.removeEventListener('abort', cancel)
+  }
+
+  const good = !failure && child?.exitCode === 0 && result?.is_error === false && result.subtype === 'success'
+  if (stopped && stopped !== 'incomplete') return finish(stopped)
+  if (rejected && !good) return finish('usage_limited')
+  if (stopped) return finish(stopped, 'timeout')
+  const reason = result?.errors?.[0] ?? result?.result ?? failure?.message
+  if (['ENOENT', 'EACCES'].includes(failure?.code)) return finish('infrastructure', reason)
+  if (result?.subtype === 'error_max_structured_output_retries' || (good && result.structured_output == null))
+    return finish('incomplete', 'missing structured output')
+  if (!good && r.continues && typeof reason === 'string' && reason.includes('No conversation found with session ID'))
+    return finish('incomplete', reason)
+  if (!good || mismatch || !out.sessionId || result.session_id !== out.sessionId ||
+      (r.continues && r.continues !== out.sessionId)) return finish('unknown', reason)
+  if (out.inputs.some(i => !i.read)) return finish('unknown', 'missing read evidence')
+  out.answer = result.structured_output
+  return finish('answered')
+}
