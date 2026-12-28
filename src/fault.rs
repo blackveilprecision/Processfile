@@ -32,3 +32,19 @@ pub fn point(name: &str) {
         }
     }
 }
+
+pub(crate) fn pause(directory: &std::path::Path) {
+    if cfg!(feature = "faults")
+        && let Some(name) = directory.file_name().and_then(|s| s.to_str())
+        && std::env::var("PROCESSFILE_PAUSE").ok() == Some(format!("supervisor-started:{name}"))
+        && let Some(file) = std::env::var_os("PROCESSFILE_PAUSE_FILE")
+    {
+        while directory.exists() && !std::path::Path::new(&file).exists() {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+}
+
+pub(crate) fn no_boundary(name: &str) -> bool {
+    cfg!(feature = "faults") && std::env::var("PROCESSFILE_NO_BOUNDARY").as_deref() == Ok(name)
+}

@@ -425,3 +425,32 @@ fn working_copy_does_not_follow_links() {
     let problems = Snapshot::resolve(&WorkingCopy(directory.path().into())).unwrap_err();
     assert!(problems[0].message.contains("symbolic link"));
 }
+
+#[test]
+fn prerequisites_do_not_change_what_a_pass_means() {
+    let original = "command: ./unit";
+    let with = |fields: &str| format!("{original}, requires: {{ {fields} }}");
+    for fields in [
+        "command: ' '",
+        "cpus: 0",
+        "memory: 0GiB",
+        "disk: 1GB",
+        "disk: 1.5MiB",
+        "memory: 18446744073709551615GiB",
+        "cpu: 1",
+    ] {
+        assert!(!problems(original, &with(fields)).is_empty(), "{fields}");
+    }
+    let text = definition(&valid()).replace(
+        original,
+        &with("command: test -w ., cpus: 2, memory: 1GiB, disk: 5MiB"),
+    );
+    let process = |files: Files| {
+        Snapshot::resolve(&files)
+            .unwrap()
+            .process("base", environment())
+            .unwrap()
+    };
+    let changed = process(valid().with("Processfile.yaml", &text));
+    assert_eq!(process(valid()).checks, changed.checks);
+}

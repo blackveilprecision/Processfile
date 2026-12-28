@@ -97,9 +97,51 @@ pub struct Role {
     pub timeout: Timeout,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Resources {
+    pub cpus: Option<std::num::NonZeroU32>,
+    pub memory: Option<Size>,
+    pub disk: Option<Size>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Size(pub u64);
+
+impl Serialize for Size {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(&format_args!("{}MiB", self.0 >> 20))
+    }
+}
+
+impl<'de> Deserialize<'de> for Size {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(d)?;
+        let size = text
+            .strip_suffix("MiB")
+            .map(|n| (n, 1 << 20))
+            .or_else(|| text.strip_suffix("GiB").map(|n| (n, 1 << 30)))
+            .filter(|(n, _)| n.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|(n, unit)| n.parse::<u64>().ok()?.checked_mul(unit));
+        size.filter(|n| *n > 0)
+            .map(Size)
+            .ok_or_else(|| serde::de::Error::custom("expected a positive size in MiB or GiB"))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Requires {
+    pub command: Option<String>,
+    #[serde(flatten)]
+    pub resources: Resources,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Check {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requires: Option<Requires>,
     pub command: String,
     pub run_on: BTreeSet<RunOn>,
     pub required: bool,
@@ -557,6 +599,14 @@ impl Config {
             }
         }
         for (name, check) in &self.checks {
+            if check
+                .requires
+                .as_ref()
+                .and_then(|r| r.command.as_ref())
+                .is_some_and(|s| s.trim().is_empty())
+            {
+                problem(format!("checks.{name}.requires.command"), "is empty".into());
+            }
             if check.command.trim().is_empty() {
                 problem(format!("checks.{name}.command"), "is empty".into());
             }

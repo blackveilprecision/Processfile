@@ -239,6 +239,7 @@ fn why(status: &Status) -> String {
         Status::Running | Status::Completed | Status::Stopped => String::new(),
         Status::Paused { stage, reason } => {
             let reason = match reason {
+                PauseReason::Capacity(reason) => format!("no capacity: {reason}"),
                 PauseReason::Blocked(reason) => reason.clone(),
                 PauseReason::RetriesExhausted(reason) => format!("no retries left: {reason}"),
                 PauseReason::UsageLimited { resets_at } => match resets_at {

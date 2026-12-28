@@ -409,6 +409,7 @@ pub enum Status {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PauseReason {
+    Capacity(String),
     UsageLimited { resets_at: Option<String> },
     Blocked(String),
     RetriesExhausted(String),
@@ -456,6 +457,7 @@ pub enum Next {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum End {
+    NoCapacity(String),
     Completed(StageResult),
     /// Malformed or unfinished output.
     Incomplete(String),
@@ -1161,8 +1163,15 @@ impl Run {
                     Err(Incomplete(reason)) => reason,
                 }
             }
-            // Only these two ends promise that nothing was changed. Any other may hide a completed merge.
+            // Only these ends promise that nothing was changed. Any other may hide a completed merge.
             End::FailedToStart(reason) => reason,
+            End::NoCapacity(reason) => {
+                if current {
+                    self.pause(stage, PauseReason::Capacity(reason));
+                }
+                self.stop_if_cancelled();
+                return Ok(());
+            }
             End::Blocked(reason) => {
                 if current {
                     self.pause(stage, PauseReason::Blocked(reason));
