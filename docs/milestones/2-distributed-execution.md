@@ -234,13 +234,13 @@ The owner approved a bounded evaluation under [#11](https://github.com/blackveil
 - [#56](https://github.com/blackveilprecision/Processfile/issues/56) covers [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview).
 - [#57](https://github.com/blackveilprecision/Processfile/issues/57) covers controlled hooks, reviewed role skills and narrowly scoped tools.
 
-Automated fixtures and this drafting run stay offline. Use only disposable synthetic data and mocks for them, without launching provider CLIs or servers, accessing credentials, calling models or starting real turns or nested agents.
+Use only disposable synthetic data for all tests and comparisons, both live and mocked. Automated fixtures and this drafting run use offline mocks only, without launching provider CLIs or servers, accessing credentials, calling models or starting real turns or nested agents.
 
 No new grants, activation or live migration are approved. Existing CLI adapters stay active, unchanged and available for rollback. The engine alone owns isolation, authorization, required validation, evidence and merge.
 
 ### Dependencies
 
-Publish #48 and #50 before this brief update. #55–57 run independently of each other, alongside #48 and #50–53. A failed prototype does not stop the others. This evaluation is not an increment of the [delivery sequence](#delivery-sequence) and changes none of its dependencies.
+#55–57 run independently of each other, alongside #48 and #50–53. A failed prototype does not stop the others. This evaluation is not an increment of the [delivery sequence](#delivery-sequence) and changes none of its dependencies.
 
 **Activation dependency.** Under S30 of [#50](https://github.com/blackveilprecision/Processfile/issues/50), every activation requires [#51](https://github.com/blackveilprecision/Processfile/issues/51). This includes activating #52, #53 and any adapter or control from this evaluation.
 
@@ -308,6 +308,18 @@ Before activation, rollback is discarding the prototype. An activation must demo
 
 ### Results and exit
 
-Isolated provider smoke tests succeeded. Candidate parity with the current CLI adapters remains unverified. Matched measurements and independent reviews for #55–57 are pending. Record unverified results as unknown.
+The owner’s delegate reported successful isolated provider smoke tests in the #54 review. The provider, adapter, binary and version, platform, date, cases exercised and link to the underlying evidence are unknown. This report alone establishes neither the safeguards for a live turn nor parity with either CLI.
+
+| Evidence for this evaluation | Codex CLI | Codex App Server | Claude Code CLI | Claude Agent SDK |
+|---|---|---|---|---|
+| Exact binary path and version | Unknown | Unknown | Unknown | Unknown |
+| Nested isolation on each platform | Unknown | Unknown | Unknown | Unknown |
+| Subscription-only execution and allowance accounting | Unknown | Unknown | Unknown | Unknown |
+| Launch cap enforcement | Unknown | Unknown | Unknown | Unknown |
+| Usage windows, limits and tokens | Unknown | Unknown | Unknown | Unknown |
+| Matched outcomes, latency, launches, interventions and missed checks | Unknown | Unknown | Unknown | Unknown |
+| Fault behavior and rollback | Unknown | Unknown | Unknown | Unknown |
+
+Candidate parity with the current CLI adapters remains unverified. Matched measurements and independent reviews for #55–57 are pending. Record unverified results as unknown.
 
 To finish the evaluation, collect results or reasons for missing evidence from each of #55–57. Record the comparisons and independent reviews here. For each candidate, record the decision to keep the current adapter or propose separately tracked implementation and activation.
