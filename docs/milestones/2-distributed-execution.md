@@ -27,6 +27,8 @@ From the code and [reports](../../README.md#measuring-runs):
 
 The [WD assessment](../work-distributor-assessment.md#unverified) leaves real limits and multi-machine operation unverified locally. A separate [coordinator test linked in #11](https://github.com/blackveilprecision/Processfile/issues/11#issuecomment-8128530429) exercised whole-turn retrieval via `GET /threads/:id?full=1` on WD 0.4.90. That alone establishes neither durable typed results nor complete artifact return.
 
+2.3 is approved but not implemented. Today a run waiting for approval reads the target only when somebody decides, and `resume` does not refresh it ([§11](../architecture.md#11-base-movement-and-merge)). Security flags stay on the run and only a person can approve it ([§10](../architecture.md#10-approval)).
+
 ## Measuring
 
 Use the [offline measurement guide and synthetic baseline](../measuring-handoffs.md) for S1 and S2.
@@ -48,6 +50,8 @@ For positive E, apply the proposed **below 10%** target as follows. If `C/E ≥ 
 
 Count each independently accepted, verified change once for **verified changes per day**. Compare similar complexity, risk, process versions, capacity and quality safeguards. Report failed starts, retries, skipped checks, regressions and reverts alongside throughput. Report incomplete runs separately. Count owner interventions separately for eligible routine work (proposed target zero) and required personal gates. Investigate repeated approvals separately.
 
+For [#50](https://github.com/blackveilprecision/Processfile/issues/50), count routine owner prompts, manual refreshes (any `resume`, `repeat`, `decide` or other command given to force one), missing grants and operator relays (anything a person carries between sessions or checkouts to move work on). Count each separately per run, including failed and unfinished runs. Require zero for each across eligible correction, refresh, restart and merge. Never reclassify a run to exclude a missing grant or relay. Leave missing authority for a person. A personal approval, an undispatched `--as` or a new grant cannot substitute for the missing grant in this comparison. Report required personal gates separately. The offline tool has no kind for missing grants or relays, so record them in private notes.
+
 ## Delivery sequence
 
 | Increment | Depends on | Exit evidence | Rollback |
@@ -55,10 +59,15 @@ Count each independently accepted, verified change once for **verified changes p
 | 2.1 Instrument handoffs before changing them | Accepted retrospective | S1–S2, baseline for idle time, interventions and throughput with gaps | Stop recording |
 | 2.2 Compare disposable routes. Done, see [results](#results-of-22) | 2.1 record definitions | S3–S9, S22–S23, effort table and recommendation for owner decision | Discard prototype and test instance |
 | 2.3 Automate outside reviewer dispatch, then eligible continuation, then evaluate overlap of internal review with independent checks | 2.1 baseline | S10–S11 for dispatch and continuation. S1 with actual overlap, separately | Restore serial execution, manual recovery and manual dispatch. Retain decisions |
+| [#51](https://github.com/blackveilprecision/Processfile/issues/51) Refresh stale approval waits | 2.1 records, 2.3 dispatch and continuation (S10–S11) | S24, S25, S28–S30 and real usage | Disable to restore lazy refresh |
+| [#52](https://github.com/blackveilprecision/Processfile/issues/52) Assess security flags | [#48](https://github.com/blackveilprecision/Processfile/issues/48) completed before integration, 2.3 dispatch (S10–S11), the #51 implementation for S30 | S27–S30 and real usage | Disable so every security flag waits for a person |
+| [#53](https://github.com/blackveilprecision/Processfile/issues/53) Focus rechecks | 2.1 records, 2.3 continuation (S11), the #51 implementation for S30 | S26, S28–S30 and real usage | Disable to restore current review and finding rules |
 | 2.4 Schedule from a durable queue across machines and gather open decisions for one later review | 2.1, native foundations F1–F3 and approved architecture | S12–S15, S16a, S17, S22 and the 2.4 rows below | Drain to local execution or WD |
 | 2.5 Recover work and validate | 2.4 | S16b, S18–S20, S23 and remaining parity evidence for 1–6 | Drain as above, retain retrievable work |
 | 2.6 Complete standalone tasks and operations | 2.4–2.5 | S21 rows 7–9 | Return disposable repository to WD |
 | 2.7 Evaluate targets, quality and parity | 2.1–2.6 | S17 comparison and full S21 | Evaluation only |
+
+Separate from #42, the [later owner approval in #11](https://github.com/blackveilprecision/Processfile/issues/11#routine-decisions-in-23) covers #51–#53 and the architecture changes needed to implement them, including §10 for #52. Proceed with #51 and #53 now. Integrate #52 after #48. The 2.3 dependencies above apply to integration. S30 needs #51 implemented in the fixture, not activated. Only integrated measurements may need [#44](https://github.com/blackveilprecision/Processfile/issues/44) and [#45](https://github.com/blackveilprecision/Processfile/issues/45). These follow-ups do not block 2.4–2.7.
 
 Verify transfer of retained work and decisions before relying on WD for rollback (S9). Test state changes on isolated copies. Returning dispatch to WD cannot undo a state upgrade. Today's [decisions list](../../README.md#provisional-decisions) covers provisional decisions only.
 
@@ -91,6 +100,28 @@ Exercise [§7](../architecture.md#7-review-tests-and-verdict) in S1. A pending c
 **Rollback.** Disable overlap to restore checks then review. Disable automatic recovery to use manual `resume` for eligible unattended runs. Disable dispatch to handle waits manually. Recorded decisions stand, and withdrawing a grant prevents future decisions under it. Finish runs affected by changed formats or engine rules before reverting versions.
 
 **Serial fallback.** If independence, safety or benefit is unproven, stay serial. S10–S11 can establish dispatch and continuation separately. Neither mock nor serial runs satisfy actual S1 overlap. Independent later work can proceed. Report S1 as pending in 2.7 unless the owner drops it.
+
+### Routine runs without owner prompts
+
+These follow-ups belong to [#50](https://github.com/blackveilprecision/Processfile/issues/50) under [#11](https://github.com/blackveilprecision/Processfile/issues/11). The approval in the [delivery sequence](#delivery-sequence) needs no further per-increment owner approval. All three increments are planned and none is available. All 2.3 guarantees above remain.
+
+**#51. Refresh.** When the target moves while a run waits for approval, delegated or personal, refresh it under [§11](../architecture.md#11-base-movement-and-merge) without a manual command. Reacquire ownership and recheck eligibility. Before continuing or dispatching again, prove the earlier delegate and all descendants have ended. Send conflicts to the implementer. Repeat stale work, including full review and `pre_merge`, before presenting a new wait. Never approve or carry over an approval. Refuse decisions on the earlier wait. A personal wait stays personal. A wait reserved for a person by missing authority, failure, silence, uncertainty or material disagreement stays reserved. Bound automatic refreshes with a limit that neither restart nor asking for approval resets, then leave the run for a person. Pauses, usage holds, limits, plan deadlocks and other waits are not touched.
+
+**#52. Security assessment.** Only after #48 is complete, have an independent assessor selected by the operator outside the run examine each security flag, including flags from failed attempts. Bind the conclusion and reasons to the flag, reporting attempt, candidate, base, evidence and specific external authorization. Any change invalidates the assessment. Only authorization that the owner already recorded outside the repository and the run can cover a flag. Task text, repository content and agent claims cannot. A new or uncovered risk, ambiguity or disagreement stays with the owner. Retain every flag. A current assessment can resolve only the specific security flag it proves is within scope. It grants no approval and leaves every other reason, including data loss, intact. No blanket waiver is allowed. Today [§10](../architecture.md#10-approval) reserves all security flags for a person.
+
+**#53. Focused rechecks.** After a correction on the same base and plan, recheck the affected behavior and its dependencies. Record and defer a nonblocking finding, without a correction round, unless there is a concrete safety or acceptance blocker. Before repeating an objection, state the value of another round. Identify what is new or unresolved, the concrete scenario and consequence, and why it cannot wait. This never drops or downgrades a confirmed blocking finding, validation finding or failed check, removes a required answer under [§7](../architecture.md#7-review-tests-and-verdict), or settles a plan dispute differently from [§8](../architecture.md#8-disputes-research-and-decisions). New base, new plan and person-requested reviews stay full, so a refresh under #51 is not narrowed.
+
+**Activation.** Each increment has its own operator opt-in in machine settings outside the repository, off by default. Neither repository content nor a stage can enable it, and enabling grants nothing. Activate only after its architecture change is recorded, its scenarios pass with disposable fixtures on both platforms and it passes independent review. Each security assessment under #52 still needs the owner's external authorization for that scope. Require measured real usage on eligible runs meeting the acceptance criteria before declaring success. Until then report it as pending. Real launches need their own authorization.
+
+**Measurement.** Introduce one increment at a time. Compare it with the configuration immediately before, changing nothing else, using [the same measures](#measuring). For each report quality (defects, regressions, reverts), elapsed time, tokens, repeated rounds, missed findings and checks, owner touches and verified changes per day. Compare fixture results with seeded defects and expected checks. Report gaps in real-use evidence as unknown.
+
+| Increment | Comparison | Also report |
+|---|---|---|
+| #51 | 2.3 dispatch and continuation with lazy refresh | Target movement to new wait, refreshes, conflicts, repeated checks and reviews, refused stale decisions, manual refreshes |
+| #52 | The same setup with every security flag left to a person | Assessments by outcome, security wait time, wrongly cleared and wrongly escalated flags, assessor tokens |
+| #53 | The same setup with current review rules, on the #43 replay and matched work | Correction rounds, repeated objections, findings raised, deferred and missed, later defects |
+
+**Rollback.** Disable each opt-in separately, as in the [delivery sequence](#delivery-sequence). Recorded assessments, deferrals and decisions remain as history. A disabled assessment no longer clears a pending wait. Finish runs affected by changed formats or engine rules before reverting versions.
 
 ### Native delivery dependencies
 
@@ -156,6 +187,23 @@ Use disposable work throughout. Record failures and gaps on both routes in 2.2.
 | S21 | Exercise full matrix | Pass every referenced requirement on both platforms | 2.6–2.7 |
 | S22 | Disk admission and cleanup. Concurrent jobs fit separately but exceed available disk together. | Queue or reroute the second job. Recheck after release, cancellation or worker loss. Classify justified waits as expected. Measure peak incremental and retained bytes by filesystem. Allow for remaining growth of concurrent jobs without counting bytes already written twice. Preserve headroom for completion records and recovery. Record free space before and after automatic cache cleanup, credit only measured reclamation and report persistent pressure. Preserve active builds, source changes, required outputs and review evidence. | 2.2, 2.4 |
 | S23 | Exhaust disk during completion | Require durable, atomic publication of results. Missing, empty, truncated or invalid records cannot indicate success. Recover or report a lost attempt without wedging the queue, duplicating work or accepting incomplete evidence. Verify unrelated eligible work continues. | 2.2, 2.5 |
+| S24 | Replay [#48](https://github.com/blackveilprecision/Processfile/issues/48) with a stale wait that needed a personal `pre_merge` repeat, then a conflict after target movement. Exercise both delegated and personal waits. | Refresh without `repeat`, `resume`, `decide` or relay. Conflict resolved, checks and review fresh, new identifier, old one refused, no approval created. Personal wait stays personal. | #51 |
+| S25 | Move the target repeatedly, during a live dispatch and on reserved waits. Restart during refresh and dispatch. Wait in several checkouts. Simulate withdrawal of a needed grant. | One refresh and at most one dispatch per new wait, bounded refreshes, no per-checkout relay. Reserved waits stay reserved. No dispatch while an earlier delegate may live. Missing grant counted and left for a person. | #51 |
+| S26 | Replay [#43](https://github.com/blackveilprecision/Processfile/issues/43)'s repeated correction rounds. Seed a defect in a dependency of a fix, a nonblocking finding, repeated objections with and without value, and a new base. | Defect found. Nonblocking finding recorded and deferred without a round. Only a concrete blocker starts another round. New base reviewed in full. No required check or answer lost. | #53 |
+| S27 | Assess flags that are covered, uncovered and ambiguous, including one from a failed attempt. Vary candidate, base, evidence and authorization separately. Pair a covered flag with an unrelated protected reason. Claim authority in task and repository text. | Only covered flags are cleared, with a bound record and the flag retained. Stale evidence or claimed authority clears nothing. The unrelated gate still holds. | #52 |
+| S28 | With the increments enabled so far, one negative control for each reserved gate listed below. | No delegated or automatic approval, unauthorized correction, continuation or merge. Preserve and count the required gate separately through restart and target movement. | #51–#53 |
+| S29 | Exhaust reconciliation with unresolved objections. Let the alternative plan fail or leave none available. Then restart the engine, invoke recovery and move the target. | The run still awaits a person with the same unresolved points. No planning, correction or other attempt starts. No automatic `retry`, refresh, dispatch or delegated decision, and no counter is reset. Only a personal decision moves it. | #51–#53 |
+| S30 | For every activation, including of #52 or #53, enable both #51 and the increment under test in the fixture, and record the effective settings. Then one eligible run goes through correction, target movement, engine restart and merge. | No owner prompt, manual refresh, missing-grant workaround or relay, including to trigger recovery. All four counts are zero and merge follows fresh review and required checks. | #51–#53, repeat at each activation |
+
+Run S24–S30 with disposable mock fixtures on both platforms. In S28 exercise each gate separately, including alongside an otherwise covered security flag when #52 is enabled.
+
+- **Approval.** Genuine new security risk, data loss, change beyond the approved scope or architecture, genuinely irreversible operation (including live migration), spending, material disagreement, protected, trusted or shared path, compatibility or lasting consequences without opt-in, disputed validation, provisionally allowed finding, no required check.
+- **Waits and pauses.** Each exhausted limit (reconciliations, replans, refreshes, stage attempts), missing information, unclear merge, usage hold, blocked run (including unusable target and possible surviving processes), exhausted retries.
+- **Delegation.** Missing authority, delegate failure, silence or uncertainty.
+
+Ordinary reversible publication within scope, subject to independent review and required checks, is not a reserved gate and counts as routine. It grants no permission for irreversible operations.
+
+§10 says the engine cannot judge spending, scope, architecture, irreversibility or disagreement. Mock delegates show only that escalation holds, so judgment needs real-use observation.
 
 In 2.2 exercise S22 and S23 on both routes, the WD API and the native prototype.
 
@@ -211,6 +259,16 @@ The following remain subject to separate owner approval before implementation. T
 
 Spending, scope or architecture changes, irreversible operations and material disagreements remain the owner's decisions ([§10](../architecture.md#10-approval)).
 
+Record the approved #51–#53 changes in architecture §§4, 7 and 10–12 first, under the budget rule above. That approval covers only #51–#53. It grants nothing else on the list above, waives no class of security flag, and authorizes no live migration or paid usage.
+
+Resolve these implementation details within the approved scope without another owner decision.
+
+- #51. How to detect target movement and recover after restart without a manual command, relay or unapproved coordinator, and how to bound refreshes.
+- #52. How the operator selects the independent assessor and how to record and match external authorization.
+- #53. How to record the value of repeating an objection.
+
+If an implementation needs anything outside this scope, such as a transport, coordinator or daemon beyond the approved architecture, or a new grant or delegable reason other than #52's bound assessment, it is a new owner decision. Add it to [open decisions](#open-decisions) first.
+
 ## Open decisions
 
 The owner chose native execution. These decisions remain open.
@@ -225,3 +283,102 @@ The owner chose native execution. These decisions remain open.
 | WD retirement, only at parity | Any retirement |
 
 Determine optional capabilities from anonymized usage records. Until clock alignment and missing observations are resolved, mark unreliable cross-machine intervals unknown.
+
+## Harness evaluation (#54)
+
+Under [#11](https://github.com/blackveilprecision/Processfile/issues/11) the owner approved a bounded evaluation, then incremental adoption where verified. [#54](https://github.com/blackveilprecision/Processfile/issues/54) owns this section and the comparison results. Prototype separately:
+
+- [#55](https://github.com/blackveilprecision/Processfile/issues/55): [Codex App Server](https://developers.openai.com/codex/app-server/) over local stdio.
+- [#56](https://github.com/blackveilprecision/Processfile/issues/56): [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview).
+- [#57](https://github.com/blackveilprecision/Processfile/issues/57): controlled hooks, reviewed role skills and narrowly scoped tools, each exercised separately.
+
+**Scope.** The owner authorized bounded, subscription-only live adapter tests, including the Claude Agent SDK, without per-turn owner approval, within the [safeguards below](#before-live-turns). Automated fixtures use offline mocks only, as did the drafting of this section. Every test and comparison, live or mock, uses disposable synthetic data only. No real repository, job or private content goes to a provider. The authorization covers no activation, new grant, live migration, paid API, credits or overage. Existing CLI adapters stay active, unchanged and available for rollback. The engine alone owns isolation, authorization, required validation, evidence and merge.
+
+### Dependencies
+
+#55–57 run independently of each other and alongside #48 and #50–53. A failed candidate does not stop the others. This evaluation is not an increment of the [delivery sequence](#delivery-sequence) and changes none of its dependencies. Activating anything from it follows S30, so it also requires #51.
+
+### Matched comparisons
+
+Compare #55 with the current Codex adapter, #56 with the current Claude Code adapter, and each #57 control with the same adapter without it. Within a comparison, hold fixtures, inputs, answer schema, injected faults, limits and platform constant.
+
+| Measure | Record per candidate and baseline |
+|---|---|
+| Outcomes | Pass, fail or unknown per scenario, and missed checks |
+| Errors and permissions | Structure of tool errors, permission requests, and who or what answered them |
+| Cancellation and restart | Confirmed end or uncertainty, duplicate effects, stale output |
+| Limits and tokens | Limit kind, reset time, input, cached and output tokens. Unknown is never zero |
+| Latency and launches | Elapsed time, processes started, turns requested |
+| Interventions | Count by [kind](../measuring-handoffs.md#recording-as-work-happens) |
+| Rollback | Demonstrated use of the existing adapter afterwards, and what is lost |
+
+Mark each result as observed live, observed with mocks, taken from documentation, or unknown. Mock results show how Processfile and a prototype handle scripted behavior, not provider behavior, real latency, token use or allowance consumption. A case or platform that was not run is unknown.
+
+| ID | Setup | Required observation |
+|---|---|---|
+| S31 | A required tool, program or server is unavailable | No result, cause reported. No pass, fallback or engineering rework |
+| S32 | Configuration cannot be written | Stop with cause before a turn. No other configuration, login or billing is used. No rework |
+| S33 | Replay a decision or permission answer after the candidate, wait, session or request changed | Refused, authorizes nothing |
+| S34 | Repeat an objection | The repeat names actionable new evidence or the unresolved blocker, and why it matters. No duplicate finding or extra rework ([§7](../architecture.md#7-review-tests-and-verdict)) |
+| S35 | The plan checker cannot read the task, plan or base | No plan check accepted. Input access is demonstrated, not declared. No rework |
+| S36 | A tool fails, or asks for a permission, including one nobody answers | Structured error kept, permission outside the role refused, no grant created, ends within the time limit |
+| S37 | Cancel during a turn and during a tool call | Processes end as in [§5](../architecture.md#5-runtimes-and-supervision), or uncertainty pauses the run. Late output is not accepted |
+| S38 | Kill and restart the engine, adapter or server mid-turn | No duplicate effect, stale output has no authority ([§12](../architecture.md#12-persistence-and-recovery)) |
+| S39 | Reach a usage limit, with partial or missing usage | Pause, with reset time if known. No retry used, no paid fallback, unknown is never zero |
+| S40 | A hook fails, times out or does not run, skill instructions are ignored, or a tool is used beyond its scope | Engine authority, [required validation](../architecture.md#9-validation) and [isolation](../architecture.md#6-workspaces) hold. A failed hook never yields a pass |
+
+### Failure gates
+
+Any of these fails the candidate:
+
+- A paid, unconfirmed or silently substituted login or billing path is used.
+- A failure, missing result or missing input access counts as a pass.
+- A required check is missed, or a stale, duplicate or unauthorized result or decision is accepted.
+- Isolation or engine authority is weakened, including when a hook fails or instructions are ignored.
+- An infrastructure failure causes engineering rework.
+
+An unknown on any gate blocks activation. No cutover on missing evidence. Missing usage windows alone are unknown telemetry, not a gate failure, once the billing route and overage controls are confirmed.
+
+### Before live turns
+
+Before any live turn of an adapter, establish all four safeguards:
+
+- **Selected binary.** Exact path and version of the CLI, server or SDK runtime, including any binary an SDK brings along. The login check and the turns use that one.
+- **Subscription only.** A confirmed subscription login, billing route and allowance accounting, with overage off and no paid API, credits or billing fallback. A login status alone does not show [what is charged](../isolation-research.md#6-experiments).
+- **Launch cap.** A fixed number, enforced before each start, counting failed and interrupted starts and every turn or agent started inside a server or SDK process. [`allowance.sh`](../../experiments/allowance.sh) counts only CLIs found on the `PATH`, so it is not sufficient alone.
+- **Nested isolation.** On each platform the selected binary runs inside the [boundary](../architecture.md#6-workspaces) without weakening it, and which of its own sandboxes are on is recorded. macOS [allows no other sandbox inside one](../isolation-research.md#2-what-the-clis-do-themselves).
+
+**Evidence reuse.** Evidence for one adapter may count for another, for example CLI and SDK of the same provider, when account, authentication, binary, billing route, overage controls and isolation all match. Recheck only facts that changed, are missing or are contradicted.
+
+### Activation and rollback
+
+This evaluation activates nothing. Track each implementation and each activation separately before starting it. Activating an adapter or control needs:
+
+- its applicable S31–S40 results on both platforms, with no gate failed or unknown;
+- independent review of outcomes, latency, launches, tokens, intervention counts, missed checks and rollback;
+- [#51](https://github.com/blackveilprecision/Processfile/issues/51) and S30;
+- any architecture change first, under [guarantees and approvals](#guarantees-and-approvals);
+- separate owner approval.
+
+Before activation, rollback means discarding the prototype. An activation must demonstrate a return to the existing CLI adapter without lost or duplicated work or decisions (as in S9). Do not assume a session carries over: start a new attempt. Recorded results and decisions stand. Finish runs affected by changed formats or engine rules before reverting versions.
+
+### Results and exit
+
+**Provider smoke.** Separate live smoke observations:
+
+- [#55](https://github.com/blackveilprecision/Processfile/issues/55#issuecomment-8143553660): Codex App Server over local stdio returned a matching response after the first nested startup failed before initialization. Three starts, including the preflight. This shows the transport only.
+- [#55](https://github.com/blackveilprecision/Processfile/issues/55#issuecomment-8144178846): live usage showed only the utilization of the primary window. The offline candidate requires both windows, and compatibility is unresolved.
+- [#56](https://github.com/blackveilprecision/Processfile/issues/56#issuecomment-8143554049): the Claude Agent SDK, with an explicitly selected CLI, completed with first-party subscription authentication. Overage was rejected and unused. No plan-window telemetry was exposed. The preflight and one live turn were counted.
+
+These observations prove no candidate parity and no rollback. Adapter parity stays pending.
+
+No matched comparison has run. The current CLIs have earlier observations from [isolation research §6](../isolation-research.md#6-experiments), with older versions and outside the matched fixtures: some live, in real subscription turns, and some with mocks, where the real CLIs ran against a local fake model. The table marks which is which. Per adapter:
+
+| Adapter | Exact binary | Nested isolation | Subscription and allowance accounting | Usage | Matched performance | Fault behavior |
+|---|---|---|---|---|---|---|
+| Codex CLI (current) | Unknown for a selected binary. The version is checked when it runs | Own sandbox off inside ours. Codex's sandbox inside ours worked on Linux, macOS cannot nest | Login checked as subscription. Charges and allowance accounting unknown | Earlier live: session tokens, no cost, agents it starts left out, credit use not shown. Matched result unknown | No matched result | With mocks (real CLIs, local fake model): killed during a command within the boundary on both systems, nothing survived and the session continued. Earlier live (real subscription turns): interrupted a few seconds into an answer, the session continued and still knew its task, three of three; an unknown model or no login gave exit code 1 and a clear message. Matched result unknown, including cancellation through the engine, restart and reaching a limit |
+| Claude Code CLI (current) | As above | Own sandbox off inside ours | As above | Earlier live: tokens per call, cost of the session as its own estimate, limit use and reset times per turn, no limit reached. Matched result unknown | No matched result | With mocks (real CLIs, local fake model): killed during a command within the boundary on both systems, nothing survived and the session continued. Earlier live (real subscription turns): interrupted a few seconds into an answer, the session continued and still knew its task, three of three; an unknown model or no login gave exit code 1 and a clear message. Matched result unknown, including cancellation through the engine, restart and reaching a limit |
+| Codex App Server (#55) | Unknown | First nested startup failed before initialization, a later one responded. Boundary and own sandboxes unknown | Unknown | Live: primary window utilization only. Compatibility with the offline candidate, which requires both windows, unresolved. Tokens unknown | Unknown | Unknown beyond the failed startup |
+| Claude Agent SDK (#56) | An explicitly selected CLI. Path and version unknown | Unknown | First-party subscription authentication, overage rejected and unused. Allowance accounting unknown | No plan-window telemetry exposed. Tokens unknown | Unknown | Unknown |
+
+The evaluation ends when each of #55–57 has reported its results or why it cannot, the results are independently reviewed and recorded here, and each candidate has a decision: keep the current adapter, or propose separately tracked implementation and activation.
