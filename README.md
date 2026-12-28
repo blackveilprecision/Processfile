@@ -326,5 +326,6 @@ The JSON keys and measure names are listed below.
 
 - [Vision](docs/vision.md): the purpose and the goals
 - [Architecture](docs/architecture.md): how it behaves, and what is guaranteed
+- [Operator scheduling](docs/operator-scheduling.md): superseded checks and stalled reviews
 - [Milestone 1a](docs/milestones/1a-mock-workflow.md) and [1b](docs/milestones/1b-real-agents.md): what works, and what comes next
 - [AGENTS.md](AGENTS.md): how to work on this repository. `sh scripts/check.sh` runs everything that has to pass
