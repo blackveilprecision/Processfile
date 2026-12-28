@@ -1,6 +1,8 @@
 # Milestone 2: distributed execution and WD parity
 
-**Planning only.** Outside the facts below, the work is proposed. This brief approves no transport, architecture, permission or behaviour change. Work Distributor (WD) stays in service. No real work moves during planning or comparison.
+The owner chose native Processfile execution to replace Work Distributor (WD). This supersedes the open route choice in the [WD assessment](../work-distributor-assessment.md#migration) and [flexibility assessment](../workflow-flexibility.md#assessment-outcome-before-22). Native delivery remains a separate backlog. WD stays in service through demonstrated parity and separate retirement approval.
+
+[The owner approved all three increments of 2.3 together](https://github.com/blackveilprecision/Processfile/issues/42#issuecomment-8135223627). Implement and measure each in order without further per-increment approval. The [other gates](#guarantees-and-approvals) still apply.
 
 The [goal](../vision.md#milestones) is to maximize verified throughput within available capacity. Independent work proceeds wherever eligible resources are free, even while another run awaits a person. A queue at full utilization can be healthy.
 
@@ -51,22 +53,78 @@ Count each independently accepted, verified change once for **verified changes p
 | Increment | Depends on | Exit evidence | Rollback |
 |---|---|---|---|
 | 2.1 Instrument handoffs before changing them | Accepted retrospective | S1–S2, baseline for idle time, interventions and throughput with gaps | Stop recording |
-| 2.2 Compare disposable routes | 2.1 record definitions | S3–S9, S22–S23, effort table and recommendation for owner decision | Discard prototype and test instance |
-| 2.3 Automatically dispatch independent reviewers, overlap review with independent checks when safe, resume eligible work after decisions | 2.1 and architecture approval below | S1 with actual overlap, S10–S11 | Restore serial execution and manual decisions, retain recorded decisions |
-| 2.4 Schedule from a durable queue across machines and gather open decisions for one later review | 2.1 and transport decision | S12–S15, S16a, S17, S22 and the 2.4 rows below | Drain to local execution or WD |
+| 2.2 Compare disposable routes. Done, see [results](#results-of-22) | 2.1 record definitions | S3–S9, S22–S23, effort table and recommendation for owner decision | Discard prototype and test instance |
+| 2.3 Automate outside reviewer dispatch, then eligible continuation, then evaluate overlap of internal review with independent checks | 2.1 baseline | S10–S11 for dispatch and continuation. S1 with actual overlap, separately | Restore serial execution, manual recovery and manual dispatch. Retain decisions |
+| 2.4 Schedule from a durable queue across machines and gather open decisions for one later review | 2.1, native foundations F1–F3 and approved architecture | S12–S15, S16a, S17, S22 and the 2.4 rows below | Drain to local execution or WD |
 | 2.5 Recover work and validate | 2.4 | S16b, S18–S20, S23 and remaining parity evidence for 1–6 | Drain as above, retain retrievable work |
 | 2.6 Complete standalone tasks and operations | 2.4–2.5 | S21 rows 7–9 | Return disposable repository to WD |
 | 2.7 Evaluate targets, quality and parity | 2.1–2.6 | S17 comparison and full S21 | Evaluation only |
 
-Start 2.2 once definitions exist. Reviewer dispatch need not wait for transport selection. Compare each behaviour change alone against baseline before introducing another. Test state changes on isolated copies. Returning dispatch to WD cannot undo a state upgrade. Today's [decisions list](../../README.md#provisional-decisions) covers provisional decisions only.
+Verify transfer of retained work and decisions before relying on WD for rollback (S9). Test state changes on isolated copies. Returning dispatch to WD cannot undo a state upgrade. Today's [decisions list](../../README.md#provisional-decisions) covers provisional decisions only.
+
+### Planning stages
+
+1. Use the [qualified results of 2.2](#results-of-22) to identify gaps. The operator prepares a narrow private architecture proposal for review and a separate native backlog.
+2. With the 2.1 baseline, deliver [#36](https://github.com/blackveilprecision/Processfile/issues/36) in the sequence below. It need not wait for native delivery.
+3. Independently, once approved, demonstrate the native foundations and follow the dependencies above for 2.4–2.7.
+
+### Dispatch and overlap in 2.3
+
+**1. Dispatch.** In settings outside the repository, the operator selects one independent reviewer external to the run. Neither repository content nor a stage can select the reviewer or grant authority. Automatically dispatch only while a reviewed candidate awaits approval and the selected reviewer's existing grant covers the repository, target and every reason ([§10](../architecture.md#10-approval)). Create or broaden no grant. Record the selection and dispatch durably under the grant-independent wait identifier. Even with multiple eligible grants, a restart or duplicate delivery, dispatch at most once per wait.
+
+The reviewer independently assesses scope and evidence and records a permitted `approve` or `fix` directly through `decide --as` with the grant-specific identifier in `--for`. Recheck the grant, action and wait at recording. Missing authority, failure, silence or material disagreement leaves the wait for a person without redispatch. Today the engine accepts the first valid decision from any eligible delegate and tracks neither dispatch nor disagreement. The architecture proposal must cover competing decisions and bounds on repeated correction and dispatch.
+
+**2. Eligible continuation.** Keep dispatch unchanged. Today `decide` records and continues the run unless another process holds it and continues instead. Add recovery if the reviewer's process exits after recording. Acquire exclusive ownership and reread the run before continuing only work still eligible under the recorded decision. Never repeat a decision or completed work. A `fix` requests bounded correction and grants no approval. Preserve limits, personal waits and pauses, including manual usage holds until separately addressed in 2.5.
+
+**3. Overlap.** Today the internal reviewer receives check results, [§12](../architecture.md#12-persistence-and-recovery) allows one active attempt per run and checks can read earlier passes' output. Overlap internal review only with demonstrably independent checks in separate [workspaces](../architecture.md#6-workspaces). Preserve check dependencies and keep conclusions that depend on pending results provisional.
+
+Exercise [§7](../architecture.md#7-review-tests-and-verdict) in S1. A pending check cannot replace a test. A reviewer may accept a named passing check on the current candidate as a replacement. A failed or missing check cannot support the replacement or a finding's closure. A required failure stops progress for repair before review can count. On refresh, discard stale conclusions and require a fresh pass on the refreshed candidate and base before relying on a replacement again. Reassess affected tests and findings in focused review if their supporting passes lapse, with full review on a new base. Require fresh review and all required checks passing on the final candidate and base before merge.
+
+**Measurement.** Use [the same measures](#measuring) on matched scope, complexity, risk and capacity. Compare each increment with its immediate predecessor before introducing the next.
+
+| Change | Comparison | Report |
+|---|---|---|
+| Dispatch | Manual dispatch in 2.1, same continuation and serial checks | Wait to request, request to reviewer start, review duration, owner interventions, refusals, duplicate or misattributed decisions |
+| Eligible continuation | Automatic dispatch with existing continuation, still serial | Decision record to next start, manual recoveries, missed or duplicate work, unauthorized resumptions |
+| Overlap | Serial checks then review with identical automatic dispatch and continuation | Combined review and check elapsed time, end-to-end time, discarded or repeated reviews, findings and defects |
+
+**Rollback.** Disable overlap to restore checks then review. Disable automatic recovery to use manual `resume` for eligible unattended runs. Disable dispatch to handle waits manually. Recorded decisions stand, and withdrawing a grant prevents future decisions under it. Finish runs affected by changed formats or engine rules before reverting versions.
+
+**Serial fallback.** If independence, safety or benefit is unproven, stay serial. S10–S11 can establish dispatch and continuation separately. Neither mock nor serial runs satisfy actual S1 overlap. Independent later work can proceed. Report S1 as pending in 2.7 unless the owner drops it.
+
+### Native delivery dependencies
+
+Conditional on approval and limited to disposable fixtures. Each foundation depends on the one before. No real task runs natively until all three pass on both platforms and pass independent review.
+
+| Foundation | Gap from 2.2 | Exit evidence |
+|---|---|---|
+| F1 Isolation and termination | Neighbouring markers exposed, test write allowed | Separately reviewed boundary. Repeat S8 marker and termination checks |
+| F2 Complete artifact return | Local transfer only | S3–S4 across separate stores. Verify every [required return](#disposable-comparison) by digest or commit, including retained commits and uncommitted work |
+| F3 Ownership and recovery | No full coordinator recovery, replacement enforcement unknown, incomplete write blocked replay | S5–S7 and S23 across separate stores. Resolve ownership and termination before retry, and reconcile retained receipts and incomplete writes |
+
+F3 covers single jobs. Queue recovery and the remaining recovery scenarios stay in 2.5. Disk admission, absent natively, stays in 2.4 (S22).
 
 ## Disposable comparison
 
-Run the same mock stage through WD's existing API and a disposable native worker prototype. Hold inputs, schema, observations and faults constant. Reuse the mock runtime, fake agents or shell commands and [fault points](../../src/fault.rs). Whether a WD shell turn suffices is open. Use no operational instance, credentials, subscription turns or real jobs. Merge no prototype code.
+The original 2.2 comparison called for the following. Run the same mock stage through WD's existing API and a disposable native worker prototype. Hold inputs, schema, observations and faults constant. Reuse the mock runtime, fake agents or shell commands and [fault points](../../src/fault.rs). Whether a WD shell turn sufficed was open then. Use no operational instance, credentials, subscription turns or real jobs. Merge no prototype code.
 
 Require durable return of the schema-valid typed result, artifact with inputs and executions, candidate commit, §6 retained work, logs, flags and usage (null when unknown). Verify each by digest or commit. Test isolation explicitly because [WD agent turns](../work-distributor-assessment.md#decisions) bypass permission checks.
 
 For each route and parity area record demonstrated support, gaps, estimated effort with uncertainty, required WD changes and rollback evidence. Record WD changes as costs only. Use the comparison to identify gaps, without making benchmark claims.
+
+### Results of 2.2
+
+Historical record of [#41](https://github.com/blackveilprecision/Processfile/issues/41), accepted with qualifications by [independent recheck](https://github.com/blackveilprecision/Processfile/issues/41#issuecomment-8132707818). It is disposable mock evidence, with no benchmark, adoption or parity claim. Neither route passed all operating requirements. Both options were left open then. The direction above came later.
+
+- **Return (S3).** The native prototype returned the full record, a verified bundle and a dirty file locally. WD reported the candidate's identity but did not return its Git object. The large WD response stopped at 16,000 characters. Offline reconstruction verified all 65,910 characters locally only.
+- **Recovery (S4–S7).** WD worker and coordinator restarts were tested separately. A pending report survived coordinator restart before acknowledgment. Natively only supervisor replacement and local consumer restart were shown. Actual replacement enforcement is unknown.
+- **Isolation (S8).** Both routes exposed synthetic neighbouring markers and allowed a test write. High severity, resolve before any real task on either experimental path. Later observations from the affected executions were excluded.
+- **Rollback (S9).** The native candidate, uncommitted bytes and decision were verified on both platforms, with harness-supplied decision storage and restoration on one filesystem. WD returned the candidate identity, but fetching from the disposable origin did not retrieve the Git object. Switching back requires a verified transfer path. Full rollback remains unverified.
+- **Disk (S22).** On Linux WD queued below its floor, but admitted jobs whose modeled growth exceeds capacity. The native prototype has no admission.
+- **Publication (S23).** On Linux WD yielded one verified report once space returned. Under a process-local file limit, failed native writes produced no accepted invalid result, but an empty staging file blocked replay. Medium, resolve before any real use of that prototype.
+- **macOS.** Fresh WD completion remains unknown because the outer sandbox prevented process observation.
+
+The effort ranges in #41 cover only the next demonstrations. Confidence is low and the ranges overlap, so they cannot be added.
 
 ## Acceptance scenarios
 
@@ -74,7 +132,7 @@ Use disposable work throughout. Record failures and gaps on both routes in 2.2.
 
 | ID | Setup | Required observation | Increment |
 |---|---|---|---|
-| S1 | Overlap review and checks, delay decision, resume | Show all measures and records, count overlap once, explain missing intervals. Use mock overlap for the baseline. In 2.3 verify actual concurrency and require fresh review and all required checks passing on the final candidate and base before merge (§11). | 2.1, 2.3 |
+| S1 | Overlap review and checks, delay decision, resume | Show all measures and records, count overlap once, explain missing intervals. Use mock overlap for the baseline. In 2.3 exercise pending, passing, failing and refreshed replacement checks, verify actual concurrency and require fresh review and all required checks passing on the final candidate and base before merge (§11). Serial execution leaves actual overlap pending. | 2.1, 2.3 |
 | S2 | Unknown time spans threshold | Inconclusive with U and coverage | 2.1 |
 | S3 | Return complete, partial and text-only evidence | Only a complete, verified return qualifies | 2.2 |
 | S4 | Duplicate delivery and acknowledgment | One accepted result, no rerun | 2.2 |
@@ -83,8 +141,8 @@ Use disposable work throughout. Record failures and gaps on both routes in 2.2.
 | S7 | Lose worker after delivery before acknowledgment, restart coordinator | Redelivery has one effect | 2.2 |
 | S8 | Probe isolation on each platform | Other runs, state and hidden secrets inaccessible, unauthorized writes refused or detected. Record differences. | 2.2 |
 | S9 | Switch back mid-task | No lost or duplicated work or decisions | 2.2, 2.6 |
-| S10 | Dispatch independent delegate under existing grant, restart or duplicate delivery during decision and resumption | Reviewer records directly, one correctly attributed decision, no duplicate work | 2.3 |
-| S11 | Change candidate, fail check, withdraw grant before recording or require person | Each blocks unauthorized progress | 2.3 |
+| S10 | Dispatch while several independent delegates have eligible grants. Restart or duplicate delivery during dispatch, decision and resumption | Only the operator-selected reviewer receives one dispatch for the wait and records directly with the grant-specific decision identifier. After reviewer exit, verify one correctly attributed decision and one eligible continuation without duplicate work. On failure, silence or material disagreement, leave the wait for a person without dispatching another delegate. | 2.3 |
+| S11 | Replay a stale identifier, change candidate, fail a check, withdraw the grant before recording, require a person or pause before continuation | Each blocks unauthorized progress | 2.3 |
 | S12 | Fill eligible hosts | Queue without overcommit, dispatch on release, expected wait | 2.4 |
 | S13 | Repeat with justified reservation | Same outcome, release when need ends | 2.4 |
 | S14 | Lose host | Skipping an eligible idle host without policy cause is avoidable. No suitable alternative means a constraint. Missing evidence means unknown. | 2.4 |
@@ -109,7 +167,7 @@ Better diagnostics alone leave misclassification possible. Pair them with eligib
 
 ## Parity evidence
 
-Apply every [parity requirement](../work-distributor-assessment.md#parity-requirements) in full on both platforms. These are proposed demonstrations, none completed here. Run the macOS suite outside a Processfile check.
+Apply every [parity requirement](../work-distributor-assessment.md#parity-requirements) in full on both platforms. All proposed demonstrations remain open. The 2.2 observations establish no parity. Run the macOS suite outside a Processfile check.
 
 | Requirement | Increment | Linux | macOS |
 |---|---|---|---|
@@ -139,16 +197,31 @@ Preserve independent [review](../architecture.md#7-review-tests-and-verdict), au
 - [§11](../architecture.md#11-base-movement-and-merge) Base and merge
 - [§12](../architecture.md#12-persistence-and-recovery) Ownership and evidence
 
-Obtain owner approval before implementing any of the following. Record architectural changes first in `architecture.md` within its budget.
+Record architectural changes first in `architecture.md` within its budget. With little room left, the proposal must identify what to condense without losing guarantees or ask the owner to decide.
 
-- Transport, dispatch, coordinator, queue or worker
-- Concurrent attempts or overlapping review and checks
+The following remain subject to separate owner approval before implementation. The native direction grants none of these approvals.
+
+- Transport, distributed dispatch, coordinator, queue or worker
+- Concurrent attempts or overlapping review and checks beyond 2.3
 - Remote supervision, workspaces, boundaries, machine access, network exposure or login handling
 - Distributed ownership, delivery, state or upgrades
-- Outside reviewer dispatch, broader or new grants or delegable reasons
+- Outside reviewer dispatch beyond 2.3, broader or new grants or delegable reasons
 - Automatic usage resumption or retry changes
-- WD changes, operational access or real [migration](../work-distributor-assessment.md#migration)
+- WD changes, operational access or real [migration](../work-distributor-assessment.md#migration), and separately WD retirement
+
+Spending, scope or architecture changes, irreversible operations and material disagreements remain the owner's decisions ([§10](../architecture.md#10-approval)).
 
 ## Open decisions
 
-After 2.2, choose WD API or native worker. Determine optional capabilities from anonymized usage records. Decide whether and how to overlap review and checks, define routine eligibility, assess target adoption and select the retry remedy. Until clock alignment and missing observations are resolved, mark unreliable cross-machine intervals unknown. Consider WD retirement separately only at parity.
+The owner chose native execution. These decisions remain open.
+
+| Decision | Needed before |
+|---|---|
+| Routine eligibility rubric | Collecting a comparable baseline |
+| Retain overlap or stay serial based on safety and measurements | Adopting overlap after evaluation |
+| Native boundary, transport, delivery and ownership | F1–F3, then 2.4 |
+| Retry remedy, after S19 | Changing retries |
+| Target adoption | Concluding 2.7 |
+| WD retirement, only at parity | Any retirement |
+
+Determine optional capabilities from anonymized usage records. Until clock alignment and missing observations are resolved, mark unreliable cross-machine intervals unknown.
