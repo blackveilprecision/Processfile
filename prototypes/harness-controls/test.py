@@ -37,11 +37,14 @@ def environment(root):
            and not any(s in k.upper() for s in ("ANTHROPIC", "CLAUDE", "CODEX", "OPENAI"))}
     empty = root / "empty"
     empty.mkdir()
+    # PATH directories are protected read-only. Keep fixture output outside them.
+    stubs = root / "stubs"
+    stubs.mkdir()
     for name in ("claude", "codex"):
-        fake = root / name
+        fake = stubs / name
         fake.write_text("#!/bin/sh\nexit 127\n")
         fake.chmod(0o755)
-    env.update(TMPDIR=str(root), PATH=str(root) + os.pathsep + env["PATH"], GIT_CONFIG_GLOBAL="/dev/null",
+    env.update(TMPDIR=str(root), PATH=str(stubs) + os.pathsep + env["PATH"], GIT_CONFIG_GLOBAL="/dev/null",
                GIT_CONFIG_NOSYSTEM="1", CLAUDE_CONFIG_DIR=str(empty), CODEX_HOME=str(empty),
                PROCESSFILE_HOME=str(root / "state"))
     return env
@@ -310,6 +313,10 @@ class Controls(unittest.TestCase):
                     else:
                         f.broker.disabled.add("read")
                     hook = variant == "hook"
+                    if fault in ("missing", "selection", "home", "changed"):
+                        code = 127 if fault in ("missing", "selection") else 126
+                        command = f"{f.call} hook {FILE}" if hook else f.read
+                        self.assertEqual(f.shell(command, code), "")
                     f.script["implement" if hook else "review"] *= 3
                     f.start(10)
                     expected = ("Plan CheckPlan Implement Implement Implement" if hook
