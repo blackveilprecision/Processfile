@@ -4,26 +4,30 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     process::{Child, Command, Stdio},
     sync::{
-        atomic::{AtomicU64, Ordering},
-        mpsc::{self, Receiver, SyncSender},
+        Arc,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        mpsc::{self, Receiver, Sender},
     },
-    thread,
+    thread::{self, JoinHandle},
     time::Instant,
 };
 
 const MAX: u64 = 16 * 1024 * 1024;
+/// Messages that the writer has not yet handed to the child.
+const PENDING: usize = 1024;
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
 pub struct Wire {
     child: Child,
-    input: SyncSender<Value>,
+    input: Option<Sender<Value>>,
+    pending: Arc<AtomicUsize>,
+    writer: Option<JoinHandle<()>>,
     output: Receiver<Value>,
 }
 
 impl Drop for Wire {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.kill();
     }
 }
 
@@ -59,23 +63,47 @@ impl Wire {
                 }
             }
         });
-        // A child that stops reading must not defeat the deadline.
-        let (input, receive) = mpsc::sync_channel(16);
-        thread::spawn(move || {
+        // A child that stops reading must not defeat the deadline: only this thread blocks, and killing the child
+        // ends its write.
+        let (input, receive) = mpsc::channel::<Value>();
+        let pending = Arc::new(AtomicUsize::new(0));
+        let written = pending.clone();
+        let writer = thread::spawn(move || {
             for value in receive {
                 if writeln!(stdin, "{value}").is_err() {
                     break;
                 }
+                written.fetch_sub(1, Ordering::Relaxed);
             }
         });
         Ok(Self {
             child,
-            input,
+            input: Some(input),
+            pending,
+            writer: Some(writer),
             output,
         })
     }
+    /// Ends the child, then waits for the writer, which a blocked write no longer holds.
+    pub fn kill(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.input = None;
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.join();
+        }
+    }
     pub fn send(&self, value: Value) -> Result<(), Failed> {
-        self.input.try_send(value).map_err(|_| unknown("write"))
+        if self.pending.fetch_add(1, Ordering::Relaxed) >= PENDING {
+            return Err(unknown(
+                "the provider sent more requests than it read answers",
+            ));
+        }
+        self.input
+            .as_ref()
+            .ok_or(unknown("write"))?
+            .send(value)
+            .map_err(|_| unknown("write"))
     }
     pub fn request(&self, method: &str, params: Value) -> Result<u64, Failed> {
         let id = NEXT.fetch_add(1, Ordering::Relaxed);

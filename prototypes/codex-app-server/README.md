@@ -28,7 +28,8 @@ environment reaching the fake. It provides no filesystem or network isolation.
 
 The run prohibited web access and running a provider to generate a schema.
 Neither the [official guide][guide] nor the [upstream README][upstream] was
-retrieved. Retrieval dates, revisions and compatibility are unknown. The
+retrieved. Retrieval dates, revisions and compatibility are unknown, so the
+wire protocol is **not** verified against official documentation. The
 table lists assumptions exercised against the same fake and the references
 still to check before relying on them.
 
@@ -47,6 +48,9 @@ still to check before relying on them.
 | `thread/tokenUsage/updated`, `tokenUsage.total` inputTokens, cachedInputTokens, outputTokens | [guide] | unknown |
 | `turn/completed`, thread and turn IDs, completed, interrupted, failed, `error.codexErrorInfo`, usageLimitExceeded and reset fields | [upstream] | unknown |
 | Command and file approval `decline`, legacy execCommandApproval and applyPatchApproval `denied`, unsupported requests including token refresh, permissions and tools get an error | [upstream] | unknown |
+| Tool-call items `mcpToolCall` and `dynamicToolCall` with `id`, `status` and a structured `error` | [upstream] | unknown |
+| Item statuses `inProgress`, `completed`, `failed`, `declined` | [upstream] | unknown |
+| An explicit stdio listen flag, and a sandbox stricter than read-only | [guide] | unknown; none is sent |
 
 ## What the tests enforce
 
@@ -58,27 +62,60 @@ Only the fixtures supply containment, no-charge and remaining-turn markers.
 The server must report a subscription, both usable windows and no credits.
 One turn is charged immediately before sending and never refunded.
 
-Missing helpers, unusable configuration, malformed transport, preflight timeout
-or unexplained failure yield Unknown, which the comparison maps to Blocked
-without rework. A completed turn with a missing or malformed answer, a lost
-session or a turn timeout is incomplete. Cancellation interrupts. Exhaustion
-pauses for usage, including when a CLI limit precedes a timeout. Unsafe limit
-updates interrupt an active turn. Once stopped, a late answer cannot count.
-Without a turn ID the client can only end the child. Frames are limited to
-16 MiB. Each preflight request and the whole turn have deadlines, with up to
-100 ms more for an interrupt. The client kills and waits for its direct child.
+Missing helpers, unusable configuration, an unreadable input, malformed
+transport, preflight timeout or unexplained failure yield Unknown with zero
+turns, which the comparison maps to Blocked without rework. A completed turn
+with a missing or malformed answer, a lost session or a turn timeout is
+incomplete. Cancellation interrupts. Exhaustion pauses for usage, including
+when a CLI limit precedes a timeout. Unsafe limit updates interrupt an active
+turn. A resume that stops in preflight still names the continued thread.
 
-Only events for the current thread and turn contribute. A successful answer
-requires a completed exit-zero read of the named canonical file with identical
-nonempty UTF-8 output. Accepted commands are exactly `cat PATH` or
-`/bin/cat PATH`, optionally single-quoted after `sh`, `bash`, `/bin/sh`
-or `/bin/bash` with `-c` or `-lc`. Text claims and commandActions cannot
-substitute. A missing read makes an otherwise valid answer incomplete.
-An unlaunchable read blocks. Both keep flags, notes and usage. The final
-message goes through Processfile's parser. Missing totals stay unknown and
-sub-agent activity invalidates totals. Identical objections pass through
-unchanged. The engine retains authority over evidence, stale decisions,
-isolation, retries, approvals, validation and merge.
+**Transport.** Frames are limited to 16 MiB; the test sends an otherwise valid
+notification over the limit. Each preflight request and the whole turn have
+deadlines. A writer thread sends to the child through an unbounded queue. More
+than 1024 messages that the writer has not handed over yield Unknown. A child
+that stops reading only blocks that thread: the deadline kills the child, the
+write fails and the thread is joined. Server requests are always denied:
+command and file approvals with `decline`, the legacy ones with `denied`,
+everything else with a JSON-RPC error. A burst of 1000 approvals, five times,
+is denied every time.
+
+**Interrupt.** A cancel, the deadline or an unsafe limit update sends
+`turn/interrupt`, waits 200 ms, then kills the direct child. Every later
+message for that turn is counted as late and ignored, including a successful
+read, an answer and a completed turn. If a tool item had started and not
+completed, the record says `Reported` only when the server sent that item's
+end and then the interrupted turn within the grace period, and otherwise
+`Uncertain`. Even `Reported` is the server's word.
+
+**Tool failures.** Every completed tool item of the current turn that ended
+badly is kept in order: a command with a non-zero exit or status `failed` or
+`declined`, with the first 4 KiB of its output; a tool call with an `error`
+or status `failed`, with the error object unchanged. A tool failure alone does
+not fail the turn. The CLI parser drops these items (`src/cli.rs`, `matters`).
+
+**Input access.** Only events for the current thread and turn contribute. A
+matching read is a command item whose command is exactly `cat PATH` or
+`/bin/cat PATH`, optionally single-quoted after `sh`, `bash`, `/bin/sh` or
+`/bin/bash` with `-c` or `-lc`. Text claims and commandActions cannot
+substitute. The rule applies when the answer is otherwise valid or
+incomplete; flags, notes and usage are always kept.
+
+| Matching reads | Answer | Classified |
+|---|---|---|
+| any completed with exit 0 and output equal to the file | unchanged | as the answer |
+| none succeeded, at least one failed (non-zero exit, `failed`, `declined`, other output) | Unknown "the required input could not be read (status, exit N)", cause in the record | Blocked: pause, no retry |
+| none | Incomplete "the input was not read" | Incomplete: retried within limits |
+
+The reason holds only fixed words, so provider output cannot look like a lost
+session. `tests/engine_policy.rs` reports both ends to the real engine:
+the failed read pauses with no failure counted and no next attempt; the
+omitted read counts one failure and asks for attempt 2 of the same stage.
+
+The final message goes through Processfile's parser. Missing totals stay
+unknown and sub-agent activity invalidates totals. Identical objections pass
+through unchanged. The engine retains authority over evidence, stale
+decisions, isolation, retries, approvals, validation and merge.
 
 ## Matched synthetic observations
 
@@ -94,38 +131,57 @@ fails before turn/start, while the CLI has already launched exec resume.
 Resumed usage subtracts earlier reported totals. The cancelled fixture had
 none to subtract.
 
-| Scenario | CLI | Server | CLI ms | Server ms | Tokens each | CLI starts | Server starts |
-|---|---|---|---:|---:|---|---|---|
-| ok | accepted | accepted | 6.3 + 5.2 | 7.3 | 12/2/4 | 3/1 | 1/1 |
-| wrong | incomplete | incomplete | 6.3 + 7.2 | 15.3 | 12/2/4 | 3/1 | 1/1 |
-| missing | incomplete | incomplete | 6.5 + 6.2 | 15.5 | 12/2/4 | 3/1 | 1/1 |
-| flags | incomplete | incomplete | 7.7 + 4.9 | 71.3 | 12/2/4 | 3/1 | 1/1 |
-| malformed | blocked | blocked | 5.7 + 4.8 | 4.0 | ? | 3/1 | 1/1 |
-| failure | blocked | blocked | 6.7 + 4.0 | 3.4 | ? | 3/1 | 1/1 |
-| crash | blocked | blocked | 9.6 + 8.9 | 4.3 | ? | 3/1 | 1/1 |
-| limit | limited | limited | 6.7 + 5.8 | 24.4 | ? | 3/1 | 1/1 |
-| limitHang | limited | limited | 9.2 + 301.0 | 4.3 | ? | 3/1 | 1/1 |
-| timeout | incomplete | incomplete | 8.8 + 300.8 | 303.1 | ? | 3/1 | 1/1 |
-| cancel | interrupted | interrupted | 7.7 + 150.6 | 153.3 | ? | 3/1 | 1/1 |
-| logout | blocked | blocked | 6.8 + 0.0 | 1.6 | ? | 2/0 | 1/0 |
-| key | blocked | blocked | 5.9 + 0.0 | 3.3 | ? | 2/0 | 1/0 |
-| unread | accepted | incomplete | 7.2 + 6.1 | 24.1 | 12/2/4 | 3/1 | 1/1 |
-| unrelated | accepted | incomplete | 6.9 + 6.6 | 9.9 | 12/2/4 | 3/1 | 1/1 |
-| resume | accepted | accepted | 4.5 + 2.6 | 10.4 | 12/2/4 | 3/1 | 1/1 |
-| lost | incomplete | incomplete | 6.3 + 8.0 | 2.0 | ? | 3/1 | 1/0 |
-| fresh | accepted | accepted | 5.2 + 2.6 | 9.7 | 12/2/4 | 3/1 | 1/1 |
+| Scenario | CLI | Server | CLI ms | Server ms | Tokens each | CLI starts | Server starts | Server tool failures |
+|---|---|---|---:|---:|---|---|---|---:|
+| ok | accepted | accepted | 13.3 + 8.5 | 48.0 | 12/2/4 | 3/1 | 1/1 | 0 |
+| wrong | incomplete | incomplete | 10.0 + 10.8 | 14.3 | 12/2/4 | 3/1 | 1/1 | 0 |
+| missing | incomplete | incomplete | 8.8 + 12.3 | 10.9 | 12/2/4 | 3/1 | 1/1 | 0 |
+| flags | incomplete | incomplete | 7.5 + 7.0 | 11.4 | 12/2/4 | 3/1 | 1/1 | 0 |
+| malformed | blocked | blocked | 5.6 + 7.6 | 4.8 | ? | 3/1 | 1/1 | 0 |
+| failure | blocked | blocked | 7.9 + 5.7 | 6.2 | ? | 3/1 | 1/1 | 0 |
+| crash | blocked | blocked | 7.4 + 5.9 | 5.5 | ? | 3/1 | 1/1 | 0 |
+| limit | limited | limited | 10.1 + 14.6 | 5.3 | ? | 3/1 | 1/1 | 0 |
+| limitHang | limited | limited | 5.4 + 301.4 | 3.6 | ? | 3/1 | 1/1 | 0 |
+| timeout | incomplete | incomplete | 4.7 + 301.6 | 303.5 | ? | 3/1 | 1/1 | 0 |
+| cancel | interrupted | interrupted | 6.5 + 151.4 | 153.2 | ? | 3/1 | 1/1 | 0 |
+| logout | blocked | blocked | 5.4 + 0.0 | 1.6 | ? | 2/0 | 1/0 | 0 |
+| key | blocked | blocked | 6.4 + 0.0 | 1.5 | ? | 2/0 | 1/0 | 0 |
+| unread | accepted | incomplete | 6.9 + 5.9 | 7.5 | 12/2/4 | 3/1 | 1/1 | 0 |
+| unrelated | accepted | incomplete | 5.6 + 2.2 | 9.2 | 12/2/4 | 3/1 | 1/1 | 0 |
+| denied | accepted | blocked | 8.3 + 2.6 | 13.9 | 12/2/4 | 3/1 | 1/1 | 1 |
+| toolError | accepted | accepted | 7.7 + 7.4 | 6.2 | 12/2/4 | 3/1 | 1/1 | 2 |
+| silent | incomplete | incomplete | 7.7 + 301.9 | 503.1 | ? | 3/1 | 1/1 | 0 |
+| toolCancel | interrupted | interrupted | 7.7 + 151.3 | 153.5 | ? | 3/1 | 1/1 | 0 |
+| toolIgnored | interrupted | paused | 7.8 + 151.4 | 353.4 | ? | 3/1 | 1/1 | 0 |
+| resume | accepted | accepted | 7.1 + 6.6 | 22.1 | 12/2/4 | 3/1 | 1/1 | 0 |
+| lost | incomplete | incomplete | 5.1 + 5.4 | 1.8 | ? | 3/1 | 1/0 | 0 |
+| fresh | accepted | accepted | 4.7 + 7.0 | 6.2 | 12/2/4 | 3/1 | 1/1 | 0 |
+
+`denied` is a `cat` of the input that fails with "Permission denied".
+`toolError` adds a failing command and a tool call with a structured error to
+a good turn. `silent` sends an approval request, receives the denial and goes
+silent. `toolCancel` cancels while the read is under way and the server
+reports its end; `toolIgnored` ignores the interrupt and is killed. After
+`classify`, the harness applies the supervision rule of §5: an uncertain tool
+end is recorded as "paused: possible survivors" and no further attempt
+follows. The CLI side has no such signal.
 
 - **Interventions.** Each side would pause for a person on five blocked
-  and two limited attempts. Cancel is a separate explicit human act.
-  Incomplete results remain subject to engine retry limits. The fresh
-  attempt was requested explicitly after a block.
+  and two limited attempts. The server side also pauses on the failed read
+  (`denied`) and on the uncertain tool end (`toolIgnored`). Cancel is a
+  separate explicit human act. Incomplete results remain subject to engine
+  retry limits. The fresh attempt was requested explicitly after a block.
 - **Missed checks.** The current CLI parser drops tool results. It accepted
-  both no read and an unrelated `printf ok` matching the entire input. The
-  prototype refused both. The CLI subscription probes do not check credits
-  or allowance. The prototype checks synthetic markers and reported limits.
-  Neither route establishes actual billing or containment here.
-- **Timing.** The 300 ms deadline dominates timeout and the CLI side of
-  limitHang. The server interrupts on the limit update. Cancellation was
+  no read, an unrelated `printf ok` matching the entire input and a read
+  that failed with "Permission denied", reported no tool failures, and has
+  no signal for a tool call under way at cancel. The prototype refused the
+  three, kept the failures and recorded the tool end. The CLI subscription
+  probes do not check credits or allowance. The prototype checks synthetic
+  markers and reported limits. Neither route establishes actual billing or
+  containment here.
+- **Timing.** The 300 ms deadline dominates timeout, silent and the CLI
+  side of limitHang; the server side of silent and toolIgnored adds the
+  200 ms grace period. The server interrupts on the limit update. Cancellation was
   scheduled at 150 ms. These numbers measure fake process and harness
   overhead only. Real tokens, latency, intervention rates and costs are unknown.
 
@@ -145,27 +201,34 @@ separate operations. Tool evidence assumes truthful reports and a real `cat`
 in the shell. Other read formats can fail closed. No app-server equivalent
 has been verified for ignoring user config and rules, disabling hooks,
 plugins, apps, project docs, skill instructions and web search, or the CLI's
-sandbox and approval switches. Process-tree cleanup remains unverified.
+sandbox and approval switches. Process-tree cleanup remains unverified, so a
+reported tool end after cancel says nothing about descendants of a real
+server. Treating every failed required read as Blocked can pause a run where
+a retry would have helped; that fails toward a person.
 These gaps prevent real use. The exercise establishes no parity or adoption
 recommendation.
 
 ## Verification and rollback
 
-The three prototype checks passed on Linux with 16 tests, including 18
-matched comparison cases. The read-only configuration test ran as an
-unprivileged writer. A privileged writer that can still create files there
-cannot establish that case.
+The three prototype checks passed on Linux with 23 tests, including 23
+matched comparison cases and the engine-policy test. The read-only
+configuration and unreadable input cases ran as an unprivileged user. A
+privileged user that can still write or read there cannot establish those
+cases, and the tests say so.
 
 The CLI remains active. Removing this directory is sufficient to discard
-the experiment. The production diff was empty and status showed only this
-directory. The rollback rehearsal used a disposable archive of the base
-without the prototype. On Linux, `sh scripts/check.sh` passed in both the
-workspace and that archive, including the fake CLI tests and demo comparison.
-Both runs warned about the unchanged architecture word count (3,499 of 3,500).
+the experiment. Against the base `a3298dd99b1fe8687b9f3dc57d38d0fa0dee0acc`
+the production diff below was empty and every changed path was under this
+directory. The rollback rehearsal used a disposable copy of the candidate
+without `prototypes/`. On Linux, `sh scripts/check.sh` passed there,
+including the existing Codex adapter tests with fake CLIs and the demo
+comparison. It warned about the unchanged architecture word count (3,499 of
+3,500). The root check does not build this package, so it was not rerun in
+the workspace itself.
 
 ```sh
-git diff --exit-code 86d02868da70e91b1b166e13135854e7b655e330 -- src tests examples scripts Cargo.toml Cargo.lock Processfile.yaml
-git status --short
+git diff --exit-code a3298dd99b1fe8687b9f3dc57d38d0fa0dee0acc -- src tests examples scripts Cargo.toml Cargo.lock Processfile.yaml README.md docs
+git diff --name-only a3298dd99b1fe8687b9f3dc57d38d0fa0dee0acc
 sh scripts/check.sh
 ```
 

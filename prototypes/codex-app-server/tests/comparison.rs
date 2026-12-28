@@ -1,5 +1,5 @@
 mod common;
-use common::Case;
+use common::{Case, adapter::ToolEnd, classify};
 use processfile::{
     artifact::{Ending, Usage},
     boundary::Boundary,
@@ -13,32 +13,12 @@ use processfile::{
 use serde_json::json;
 use std::{
     fs::{self, File},
+    os::unix::fs::PermissionsExt,
     process::Command,
     thread,
     time::{Duration, Instant},
 };
 
-// Mirror executor.rs:937-955. The adapter itself never decides an End.
-fn classify(
-    ending: Ending,
-    answer: Result<Answer, Failed>,
-    continues: bool,
-    stderr: &str,
-) -> Result<(), End> {
-    match (ending, answer) {
-        (Ending::Cancelled | Ending::Unseen, _) => Err(End::Interrupted),
-        (_, Err(Failed::UsageLimited { resets_at })) => Err(End::UsageLimited { resets_at }),
-        (Ending::TimedOut, _) => Err(End::Incomplete("the time limit was reached".into())),
-        (_, Err(Failed::Incomplete(reason))) => Err(End::Incomplete(reason)),
-        (_, Err(Failed::Unknown(reason)))
-            if continues && (cli::lacks_session(&reason) || cli::lacks_session(stderr)) =>
-        {
-            Err(End::Incomplete("lost session".into()))
-        }
-        (_, Err(Failed::Unknown(reason))) => Err(End::Blocked(reason)),
-        (_, Ok(_)) => Ok(()),
-    }
-}
 #[test]
 fn classification() {
     let lost = "no rollout found for thread id";
@@ -104,19 +84,27 @@ struct Sample {
     turn: Duration,
     starts: usize,
     turns: usize,
+    /// §5, which production enforces through the supervisor: a tool call may have survived the cancel.
+    paused: bool,
+    tool_failures: usize,
 }
 impl Sample {
     fn resume(&self) -> Option<&str> {
-        if matches!(
-            self.failure,
-            Some(End::Interrupted | End::UsageLimited { .. })
-        ) {
+        if !self.paused
+            && matches!(
+                self.failure,
+                Some(End::Interrupted | End::UsageLimited { .. })
+            )
+        {
             self.session.as_deref()
         } else {
             None
         }
     }
     fn label(&self) -> &'static str {
+        if self.paused {
+            return "paused";
+        }
         match self.failure {
             None => "accepted",
             Some(End::Incomplete(_)) => "incomplete",
@@ -251,6 +239,8 @@ fn pair(c: &mut Case, previous: Option<&[Sample; 2]>) -> [Sample; 2] {
         failure,
         session: o.read.session,
         usage: o.read.usage,
+        paused: matches!(o.record.tool_end, ToolEnd::Uncertain(_)),
+        tool_failures: o.record.tool_failures.len(),
         ..Default::default()
     };
     for v in &c.log()[offset..] {
@@ -356,6 +346,11 @@ fn comparison() {
         ("key", "blocked", "blocked"),
         ("unread", "accepted", "incomplete"),
         ("unrelated", "accepted", "incomplete"),
+        ("denied", "accepted", "blocked"),
+        ("toolError", "accepted", "accepted"),
+        ("silent", "incomplete", "incomplete"),
+        ("toolCancel", "interrupted", "interrupted"),
+        ("toolIgnored", "interrupted", "paused"),
         ("resume", "accepted", "accepted"),
         ("lost", "incomplete", "incomplete"),
         ("fresh", "accepted", "accepted"),
@@ -398,8 +393,19 @@ fn comparison() {
             (3, 1, 1, 1)
         };
         assert_eq!((a.starts, a.turns, b.starts, b.turns), starts);
+        // The CLI parser drops tool items, so it can report none.
+        let failures = match name {
+            "toolError" => 2,
+            "denied" => 1,
+            _ => 0,
+        };
+        assert_eq!(b.tool_failures, failures, "{name}");
+        if b.paused {
+            // No further attempt in this scenario.
+            assert_eq!(b.resume(), None);
+        }
         println!(
-            "| {name} | {cli} | {app} | {:.1} + {:.1} | {:.1} | {} | {}/{} | {}/{} |",
+            "| {name} | {cli} | {app} | {:.1} + {:.1} | {:.1} | {} | {}/{} | {}/{} | {} |",
             a.probes.as_secs_f64() * 1000.,
             a.turn.as_secs_f64() * 1000.,
             b.turn.as_secs_f64() * 1000.,
@@ -407,25 +413,50 @@ fn comparison() {
             a.starts,
             a.turns,
             b.starts,
-            b.turns
+            b.turns,
+            b.tool_failures
         );
     }
 }
 
 #[test]
 fn infrastructure_pauses_without_rework() {
-    for missing_helper in [true, false] {
+    for case in ["helper", "file", "readonly", "input"] {
         let mut c = Case::new("ok");
-        if missing_helper {
-            c.app
+        match case {
+            "helper" => c
+                .app
                 .helpers
-                .push(common::adapter::Binary(c.dir.join("absent"), [0; 32]));
-        } else {
-            c.app
-                .env
-                .insert("CODEX_HOME".into(), c.app.input.display().to_string());
+                .push(common::adapter::Binary(c.dir.join("absent"), [0; 32])),
+            "file" => {
+                c.app
+                    .env
+                    .insert("CODEX_HOME".into(), c.app.input.display().to_string());
+            }
+            _ => {
+                let path = if case == "readonly" {
+                    c.dir.join("config")
+                } else {
+                    c.app.input.clone()
+                };
+                let mode = if case == "readonly" { 0o500 } else { 0o000 };
+                fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+                if fs::read_dir(&path).is_ok() && tempfile::tempfile_in(&path).is_ok()
+                    || case == "input" && fs::read(&path).is_ok()
+                {
+                    eprintln!("privileged user, {case} case inconclusive");
+                    continue;
+                }
+            }
         }
         let outcome = c.run(None);
+        assert_eq!(outcome.record.starts, 0, "{case}");
+        if case == "input" {
+            assert!(matches!(
+                &outcome.read.answer,
+                Err(Failed::Unknown(r)) if r == "the required input cannot be read"
+            ));
+        }
         assert!(matches!(
             classify(outcome.ending, outcome.read.answer, false, ""),
             Err(End::Blocked(_))

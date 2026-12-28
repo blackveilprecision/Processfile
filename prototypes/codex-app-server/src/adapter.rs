@@ -12,7 +12,7 @@ use processfile::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::Write,
     os::unix::fs::PermissionsExt,
@@ -67,15 +67,49 @@ pub struct Fixture {
     pub timeout: Duration,
     pub cancel_after: Option<Duration>,
 }
+/// A tool item of the current turn that ended badly, kept as reported.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolFailure {
+    pub item_id: Value,
+    pub item_type: String,
+    pub status: Value,
+    pub exit_code: Option<i64>,
+    /// The structured error, or the first 4 KiB of a command's output.
+    pub error: Value,
+}
+/// The cause of the last failed read of the required input.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InputFailure {
+    pub item_id: Value,
+    pub command: String,
+    pub status: Value,
+    pub exit_code: Option<i64>,
+    pub output: String,
+}
+/// What is known about a tool call that was under way when the turn was interrupted.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum ToolEnd {
+    #[default]
+    None,
+    /// The server reported the item's end and then the interrupted turn. Only its word.
+    Reported,
+    Uncertain(String),
+}
 #[derive(Default, Debug)]
 pub struct Record {
     pub spawned: Option<Instant>,
     pub thread: Option<String>,
     pub starts: usize,
     pub turns: usize,
-    pub denials: usize,
+    /// Request id and method of every denied server request.
+    pub denials: Vec<(Value, String)>,
     pub stale: usize,
+    /// Messages for the turn after `turn/interrupt` was sent. None of them count.
+    pub late: usize,
     pub interrupted: bool,
+    pub tool_failures: Vec<ToolFailure>,
+    pub input_failure: Option<InputFailure>,
+    pub tool_end: ToolEnd,
 }
 pub struct Outcome {
     pub read: Read,
@@ -119,10 +153,10 @@ impl Fixture {
         {
             return Err(unknown("invalid input path"));
         }
-        let contents = fs::read_to_string(path).map_err(|_| unknown("input unavailable"))?;
-        if contents.is_empty() {
-            return Err(unknown("empty input"));
-        }
+        let contents = fs::read_to_string(path)
+            .ok()
+            .filter(|c| !c.is_empty())
+            .ok_or(unknown("the required input cannot be read"))?;
         if self.server.1 != *FAKE_DIGEST {
             return Err(unknown("only the fixture executable is allowed"));
         }
@@ -143,7 +177,7 @@ impl Fixture {
                 session: None,
                 usage: Default::default(),
             });
-        read.session = record.thread.clone();
+        read.session = record.thread.clone().or(resume.map(Into::into));
         Outcome {
             read,
             ending,
@@ -201,25 +235,32 @@ impl Fixture {
         let cancel = self.cancel_after.is_some_and(|d| d < self.timeout);
         let end = Instant::now() + self.cancel_after.unwrap_or(self.timeout).min(self.timeout);
         let mut turn = None;
-        let result = client.collect(thread, params, end, &mut turn, &self.input, &contents);
+        let mut events = Events::new(&self.input, contents);
+        let result = client.collect(thread, params, end, &mut turn, &mut events);
+        client.record.tool_failures = std::mem::take(&mut events.tool_failures);
+        let stop = |client: &mut Client, events: &Events| {
+            if let Some(turn) = &turn {
+                client.record.tool_end = client.interrupt(thread, turn, &events.running)
+            }
+        };
         match result {
-            Ok(Some(events)) => events.finish(self.stage),
-            Ok(None) => {
+            Ok(true) => {
+                let (read, failure) = events.finish(self.stage)?;
+                client.record.input_failure = failure;
+                Ok(read)
+            }
+            Ok(false) => {
                 *ending = if cancel {
                     Ending::Cancelled
                 } else {
                     Ending::TimedOut
                 };
-                if let Some(turn) = turn {
-                    client.interrupt(thread, &turn)
-                }
+                stop(&mut client, &events);
                 Err(unknown("turn stopped"))
             }
             Err(e) => {
-                if let Some(turn) = turn
-                    && matches!(e, Failed::UsageLimited { .. })
-                {
-                    client.interrupt(thread, &turn)
+                if matches!(e, Failed::UsageLimited { .. }) {
+                    stop(&mut client, &events)
                 }
                 Err(e)
             }
@@ -270,7 +311,7 @@ impl Client<'_> {
             match (v.get("method"), v.get("id")) {
                 (Some(Value::String(method)), Some(id)) => {
                     self.wire.deny(id, method)?;
-                    self.record.denials += 1;
+                    self.record.denials.push((id.clone(), method.clone()));
                 }
                 (Some(Value::String(_)), None) | (None, Some(_)) => return Ok(Some(v)),
                 _ => return Err(unknown("invalid envelope")),
@@ -305,11 +346,9 @@ impl Client<'_> {
         params: Value,
         end: Instant,
         turn: &mut Option<String>,
-        path: &Path,
-        contents: &str,
-    ) -> Checked<Option<Events>> {
+        events: &mut Events,
+    ) -> Checked<bool> {
         let request = self.wire.request("turn/start", params)?;
-        let mut events = Events::default();
         while let Some(v) = self.next(end)? {
             let p = &v["params"];
             if v["method"] == "account/rateLimits/updated" {
@@ -341,7 +380,7 @@ impl Client<'_> {
             }
             match v["method"].as_str() {
                 Some("item/started" | "item/completed") => {
-                    events.item(&p["item"], v["method"] == "item/completed", path, contents)?
+                    events.item(&p["item"], v["method"] == "item/completed")?
                 }
                 Some("thread/tokenUsage/updated") => {
                     events.usage = p["tokenUsage"]["total"].clone()
@@ -350,7 +389,7 @@ impl Client<'_> {
                     let t = &p["turn"];
                     *turn = None;
                     return match t["status"].as_str() {
-                        Some("completed") if t["error"].is_null() => Ok(Some(events)),
+                        Some("completed") if t["error"].is_null() => Ok(true),
                         Some("failed") if t["error"]["codexErrorInfo"] == "usageLimitExceeded" => {
                             Err(limited(&t["error"]["resetsAt"]))
                         }
@@ -360,23 +399,57 @@ impl Client<'_> {
                 _ => (),
             }
         }
-        Ok(None)
+        Ok(false)
     }
-    fn interrupt(&mut self, thread: &str, turn: &str) {
+    /// Asks the server to stop, waits a short grace period, then ends the child. Nothing that arrives counts.
+    fn interrupt(&mut self, thread: &str, turn: &str, running: &BTreeSet<String>) -> ToolEnd {
         self.record.interrupted = true;
         let _ = self
             .wire
             .request("turn/interrupt", json!({"threadId":thread,"turnId":turn}));
-        let end = Instant::now() + Duration::from_millis(100);
+        let end = Instant::now() + GRACE;
+        let mut open = running.clone();
+        let mut reported = false;
         while let Ok(Some(v)) = self.next(end) {
-            if v["method"] == "turn/completed"
-                && v["params"]["threadId"] == thread
-                && v["params"]["turn"]["id"] == turn
+            let p = &v["params"];
+            let completed = v["method"] == "turn/completed";
+            let event_turn = if completed {
+                &p["turn"]["id"]
+            } else {
+                &p["turnId"]
+            };
+            if p["threadId"] != thread || event_turn != turn {
+                continue;
+            }
+            self.record.late += 1;
+            if v["method"] == "item/completed"
+                && let Some(id) = p["item"]["id"].as_str()
             {
+                open.remove(id);
+            }
+            if completed {
+                reported = open.is_empty() && p["turn"]["status"] == "interrupted";
                 break;
             }
         }
+        self.wire.kill();
+        match running.iter().next() {
+            None => ToolEnd::None,
+            Some(_) if reported => ToolEnd::Reported,
+            Some(id) => ToolEnd::Uncertain(format!(
+                "cancelled during tool call {id}; its end was not observed"
+            )),
+        }
     }
+}
+const GRACE: Duration = Duration::from_millis(200);
+const KIB4: usize = 4096;
+fn head(text: &str) -> String {
+    let mut end = text.len().min(KIB4);
+    while !text.is_char_boundary(end) {
+        end -= 1
+    }
+    text[..end].into()
 }
 fn response(mut v: Value) -> Checked<Value> {
     if v.get("error").is_some() || !v["result"].is_object() {
@@ -402,21 +475,55 @@ fn reads(command: &str, path: &Path) -> bool {
     false
 }
 
-#[derive(Default)]
 struct Events {
+    path: PathBuf,
+    contents: String,
     message: Option<String>,
     usage: Value,
     helpers: bool,
-    access: bool,
-    missing: bool,
+    /// Tool items that started and have not completed.
+    running: BTreeSet<String>,
+    tool_failures: Vec<ToolFailure>,
+    read: bool,
+    failed: Option<InputFailure>,
 }
 impl Events {
-    fn item(&mut self, item: &Value, done: bool, path: &Path, contents: &str) -> Checked<()> {
-        match item["type"].as_str() {
-            Some("collabAgentToolCall" | "collabToolCall" | "subAgentActivity") => {
-                self.helpers = true
+    fn new(path: &Path, contents: String) -> Self {
+        Self {
+            path: path.into(),
+            contents,
+            message: None,
+            usage: Value::Null,
+            helpers: false,
+            running: BTreeSet::new(),
+            tool_failures: Vec::new(),
+            read: false,
+            failed: None,
+        }
+    }
+    fn item(&mut self, item: &Value, done: bool) -> Checked<()> {
+        let kind = item["type"].as_str().ok_or(unknown("invalid item"))?;
+        let tool = matches!(kind, "commandExecution" | "mcpToolCall" | "dynamicToolCall");
+        if tool && let Some(id) = item["id"].as_str() {
+            if done {
+                self.running.remove(id);
+            } else {
+                self.running.insert(id.into());
             }
-            Some("agentMessage") if done => {
+        }
+        if !done
+            && !matches!(
+                kind,
+                "collabAgentToolCall" | "collabToolCall" | "subAgentActivity"
+            )
+        {
+            return Ok(());
+        }
+        let status = &item["status"];
+        let exit_code = item["exitCode"].as_i64();
+        match kind {
+            "collabAgentToolCall" | "collabToolCall" | "subAgentActivity" => self.helpers = true,
+            "agentMessage" => {
                 match &item["phase"] {
                     Value::Null => (),
                     phase if phase == "commentary" => return Ok(()),
@@ -430,21 +537,52 @@ impl Events {
                         .into(),
                 )
             }
-            Some("commandExecution")
-                if done && item["command"].as_str().is_some_and(|c| reads(c, path)) =>
-            {
-                self.access |= item["status"] == "completed"
-                    && item["exitCode"] == 0
-                    && item["aggregatedOutput"] == contents;
-                self.missing |= matches!(item["exitCode"].as_i64(), Some(126 | 127))
-                    || (item["status"] == "failed" && item["exitCode"].is_null());
+            "commandExecution" => {
+                let output = item["aggregatedOutput"].as_str().unwrap_or_default();
+                if exit_code.is_some_and(|c| c != 0) || status == "failed" || status == "declined" {
+                    self.tool_failures.push(ToolFailure {
+                        item_id: item["id"].clone(),
+                        item_type: kind.into(),
+                        status: status.clone(),
+                        exit_code,
+                        error: json!(head(output)),
+                    })
+                }
+                let Some(command) = item["command"].as_str().filter(|c| reads(c, &self.path))
+                else {
+                    return Ok(());
+                };
+                if status == "completed"
+                    && exit_code == Some(0)
+                    && item["aggregatedOutput"] == self.contents.as_str()
+                {
+                    self.read = true
+                } else {
+                    self.failed = Some(InputFailure {
+                        item_id: item["id"].clone(),
+                        command: command.into(),
+                        status: status.clone(),
+                        exit_code,
+                        output: head(output),
+                    })
+                }
             }
-            None => return Err(unknown("invalid item")),
+            "mcpToolCall" | "dynamicToolCall" => {
+                if !item["error"].is_null() || status == "failed" {
+                    self.tool_failures.push(ToolFailure {
+                        item_id: item["id"].clone(),
+                        item_type: kind.into(),
+                        status: status.clone(),
+                        exit_code,
+                        error: item["error"].clone(),
+                    })
+                }
+            }
             _ => (),
         }
         Ok(())
     }
-    fn finish(self, stage: Stage) -> Checked<Read> {
+    fn finish(self, stage: Stage) -> Checked<(Read, Option<InputFailure>)> {
         let mut file = tempfile::NamedTempFile::new().map_err(|_| unknown("temporary output"))?;
         let mut emit = |v: Value| writeln!(file, "{v}").map_err(|_| unknown("output write"));
         if let Some(text) = self.message {
@@ -458,13 +596,21 @@ impl Events {
             json!({"type":"turn.completed","usage":{"input_tokens":u["inputTokens"],"cached_input_tokens":u["cachedInputTokens"],"output_tokens":u["outputTokens"]}}),
         )?;
         let mut read = runtime::read(RuntimeKind::Codex, file.path(), stage, Some(0));
-        if !self.access && read.answer.is_ok() {
-            read.answer = Err(if self.missing {
-                unknown("read unavailable")
-            } else {
-                Failed::Incomplete("missing input evidence".into())
+        let open = matches!(read.answer, Ok(_) | Err(Failed::Incomplete(_)));
+        if open && !self.read {
+            read.answer = Err(match &self.failed {
+                // Only fixed words, so that no provider output can look like a lost session.
+                Some(f) => unknown(&format!(
+                    "the required input could not be read ({}, exit {})",
+                    f.status
+                        .as_str()
+                        .filter(|s| ["completed", "failed", "declined", "inProgress"].contains(s))
+                        .unwrap_or("unknown status"),
+                    f.exit_code.map_or("none".into(), |c| c.to_string())
+                )),
+                None => Failed::Incomplete("the input was not read".into()),
             })
         }
-        Ok(read)
+        Ok((read, if self.read { None } else { self.failed }))
     }
 }

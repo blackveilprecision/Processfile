@@ -76,8 +76,19 @@ fn exec(s: &Value, args: &[String], dir: &Path) {
             }
             return;
         }
-        Some("timeout" | "cancel") => hang(),
+        Some("timeout" | "cancel" | "ignored" | "silent" | "stopReading") => hang(),
         _ => (),
+    }
+    for item in s["extra"].as_array().into_iter().flatten() {
+        let mut item = item.clone();
+        if item["type"] == "mcpToolCall" {
+            item["type"] = json!("mcp_tool_call");
+        } else {
+            item["type"] = json!("command_execution");
+            item["aggregated_output"] = item["aggregatedOutput"].take();
+            item["exit_code"] = item["exitCode"].take();
+        }
+        println!("{}", json!({"type":"item.completed","item":item}));
     }
     if !s["tool"].is_null() {
         let mut item = s["tool"].clone();
@@ -144,9 +155,16 @@ fn server(s: &Value, dir: &Path) {
                 match fault {
                     "crash" => std::process::exit(1),
                     "malformed" => println!("{{"),
-                    "oversized" => println!("{}", "x".repeat(16 * 1024 * 1024 + 1)),
+                    // Valid and harmless apart from its length.
+                    "oversized" => {
+                        println!(
+                            "{}",
+                            json!({"method":"fixture/noise","params":{"pad":"x".repeat(16 * 1024 * 1024)}})
+                        );
+                        finish(s)
+                    }
                     "timeout" | "cancel" | "late" => (),
-                    "ignored" => hang(),
+                    "ignored" | "stopReading" => hang(),
                     "credit" | "exhausted" | "limitHang" => {
                         let mut limits = s["limits"].clone();
                         if fault == "credit" {
@@ -159,19 +177,27 @@ fn server(s: &Value, dir: &Path) {
                             json!({"method":"account/rateLimits/updated","params":{"rateLimits":limits}})
                         )
                     }
+                    "silent" if pending == 0 => hang(),
                     _ if pending == 0 => finish(s),
                     _ => (),
                 }
             }
             None => {
                 pending -= 1;
+                if pending == 0 && fault == "silent" {
+                    hang()
+                }
                 if pending == 0 {
                     finish(s)
                 }
             }
             Some("turn/interrupt") => {
                 reply(json!({}));
-                if fault == "late" {
+                if let Some(after) = s["after_interrupt"].as_array() {
+                    for raw in after {
+                        println!("{raw}")
+                    }
+                } else if fault == "late" {
                     finish(s)
                 } else {
                     println!(
@@ -190,6 +216,9 @@ fn finish(s: &Value) {
         p["turnId"] = s["turn"].clone();
         println!("{}", json!({"method":method,"params":p}));
     };
+    for item in s["extra"].as_array().into_iter().flatten() {
+        event("item/completed", json!({"item":item}))
+    }
     if !s["tool"].is_null() {
         event("item/completed", json!({"item":s["tool"]}))
     }

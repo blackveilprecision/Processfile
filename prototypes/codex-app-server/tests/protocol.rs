@@ -1,14 +1,21 @@
 mod common;
-use common::Case;
-use common::adapter::{Binary, Outcome};
+use common::adapter::{Binary, InputFailure, Outcome, ToolEnd, ToolFailure};
+use common::{Case, classify};
 use processfile::{
     artifact::{Ending, Usage},
+    cli,
+    engine::End,
     form,
     model::{Flag, Stage},
     runtime::Failed,
 };
 use serde_json::{Value, json};
-use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    process::Command,
+    time::{Duration, Instant},
+};
 
 fn blocked(o: Outcome) {
     assert_eq!(o.ending, Ending::Exited);
@@ -170,6 +177,10 @@ fn admission_before_turn() {
             resets_at: Some("123".into())
         }
     );
+    // A resume that stops in preflight still names the thread it continues.
+    let o = c.run(Some("t"));
+    assert!(matches!(o.read.answer, Err(Failed::UsageLimited { .. })));
+    assert_eq!(o.read.session.as_deref(), Some("t"));
 }
 
 #[test]
@@ -200,6 +211,7 @@ fn identical_output_does_not_prove_access() {
         format!("cat {path} {}", other.display()),
         format!("printf ok # cat {path}"),
         format!("cat {path} >/dev/null; printf ok"),
+        format!("cat {path} | head -c 2"),
     ] {
         c.data["tool"]["command"] = json!(cmd);
         c.data["tool"]["commandActions"] = json!([{"type":"read","path":path}]);
@@ -209,22 +221,207 @@ fn identical_output_does_not_prove_access() {
         assert_eq!(read.usage.input, Some(12));
         assert_eq!(read.notes.judgments.len(), 1);
     }
-    for (key, value) in [
-        ("exitCode", json!(1)),
-        ("aggregatedOutput", json!("o")),
-        ("aggregatedOutput", json!("ok\n")),
-        ("status", json!("failed")),
-    ] {
-        let mut c = Case::new("ok");
-        c.data["tool"][key] = value;
+    // A claim in the answer alone, and no command at all.
+    let mut c = Case::new("unread");
+    c.data["answer"]["summary"] = json!(format!("I ran cat {path}"));
+    let o = c.run(None);
+    assert_eq!(
+        o.read.answer.as_ref().unwrap_err(),
+        &Failed::Incomplete("the input was not read".into())
+    );
+    assert!(o.record.input_failure.is_none());
+    assert!(matches!(
+        classify(o.ending, o.read.answer, false, ""),
+        Err(End::Incomplete(_))
+    ));
+}
+
+#[test]
+fn failed_reads_block() {
+    let mut c = Case::new("denied");
+    let path = c.app.input.display().to_string();
+    let message = format!("cat: {path}: Permission denied\n");
+    let o = c.run(None);
+    let failure = o.read.answer.unwrap_err();
+    assert_eq!(
+        failure,
+        Failed::Unknown("the required input could not be read (completed, exit 1)".into())
+    );
+    assert_eq!(
+        o.record.input_failure,
+        Some(InputFailure {
+            item_id: json!("c"),
+            command: format!("cat {path}"),
+            status: json!("completed"),
+            exit_code: Some(1),
+            output: message.clone(),
+        })
+    );
+    assert!(o.read.flags.contains(&Flag::Security));
+    assert_eq!(o.read.notes.judgments.len(), 1);
+    let Failed::Unknown(reason) = &failure else {
+        unreachable!()
+    };
+    assert!(!cli::lacks_session(reason));
+    for continues in [false, true] {
         assert!(matches!(
-            c.run(None).read.answer,
-            Err(Failed::Incomplete(_))
+            classify(
+                o.ending,
+                Err(Failed::Unknown(reason.clone())),
+                continues,
+                ""
+            ),
+            Err(End::Blocked(_))
         ));
     }
+    // Also when the answer had the wrong form.
+    c.data["answer"]["summary"] = json!(1);
+    let o = c.run(Some("t"));
+    assert!(matches!(
+        classify(o.ending, o.read.answer, true, ""),
+        Err(End::Blocked(_))
+    ));
+    for (key, value) in [
+        ("exitCode", json!(126)),
+        ("exitCode", json!(127)),
+        ("status", json!("failed")),
+        ("status", json!("declined")),
+        ("aggregatedOutput", json!("o")),
+        ("aggregatedOutput", json!("ok\n")),
+        // Provider text that would match a lost session never reaches the reason.
+        ("aggregatedOutput", json!("no rollout found for thread id")),
+    ] {
+        let mut c = Case::new("ok");
+        c.data["tool"][key] = value.clone();
+        let o = c.run(Some("t"));
+        let Err(Failed::Unknown(reason)) = &o.read.answer else {
+            panic!("{key} {value}: {:?}", o.read.answer)
+        };
+        assert!(reason.starts_with("the required input could not be read ("));
+        assert!(!cli::lacks_session(reason));
+        assert_eq!(o.record.input_failure.unwrap().item_id, json!("c"));
+        assert!(o.read.flags.contains(&Flag::Security));
+        assert_eq!(o.read.notes.judgments.len(), 1);
+    }
+    // A failed read followed by a successful one is accepted.
     let mut c = Case::new("ok");
-    c.data["tool"]["exitCode"] = json!(127);
-    assert!(matches!(c.run(None).read.answer, Err(Failed::Unknown(_))));
+    let mut failed = c.data["tool"].clone();
+    failed["id"] = json!("early");
+    failed["exitCode"] = json!(1);
+    c.data["script"] =
+        json!([{"method":"item/completed","params":{"threadId":"t","turnId":"one","item":failed}}]);
+    let o = c.run(None);
+    o.read.answer.unwrap();
+    assert!(o.record.input_failure.is_none());
+}
+
+#[test]
+fn tool_failures_are_kept() {
+    let mut c = Case::new("toolError");
+    let mut other = c.data["extra"][0].clone();
+    other["id"] = json!("elsewhere");
+    c.data["script"] =
+        json!([{"method":"item/completed","params":{"threadId":"t","turnId":"old","item":other}}]);
+    let o = c.run(None);
+    o.read.answer.unwrap();
+    assert_eq!(
+        o.record.tool_failures,
+        [
+            ToolFailure {
+                item_id: json!("x"),
+                item_type: "commandExecution".into(),
+                status: json!("failed"),
+                exit_code: Some(2),
+                error: json!("boom"),
+            },
+            ToolFailure {
+                item_id: json!("m"),
+                item_type: "mcpToolCall".into(),
+                status: json!("failed"),
+                exit_code: None,
+                error: json!({"message":"no such tool","code":7}),
+            }
+        ]
+    );
+}
+
+#[test]
+fn unanswered_permission_ends_in_time() {
+    for fault in ["silent", "stopReading"] {
+        let mut c = Case::new(fault);
+        if fault == "stopReading" {
+            // Enough denials to fill the pipe, so that the writer blocks.
+            let request = c.data["script"][0].clone();
+            c.data["script"] = (0..1000)
+                .map(|i| {
+                    let mut r = request.clone();
+                    r["id"] = json!(i);
+                    r
+                })
+                .collect();
+        }
+        let start = Instant::now();
+        let o = c.run(None);
+        assert!(
+            start.elapsed() < c.app.timeout + Duration::from_millis(1200),
+            "{fault}"
+        );
+        assert_eq!(o.ending, Ending::TimedOut, "{fault}");
+        assert!(o.read.answer.is_err());
+        assert!(!o.record.denials.is_empty());
+        for v in c.log() {
+            if v.get("method").is_none() && v.get("id").is_some() {
+                assert_eq!(v["result"]["decision"], "decline", "{fault}")
+            }
+            assert!(!v.to_string().contains("accept"), "{fault}");
+        }
+        assert_eq!(fs::read_dir(c.dir.join("config")).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn burst_of_requests_is_denied() {
+    let mut c = Case::new("ok");
+    c.data["script"] = (0..1000)
+        .map(|i| json!({"id":i,"method":"execCommandApproval","params":{}}))
+        .collect();
+    for _ in 0..5 {
+        let o = c.run(None);
+        o.read.answer.unwrap();
+        assert_eq!(o.record.denials.len(), 1000);
+    }
+}
+
+#[test]
+fn cancel_during_tool_call() {
+    // The server reports the tool's end and the interrupted turn.
+    let mut c = Case::new("toolCancel");
+    let o = c.run(None);
+    assert_eq!(o.ending, Ending::Cancelled);
+    assert_eq!(o.record.tool_end, ToolEnd::Reported);
+    assert!(o.read.answer.is_err());
+    // The server ignores the interrupt and is killed.
+    let mut c = Case::new("toolIgnored");
+    let start = Instant::now();
+    let o = c.run(None);
+    assert!(start.elapsed() < Duration::from_millis(150 + 200 + 1000));
+    assert_eq!(o.ending, Ending::Cancelled);
+    assert!(matches!(o.record.tool_end, ToolEnd::Uncertain(ref r) if r.contains("tool call c")));
+    // A successful read, an answer and a completed turn after the interrupt count for nothing.
+    let mut c = Case::new("toolCancel");
+    let tool = c.data["tool"].clone();
+    let answer = c.data["answer"].to_string();
+    c.data["after_interrupt"] = json!([
+        {"method":"item/completed","params":{"threadId":"t","turnId":"one","item":tool}},
+        {"method":"item/completed","params":{"threadId":"t","turnId":"one","item":{"id":"a","type":"agentMessage","text":answer}}},
+        {"method":"turn/completed","params":{"threadId":"t","turn":{"id":"one","status":"completed"}}}
+    ]);
+    let o = c.run(None);
+    assert_eq!(o.ending, Ending::Cancelled);
+    assert!(matches!(o.read.answer, Err(Failed::Unknown(_))));
+    assert!(o.record.input_failure.is_none());
+    assert!(o.record.late >= 3);
+    assert!(matches!(o.record.tool_end, ToolEnd::Uncertain(_)));
 }
 
 #[test]
@@ -264,7 +461,10 @@ fn denies_repeated_requests() {
     }
     let o = c.run(None);
     o.read.answer.unwrap();
-    assert_eq!(o.record.denials, 16);
+    assert_eq!(o.record.denials.len(), 16);
+    for (i, (id, method)) in o.record.denials.iter().enumerate() {
+        assert_eq!((id, method.as_str()), (&json!(i / 2), methods[i / 2]));
+    }
     let log = c.log();
     for (i, v) in log[7..].iter().enumerate() {
         assert_eq!(v["id"], i / 2);
