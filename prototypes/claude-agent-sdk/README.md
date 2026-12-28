@@ -103,8 +103,16 @@ The callback checks resolved paths against the workspace and listed inputs.
 A real CLI may already allow a call without asking the callback. This policy
 cannot provide an isolation boundary.
 
-Each required input needs a Read on its resolved path and a matching successful
-tool result. This shows the synthetic tool returned the file. It cannot prove
+A terminal result remains provisional until the child exits cleanly with code
+zero. The turn deadline and cancellation still apply while waiting. Without
+a supplied deadline the prototype waits up to 30 seconds after the result.
+A signal, forced exit or unconfirmed termination cannot produce an answer.
+
+Each required input needs a Read on its resolved path without offset, limit
+or pages. The matching successful tool result must contain a text string whose
+UTF-8 bytes equal the entire file captured at preflight. This conservative
+offline check rejects chunks, notices and decorated output such as numbered
+lines. It shows the synthetic tool returned the file. It cannot prove
 the model used or understood it, or authenticate the transcript. The current
 CLI adapter discards these events. Both paths sum model tokens including cache
 writes and reads in input. Unknown totals stay null. Estimated cost is in

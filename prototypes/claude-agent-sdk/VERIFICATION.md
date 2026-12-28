@@ -13,7 +13,11 @@ Cargo and project checks at the repository root.
 - `sh "$G" sh -c 'command -v claude codex'` resolved both temporary stubs.
 - `sh "$G" npm ci` installed 104 packages. The optional native CLI was absent.
 - `sh "$G" npm test` and `sh "$G" bwrap --unshare-net --dev-bind / / npm test`
-  each passed 37 tests. Changing the refusal to an answer and disabling the
+  each passed 48 tests after review. Seven new cases failed on the earlier
+  adapter. The suite now checks exact multiline content, ranged and truncated
+  reads, clean exit 2.5 seconds after the result, delayed nonzero and signal
+  exits, timeout, cancellation and failure to confirm termination.
+  In the original suite, changing the refusal to an answer and disabling the
   evidence check locally failed six tests. Both changes were reverted.
   The empty input regression also failed before preflight rejected that case.
 - `sh "$G" cargo build --locked` passed.

@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { runTurn } from '../adapter.mjs'
@@ -235,6 +235,64 @@ test('each required file needs its own successful read', async t => {
   assert.equal((await run()).status, 'unknown')
   events[2].message.content.push({ type: 'tool_use', id: 'second', name: 'Read',
     input: { file_path: request.isolationHelper } })
-  events[3].message.content.push({ type: 'tool_result', tool_use_id: 'second', content: 'stub' })
+  events[3].message.content.push({ type: 'tool_result', tool_use_id: 'second', content: readFileSync(request.isolationHelper, 'utf8') })
   assert.equal((await run()).status, 'answered')
+})
+
+test('a partial Read cannot certify a multiline input', async t => {
+  const { request, events, run } = setup(t)
+  const text = 'Greet a visitor\nInclude their name'
+  writeFileSync(request.inputs[0], text)
+  events[2].message.content[0].input.limit = 1
+  const partial = await run()
+  assert.equal(partial.status, 'unknown')
+  assert.equal(partial.inputs[0].read, false)
+  assert.equal(partial.answer, null)
+  delete events[2].message.content[0].input.limit
+  events[3].message.content[0].content = text
+  assert.equal((await run()).status, 'answered')
+})
+
+for (const [name, options, content] of [
+  ['past EOF', { offset: 100000 }, 'File shorter than offset'],
+  ['default truncation', {}, 'Greet'],
+  ['missing content', {}, undefined],
+  ['range with apparent full content', { limit: 1 }, 'Greet a visitor'],
+]) test('insufficient Read evidence: ' + name, async t => {
+  const { events, run } = setup(t)
+  Object.assign(events[2].message.content[0].input, options)
+  events[3].message.content[0].content = content
+  const result = await run()
+  assert.equal(result.status, 'unknown')
+  assert.equal(result.answer, null)
+})
+
+test('clean exit beyond SDK cleanup grace but within the turn deadline', async t => {
+  const { request, events, run } = setup(t)
+  request.timeoutMs = 5000
+  const cli = fake(events, { hang(_, end) { setTimeout(end, 2500, 0, null) } })
+  const result = await run(cli)
+  assert.equal(result.status, 'answered')
+  assert.deepEqual(result.answer, events[4].structured_output)
+  assert.equal(cli.calls[0].child.killed, false)
+})
+
+for (const [name, status] of [
+  ['nonzero', 'unknown'], ['signal', 'unknown'], ['timeout', 'incomplete'],
+  ['cancel', 'cancelled'], ['unconfirmed', 'unknown'],
+]) test('after result: ' + name, async t => {
+  const { request, events, run } = setup(t)
+  const controller = new AbortController()
+  request.signal = controller.signal
+  request.timeoutMs = 300
+  const cli = fake(events, { hang(_, end) {
+    if (name === 'nonzero') setImmediate(end, 1, null)
+    if (name === 'signal') setImmediate(end, null, 'SIGKILL')
+    if (name === 'cancel') setImmediate(() => controller.abort())
+    if (name === 'unconfirmed') cli.calls[0].child.kill = () => false
+  } })
+  const result = await run(cli)
+  assert.equal(result.status, status)
+  assert.equal(result.answer, null)
+  assert.equal(result.usage.output, 52)
 })

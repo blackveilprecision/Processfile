@@ -51,6 +51,7 @@ export async function runTurn(r, { transport, ledger } = {}) {
   if (!ledger?.directory || !Number.isSafeInteger(ledger.limit)) return finish('refused', 'no ledger')
   if (r.signal?.aborted) return finish('cancelled')
 
+  const required = new Map()
   let cwd
   try {
     file(r.executable, constants.X_OK)
@@ -62,6 +63,7 @@ export async function runTurn(r, { transport, ledger } = {}) {
       rmdirSync(mkdtempSync(join(dir, '.probe-')))
     if (!r.inputs?.length) return finish('infrastructure', 'no required inputs')
     out.inputs = r.inputs.map(path => ({ path: file(path, constants.R_OK), read: false }))
+    for (const { path } of out.inputs) required.set(path, readFileSync(path))
     if (!takeSlot(ledger)) return finish('refused', 'allowance exhausted')
   } catch (error) {
     return finish('infrastructure', error.message)
@@ -87,22 +89,34 @@ export async function runTurn(r, { transport, ledger } = {}) {
 
   const abortController = new AbortController()
   let stopped, child, failure, result, rejected = false, mismatch = false
+  let exited = false, cleanExit = false
+  const termination = Promise.withResolvers()
   function stop(status) {
     if (stopped) return
     stopped = status
+    termination.resolve()
     abortController.abort()
     if (child && child.exitCode === null && !child.signalCode) child.kill('SIGTERM')
   }
   const cancel = () => stop('cancelled')
   r.signal?.addEventListener('abort', cancel)
-  const timer = r.timeoutMs == null ? null : setTimeout(() => stop('incomplete'), r.timeoutMs)
+  const timeout = () => stop('incomplete')
+  let timer = r.timeoutMs == null ? null : setTimeout(timeout, r.timeoutMs)
   try {
     const stream = query({ prompt: r.prompt, options: {
       pathToClaudeCodeExecutable: r.executable,
       spawnClaudeCodeProcess(options) {
         child = transport(options)
         out.starts++
-        child.on('error', error => { failure = error })
+        child.on('error', error => {
+          failure = error
+          termination.resolve()
+        })
+        child.once('exit', (code, signal) => {
+          exited = true
+          cleanExit = code === 0 && signal == null && !child.killed
+          termination.resolve()
+        })
         return child
       },
       env: { PATH: '/usr/bin:/bin', HOME: r.home, CLAUDE_CONFIG_DIR: r.configDir,
@@ -131,7 +145,9 @@ export async function runTurn(r, { transport, ledger } = {}) {
       if (event.type === 'assistant') {
         if (event.error === 'rate_limit') rejected = true
         for (const block of event.message.content ?? [])
-          if (block.type === 'tool_use' && block.id)
+          if (block.type === 'tool_use' && block.id &&
+              block.input?.offset === undefined && block.input?.limit === undefined &&
+              block.input?.pages === undefined)
             pending.set(block.id, permitted(block.name, block.input))
       }
       if (event.type === 'user' && Array.isArray(event.message.content)) {
@@ -140,13 +156,19 @@ export async function runTurn(r, { transport, ledger } = {}) {
           const id = block.tool_use_id
           const path = pending.get(id)
           pending.delete(id)
-          if (!block.is_error && !denied.has(id))
-            for (const input of out.inputs) if (path === input.path) input.read = true
+          if (block.is_error || denied.has(id) || typeof block.content !== 'string') continue
+          for (const input of out.inputs)
+            if (path === input.path && required.get(path).equals(Buffer.from(block.content)))
+              input.read = true
         }
       }
       if (event.type === 'result') {
         result = event
         out.usage = usage(event)
+        // Leaving the iterator starts the SDK's two-second kill timer.
+        // Keep the turn deadline and cancellation active until exit.
+        timer ??= setTimeout(timeout, 30000)
+        await termination.promise
         break
       }
       if (stopped) break
@@ -158,7 +180,9 @@ export async function runTurn(r, { transport, ledger } = {}) {
     r.signal?.removeEventListener('abort', cancel)
   }
 
-  const good = !failure && child?.exitCode === 0 && result?.is_error === false && result.subtype === 'success'
+  if (child && !exited && stopped) return finish('unknown', 'termination unconfirmed')
+  const good = !failure && cleanExit && child.exitCode === 0 && !child.signalCode &&
+    result?.is_error === false && result.subtype === 'success'
   if (stopped && stopped !== 'incomplete') return finish(stopped)
   if (rejected && !good) return finish('usage_limited')
   if (stopped) return finish(stopped, 'timeout')

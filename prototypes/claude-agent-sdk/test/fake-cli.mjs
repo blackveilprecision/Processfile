@@ -77,7 +77,7 @@ export function fake(events, { permissions = [], hang, code = 0, signal = null }
         return
       }
       for (const event of events) send(event)
-      if (hang) hang(send)
+      if (hang) hang(send, end)
       else end(signal ? null : code, signal)
     }
     createInterface({ input: child.stdin }).on('line', line => {
