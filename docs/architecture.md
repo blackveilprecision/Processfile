@@ -136,7 +136,7 @@ Delegates act only while a reviewed candidate awaits approval and every reason i
 
 **Dispatch (2.3).** After all checks, launch only the selected delegate whose existing grant covers this approval wait. Dispatch adds no access, authority or approval. Persist selection, dispatch identity and ownership before launch under the grant-independent wait identifier. Reconcile on restart. Dispatch at most once per wait across grants, restarts and duplicates. Attempt limits bound corrections and dispatches.
 
-The delegate remains outside the run and §6 boundary under §5 supervision. Only for dispatched decisions, `decide` records and returns without continuing. Outside the delegate tree, the dispatching engine continues eligible work, or §12 recovery does after engine exit.
+The delegate remains outside the run and §6 boundary under §5 supervision. During dispatch, whoever decides, `decide` records and returns without continuing. Outside the delegate tree, the dispatching engine continues eligible work, or §12 recovery does after engine exit.
 
 On Linux and macOS, continuation and further dispatch require proof the delegate and all descendants across process groups ended, even after supervisor loss. On uncertainty stop for a person without redispatch.
 
@@ -179,4 +179,4 @@ The database holds run state, snapshots, append-only event and decision history,
 
 **Continuation (2.3).** Continue eligible work exactly once per durable decision. After engine exit, recover on the next eligible invocation if enabled, otherwise via `resume`. Reacquire exclusive ownership, reread the run and recheck eligibility. Never repeat decisions or completed work. Pauses (including usage holds), waits, limits and lazy refresh (§11) still apply.
 
-**Limitations.** The boundary prevents accidents, not tampering, and has [known gaps](isolation-research.md#8-limitations). On macOS, unseen or separately grouped processes (including delegate descendants) may survive supervisor loss. Boundary survivors remain confined. Only instructions keep agents from using logins, as for `git push`. Checkout updates can lose concurrent edits. Unusual test layouts go unnoticed. Submodules, named filters (such as LFS) and nested repositories outside ignored output are refused.
+**Limitations.** The boundary prevents accidents, not tampering, and has [known gaps](isolation-research.md#8-limitations). On macOS, descendants (delegates included) can survive unseen detachment or, in another group, supervisor loss. Boundary survivors remain confined. Only instructions keep agents from using logins, as for `git push`. Checkout updates can lose concurrent edits. Unusual test layouts go unnoticed. Submodules, named filters (such as LFS) and nested repositories outside ignored output are refused.
