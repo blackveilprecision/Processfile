@@ -182,7 +182,7 @@ Use disposable work throughout. Record failures and gaps on both routes in 2.2.
 | S16b | Repeat S16a through recovery | Same release and uncertainty checks | 2.5 |
 | S17 | One run awaits person | Another eligible run completes elsewhere. Compare throughput and interventions against baseline, record regressions and moved-base rework. | 2.4, 2.7 |
 | S18 | Apply memory pressure | Recover without duplicate effects or false pass | 2.5 |
-| S19 | Remove validation prerequisite | Report cause and futile unchanged retries, preserve required gate | 2.5 |
+| S19 | Make a required check's external configuration read-only so it exits nonzero, then repair it. Exercise restart, real assertion failure, mixed outcomes, inconclusive and imitated signals and changed inputs. | Report cause and launch counts. A recognized setup failure alone launches no planner or implementer. Recheck the same candidate after repair, then require review and all gates. Preserve real failures, evidence and retry limits. Candidate content cannot authorize a pass or skip. | #60–#62, distributed in 2.5 |
 | S20 | Move target during nested checks | Trace selected base through every worker check, refresh stale evidence under §11 | 2.5 |
 | S21 | Exercise full matrix | Pass every referenced requirement on both platforms | 2.6–2.7 |
 | S22 | Disk admission and cleanup. Concurrent jobs fit separately but exceed available disk together. | Queue or reroute the second job. Recheck after release, cancellation or worker loss. Classify justified waits as expected. Measure peak incremental and retained bytes by filesystem. Allow for remaining growth of concurrent jobs without counting bytes already written twice. Preserve headroom for completion records and recovery. Record free space before and after automatic cache cleanup, credit only measured reclamation and report persistent pressure. Preserve active builds, source changes, required outputs and review evidence. | 2.2, 2.4 |
@@ -209,9 +209,26 @@ In 2.2 exercise S22 and S23 on both routes, the WD API and the native prototype.
 
 ## Retrying a broken setup
 
-From code inspection, exit 126/127, signal or timeout yields no result. `resume` repeats unresolved required checks. Other nonzero exits, even from broken setup, trigger implementation repairs against limits. Checks receive run and attempt identifiers. Nested base selection remains unverified.
+**Owner decision** ([#11](https://github.com/blackveilprecision/Processfile/issues/11)). [§9](../architecture.md#9-validation) is approved and awaits implementation. A recognized setup failure costs zero rework launches. After repair outside the candidate, `resume` runs the trusted check on the same candidate without planning or implementation. In mixed results only product failures request repair. Unknowns block. Preserve evidence and retry limits. Never guess from stderr or let candidate content authorize a pass or skip. Changed inputs invalidate affected evidence. All required checks and independent final review still apply.
 
-Better diagnostics alone leave misclassification possible. Pair them with eligibility checks for declared prerequisites and explain waits, as with WD's doctor command. This misses undeclared needs. Suppressing unchanged retries could save attempts but requires reliable identification of unchanged cause and setup. Decide after S19. Never infer a pass, raise limits or weaken a gate.
+**Delivery.** #59 records the contract and baseline. #60 adds trusted classification and the retry guard, #61 isolated prerequisite and capacity preflight, #62 same-candidate revalidation and metrics. Across #60–#62 test S19 through restart, including misclassification when output or exit codes imitate a setup failure. Verify actual launches, evidence invalidation and gates. Distributed verification stays in 2.5.
+
+**Historical observation.** An operator reported that a configuration prerequisite needing write access was read-only. An ordinary nonzero exit sent the same failure to three implementers with no candidate change or fresh validation.
+
+**Measured baseline.** Run [`sh experiments/s19.sh`](../../experiments/s19.sh) on Linux. At `86d0286` the disposable repository used default limits and only the mock runtime, without agents or provider CLIs. The required check exited 1. Only the first implementer changed a file. These are observed launches per step, not acceptance criteria. The script prints cumulative counts.
+
+| Step | Planner | Plan checker | Implementer | Test (one check) | Reviewer | Pre-merge (no checks) | Wait |
+|---|---|---|---|---|---|---|---|
+| Read-only prerequisite | 3 | 1 | 12 | 1 failed | 0 | 0 | Replans exhausted |
+| Repair, then `resume` | 0 | 0 | 0 | 0 | 0 | 0 | Same |
+| `decide retry` | 1 | 0 | 4 | 0 | 0 | 0 | Same |
+| `decide repeat --stage test` | 0 | 0 | 0 | 1 passed | 1 | 1 | Merge approval |
+
+One candidate throughout. The first failure caused 13 rework launches before the first wait (11 implementers and two planners). A changed candidate would require fresh validation.
+
+**Correction today.** Once the run waits for a person, repair the external prerequisite and use `processfile decide <run> repeat --for <id> --stage test --message "Prerequisite repaired."` with the identifier from `status`. This reaches review and approval without further rework. At this wait `resume` does nothing and `retry` spends five more launches without rechecking.
+
+**Gaps.** The wait comes after wasted work. Exit 126 or 127, signal or timeout already yields no result and `resume` repeats unresolved required checks. Other nonzero exits count as product failures. No prerequisite declaration or probe exists. Even preflight could miss undeclared needs or breakage after a successful probe. Capacity preflight, recovery metrics, restart under the new rule, nested base selection, macOS and distributed behavior remain unverified.
 
 ## Parity evidence
 
@@ -254,7 +271,7 @@ The following remain subject to separate owner approval before implementation. T
 - Remote supervision, workspaces, boundaries, machine access, network exposure or login handling
 - Distributed ownership, delivery, state or upgrades
 - Outside reviewer dispatch beyond 2.3, broader or new grants or delegable reasons
-- Automatic usage resumption or retry changes
+- Automatic usage resumption, or retry changes beyond [setup failures](#retrying-a-broken-setup)
 - WD changes, operational access or real [migration](../work-distributor-assessment.md#migration), and separately WD retirement
 
 Spending, scope or architecture changes, irreversible operations and material disagreements remain the owner's decisions ([§10](../architecture.md#10-approval)).
@@ -278,9 +295,10 @@ The owner chose native execution. These decisions remain open.
 | Routine eligibility rubric | Collecting a comparable baseline |
 | Retain overlap or stay serial based on safety and measurements | Adopting overlap after evaluation |
 | Native boundary, transport, delivery and ownership | F1–F3, then 2.4 |
-| Retry remedy, after S19 | Changing retries |
 | Target adoption | Concluding 2.7 |
 | WD retirement, only at parity | Any retirement |
+
+The retry remedy for setup failures is [decided](#retrying-a-broken-setup).
 
 Determine optional capabilities from anonymized usage records. Until clock alignment and missing observations are resolved, mark unreliable cross-machine intervals unknown.
 
@@ -376,7 +394,7 @@ No matched comparison has run. The current CLIs have earlier observations from [
 
 | Adapter | Exact binary | Nested isolation | Subscription and allowance accounting | Usage | Matched performance | Fault behavior |
 |---|---|---|---|---|---|---|
-| Codex CLI (current) | Unknown for a selected binary. The version is checked when it runs | Own sandbox off inside ours. Codex's sandbox inside ours worked on Linux, macOS cannot nest | Login checked as subscription. Charges and allowance accounting unknown | Earlier live: session tokens, no cost, agents it starts left out, credit use not shown. Matched result unknown | No matched result | With mocks (real CLIs, local fake model): killed during a command within the boundary on both systems, nothing survived and the session continued. Earlier live (real subscription turns): interrupted a few seconds into an answer, the session continued and still knew its task, three of three; an unknown model or no login gave exit code 1 and a clear message. Matched result unknown, including cancellation through the engine, restart and reaching a limit |
+| Codex CLI (current) | Unknown for a selected binary. The version is checked when it runs | Own sandbox off inside ours. Codex's sandbox inside ours worked on Linux, macOS cannot nest | Login checked as subscription. Charges and allowance accounting unknown | Earlier live: session tokens, no cost, credit use not shown. Usage of agents it starts left out in experiments only. Matched result unknown, including whether live usage includes or leaves out agents it starts | No matched result | With mocks (real CLIs, local fake model): killed during a command within the boundary on both systems, nothing survived and the session continued. Earlier live (real subscription turns): interrupted a few seconds into an answer, the session continued and still knew its task, three of three; an unknown model or no login gave exit code 1 and a clear message. Matched result unknown, including cancellation through the engine, restart and reaching a limit |
 | Claude Code CLI (current) | As above | Own sandbox off inside ours | As above | Earlier live: tokens per call, cost of the session as its own estimate, limit use and reset times per turn, no limit reached. Matched result unknown | No matched result | With mocks (real CLIs, local fake model): killed during a command within the boundary on both systems, nothing survived and the session continued. Earlier live (real subscription turns): interrupted a few seconds into an answer, the session continued and still knew its task, three of three; an unknown model or no login gave exit code 1 and a clear message. Matched result unknown, including cancellation through the engine, restart and reaching a limit |
 | Codex App Server (#55) | Unknown | First nested startup failed before initialization, a later one responded. Boundary and own sandboxes unknown | Unknown | Live: primary window utilization only. Compatibility with the offline candidate, which requires both windows, unresolved. Tokens unknown | Unknown | Unknown beyond the failed startup |
 | Claude Agent SDK (#56) | An explicitly selected CLI. Path and version unknown | Unknown | First-party subscription authentication, overage rejected and unused. Allowance accounting unknown | No plan-window telemetry exposed. Tokens unknown | Unknown | Unknown |

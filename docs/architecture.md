@@ -1,6 +1,6 @@
 # Architecture for v0.1
 
-2.3 rules are approved, awaiting implementation.
+2.3 and setup-failure (§9) rules are approved, awaiting implementation.
 
 ## 1. Central idea: obligations and evidence
 
@@ -81,26 +81,26 @@ After a run, what only `work` has (uncommitted files, staged content, stashes, c
 
 ## 7. Review, tests and verdict
 
-**Test inventory.** The engine lists every added, modified, deleted or renamed file whose path matches `tests.paths` or content `tests.content`, before or after the change. The reviewer must assess each as sound, replaced by a named passing check, or lost validation, a blocking *validation finding*.
+**Test inventory.** The engine lists each added, modified, deleted or renamed file whose path matches `tests.paths` or content `tests.content`, before or after the change. The reviewer assesses each as sound, replaced by a named passing check, or lost validation, a blocking *validation finding*.
 
 **Scope.** Initial, new-plan, new-base and person-requested reviews cover everything. Others cover changes since the last reviewed candidate, keeping unchanged items' assessments. Every review must answer, with evidence, each blocking finding that is open or was settled without a fix, even after a replan.
 
-**Identity.** Reviewers classify each finding as new, continuing an earlier finding or caused by its fix. The engine checks feasibility alone, never comparing meanings. A continued finding keeps its number, descriptions and at least its severity. A closed one reopens, recording candidate, reason and where it stood.
+**Identity.** Reviewers classify findings as new, continuing an earlier one or caused by its fix. The engine checks feasibility alone, never comparing meanings. A continued finding keeps its number, descriptions and at least its severity. A closed one reopens, recording candidate, reason and where it stood.
 
 **Evidence** refers to a file and lines, commit, check result, attempt or artifact. The engine marks references it cannot resolve for the examined candidate. Explanation alone supports nothing; the next participant judges the rest.
 
-**Lasting evidence.** A test replacement counts while a check named for it passes on the current candidate. A finding stays closed while every passing check cited to close it still passes. Otherwise, or if the process lacks such a check, a focused review considers the test or finding again. Failing required checks stop progress first. Other evidence only supports judgment and may change.
+**Lasting evidence.** A test replacement counts while a check named for it passes on the current candidate. A finding stays closed while every passing check cited to close it still passes. Otherwise, or without such a check, a focused review reconsiders the test or finding. Failing required checks stop progress first. Other evidence only supports judgment and may change.
 
-**Challenge.** Findings at or above `blocking_severity` go to a separate-session challenger: confirmed, refuted, pre-existing, nonblocking or uncertain. An evidenced conclusion settles the finding; uncertainty or missing evidence makes it **disputed**. A new base changing that severity can make earlier findings blocking, never nonblocking. A review or challenge omitting an answer, or a review both raising and closing a finding, is incomplete.
+**Challenge.** Findings at or above `blocking_severity` go to a separate-session challenger: confirmed, refuted, pre-existing, nonblocking or uncertain. An evidenced conclusion settles the finding; uncertainty or missing evidence makes it **disputed**. A new base's severity can make earlier findings blocking, never nonblocking. A review or challenge omitting an answer, or a review both raising and closing a finding, is incomplete.
 
-**Verdict.** `replan` if a decision calls for it, else `fix` if any blocking finding is confirmed or decided that way, else `pass`. Other findings become follow-ups.
+**Verdict.** `replan` if a decision calls for it, else `fix` if any blocking finding is confirmed or decided that way, else `pass`. Others become follow-ups.
 
 ## 8. Disputes, research and decisions
 
-**Arbitration** settles all open disputes in one new-session turn, with both sides' evidence and the cheapest method.
+**Arbitration** settles all open disputes in one new-session turn, given both sides' evidence and the cheapest method.
 
-- **Plan objections.** The arbiter refutes one with evidence, asks for a specific reconciliation, which is checked again, or provisionally overrules a mere preference, but never a wrong fact, missing requirement or invalid assumption. At the reconciliation limit, a new session makes one alternative plan from the requirements, the verified facts and why the earlier approach failed, which counts as a replan. If that fails, or none is left, a person decides.
-- **Findings** get the conclusions of §7. A confirmed one means `fix` or `replan`, whatever the arbiter prefers. For an uncertain one, it provisionally chooses `fix`, `proceed` or `replan`. One request covers all findings. A settled one reopens if a later review does not confirm its reasons.
+- **Plan objections.** The arbiter refutes one with evidence, asks for a specific reconciliation, which is checked again, or provisionally overrules a mere preference, but never a wrong fact, missing requirement or invalid assumption. At the reconciliation limit, a new session makes one alternative plan from requirements, verified facts and why the earlier approach failed, which counts as a replan. If that fails, or none is left, a person decides.
+- **Findings** get §7's conclusions. A confirmed one means `fix` or `replan`, whatever the arbiter prefers. If uncertain, it provisionally chooses `fix`, `proceed` or `replan`. One request covers all findings. A settled one reopens if a later review does not confirm its reasons.
 
 **Provisional decisions** let work continue under uncertainty, favoring the most reversible option. They and planners' assumptions record question, options, choice, evidence, confidence, consequences and correction.
 
@@ -112,11 +112,13 @@ Decisions cannot replace evidence, pass failed checks or grant approval. A valid
 
 Only exit 0 passes a required check. Missing command, timeout or skip is *no result*, with reason. Failures create a fix request naming only them. Once none remain, checks without result pause the run; `resume` repeats them. Advisory checks never block.
 
-`post_implementation` checks run at `test`, `pre_merge` checks between verdict and approval. Within a stage, checks see only the ignored output of those that passed.
+**Setup failures.** Require trusted signals candidates cannot produce or suppress, never output or candidate commands' exit codes. Recognized setup failures and inconclusive signals yield *no result* with cause and evidence, requesting neither repair nor replan. Other failures stand. After external repair, `resume` rechecks the same candidate without planning or implementation. Recognition permits no pass, skip or automatic retry.
+
+`post_implementation` checks run at `test`, `pre_merge` between verdict and approval. Within a stage, checks see only the ignored output of those that passed.
 
 **Overlap (2.3).** Only internal `review` and `test` may overlap, on identical frozen inputs in isolated workspaces. Checks remain serial. If dependencies, independence or isolation are uncertain, run serially. Both attempts count against limits and end before waiting or pausing. Exception: pause immediately under §5 for possible survivors or unidentified computer start. Stop the other attempt and leave uncertain workspaces untouched.
 
-Apply results in obligation order regardless of completion order. Review counts only after acceptable `test`. Required check failure supersedes review. Review may name pending checks, but only passing checks can replace tests or support closure (§7). Partial results permit no verdict, approval or merge. Stale or superseded results cannot satisfy obligations. Retain history and flags. Merge requires fresh review and all required checks passing on the final candidate and base.
+Apply results in obligation order regardless of timing. Review counts only after acceptable `test`. Required check failure supersedes review. Review may name pending checks, but only passing checks can replace tests or support closure (§7). Partial results permit no verdict, approval or merge. Stale or superseded results cannot satisfy obligations. Retain history and flags. Merge requires fresh review and all required checks passing on the final candidate and base.
 
 **Shared files.** `shared_files` are process and product. Changes may alter a check's meaning. Assess them like tests and require personal approval.
 
@@ -152,30 +154,30 @@ At recording, verify reasons, permissions and identifier (§4, including grant a
 
 **Invariant:** the target commit is the candidate's ancestor, so merged and validated trees match.
 
-**Refreshes are lazy.** Read the target only before final checks, before approval, during merge and for advance authorization (§10). Snapshot only the target. Merge it into the candidate (Git 2.38 required) without moving branches. Repeat interrupted refreshes. Repeat planning and implementation only on plan rejection, everything else always. Record process changes, what became stale and why. Reread the target after preparation. Accept only a match, treating later movement as subsequent to refresh. Otherwise prepare again. Returning to the recorded base before acceptance consumes no refresh and preserves valid evidence and approval.
+**Refreshes are lazy.** Read the target only before final checks, before approval, during merge and for advance authorization (§10). Snapshot only the target. Merge it into the candidate (Git 2.38 required) without moving branches. Repeat interrupted refreshes. Repeat planning and implementation only on plan rejection, everything else always. Record process changes, what became stale and why. Accept preparation only if a reread target matches, else prepare again; later movement follows the refresh. Returning to the recorded base before acceptance consumes no refresh and preserves valid evidence and approval.
 
-**Conflicts** go to the implementer, as merged files with markers in `work`, once the plan is accepted on the new base. The resolved candidate's parents are always the previous candidate and new base. It may discard either side's changes. Reviewers see both commits, Git's automatic merges and where line counts show either side's changes partly or wholly missing. A loss alone neither blocks nor needs a person, but lost validation must be assessed. Conflict markers left there make it incomplete, except examples a file already contained, even under an earlier name, and no more often.
+**Conflicts** go to the implementer, as marked merged files in `work`, once the plan is accepted on the new base. A resolved candidate's parents are previous candidate and new base. It may discard either side's changes. Reviewers see both commits, Git's automatic merges and where line counts show either side's changes partly or wholly missing. Loss alone neither blocks nor requires intervention. Assess lost validation. Conflict markers left there make it incomplete, except examples a file already contained, even under an earlier name, and no more often.
 
-**An unusable target** pauses the run unchanged, consuming no limit, until `resume` finds it usable. It is unusable if gone, rewritten, already containing the whole change, moving during three consecutive preparations, using unsupported repository features (§12), or its definition is invalid or names another target or an unavailable runtime.
+**An unusable target** pauses the run unchanged, consuming no limit, until `resume` finds it usable. Unusable means gone, rewritten, containing the whole change, moving during three consecutive preparations, using unsupported features (§12), or having a definition that is invalid or names another target or unavailable runtime.
 
 The **merge**:
 
 1. In the clone, create the merge commit (parents: target, candidate; tree: the candidate's). Fetch it into the user's repository under a private reference.
 2. Lock the index of every checkout of the target, with this merge's unique mark. If an update would touch local changes or untracked or ignored files, pause, changing nothing.
-3. Record both commits, then move the branch, only if it is still at the base. This is the merge. The same transaction creates one reference of the run before the move, and another after it.
-4. For each checkout, hold `HEAD` and the branch. If it is the same worktree, on the target and at the merge, and step 2 still finds nothing in the way, update its files. Otherwise report the update pending. The merge stands.
+3. Record both commits, then move the branch, only if it is still at the base. This is the merge. The same transaction creates one run reference before the move and another after it.
+4. For each checkout, hold `HEAD` and the branch. Update its files if it is the same worktree, on target at the merge, and step 2 still finds no obstacle. Otherwise report it pending; the merge stands.
 
-**Interrupted merge.** Both run references (step 3) show whether this merge moved the target. If Git died between updates, a person decides. Repeat if no merge occurred. Never repeat a completed merge, even if undone. Complete step 4 and report any reversal. Cancelling stops the run only if nothing was merged. Remove only leftover locks bearing this merge's mark. Otherwise tell a person what to do.
+**Interrupted merge.** Step 3's references show whether this merge moved the target. If Git died between updates, a person decides. Repeat if no merge occurred. Never repeat a completed merge, even if undone. Complete step 4 and report any reversal. Cancelling stops only unmerged runs. Remove only leftover locks with this merge's mark. Otherwise tell a person what to do.
 
 ## 12. Persistence and recovery
 
 The database holds run state, snapshots, append-only event and decision history, and artifact records. Unknown versions of any format are refused.
 
-**One event, one transaction.** An accepted event is recorded with decisions, artifact and new state, or not at all; its identifier makes redelivery harmless. An attempt is recorded before its launch, one at a time per run except in overlap (§9). A later owner continues it, but launches none of its commands again. Its outcome is accepted once; after a newer request, only a completed merge still counts.
+**One event, one transaction.** An accepted event is recorded with decisions, artifact and new state, or not at all; its identifier makes redelivery harmless. An attempt is recorded before launch, one at a time per run except in overlap (§9). A later owner continues it, but launches none of its commands again. Its outcome is accepted once; after a newer request, only a completed merge still counts.
 
-**Artifacts** are JSON files with complete result, inputs, executions, preparation time of workspaces and candidate, and optional notes (feedback, checkable judgments, research) that never reach the engine. Each completed agent turn, check stage and merge needs one. Failed attempts need one without results. Each is digest-named and complete before any record refers to it. No decision depends on them; flaws are reported.
+**Artifacts** are JSON files with complete result, inputs, executions, preparation time of workspaces and candidate, and optional notes (feedback, checkable judgments, research) that never reach the engine. Completed agent turns, check stages and merges need one; failed attempts, one without results. Each is digest-named and complete before any record refers to it. No decision depends on them; flaws are reported.
 
-**Provenance.** Decisions are stored with evidence, outcome and reason, events with snapshot and engine rules version. A run recorded under other rules can only be inspected, if its stored format is readable. Post-merge **defects** are recorded with run and merge commit; corrections to text or severity are added, never losing the first. A person's **feedback** on a provisional decision adds to its record. None of these changes anything else.
+**Provenance.** Decisions keep evidence, outcome and reason; events, snapshot and engine rules version. Runs under other rules allow only inspection, if their format is readable. Post-merge **defects** record run and merge commit. Text or severity corrections are added, keeping the first. A person's **feedback** on a provisional decision adds to its record. Neither changes anything else.
 
 **Recovery.** Ownership requires a lock shared with engine Git commands and an **epoch** raised per acquisition; older owners are refused. Personal and delegated decisions name their purpose instead.
 
