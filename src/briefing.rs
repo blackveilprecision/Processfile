@@ -367,9 +367,11 @@ impl Briefing<'_> {
                 "Examine the change against the task, the plan and the code around it. Raise what is wrong as findings, each \
                  with what goes wrong because of it, and evidence. Assess the listed files, which contain tests or decide \
                  what is tested. Report everything you find with the severity and kind you believe. Give `follow_up` \
-                 for each finding, saying when and how to address it if it does not block. When continuing a finding or \
+                 for each raised finding, saying when and how to address it if it does not block. When continuing a finding or \
                  answering `Reopened`, say in `value` what is new and what acting now gains, and cite what shows it. \
-                 Processfile decides whether to start another round and sends held repetitions to a person at approval. \
+                 Report repeats even without new evidence. Lost or weakened validation needs neither new evidence nor a \
+                 value assessment. Do not also confirm closure of a finding you raise. Processfile decides whether to \
+                 start another round. Unresolved held repetitions require personal approval. \
                  An empty list of findings is a good answer if nothing is wrong."
             }
             Stage::Challenge => {

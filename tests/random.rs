@@ -753,7 +753,7 @@ impl World {
             for (id, t) in run.findings() {
                 assert_eq!(
                     reasons.contains(&ApprovalReason::ReviewerDisagrees(*id)),
-                    !t.held.is_empty()
+                    t.held.iter().any(|h| !h.resolved)
                 );
             }
         }
@@ -863,7 +863,7 @@ impl Walk {
             return Correction::Other;
         }
         if self.run.findings().values().any(|t| {
-            !t.held.is_empty()
+            t.held.iter().any(|h| !h.resolved)
                 || t.disposition == Allowed
                 || (t.finding.kind == FindingKind::Validation
                     && matches!(
@@ -1087,6 +1087,7 @@ impl Walk {
                     _ => false,
                 };
                 if !gated || validation || old.kind() == FindingKind::Validation {
+                    assert_eq!(self.run.findings()[id].held.len(), old.held.len());
                     continue;
                 }
                 let new = evidence.iter().any(|r| {
@@ -1617,7 +1618,7 @@ fn check_findings(run: &Run) {
     for (id, tracked) in run.findings() {
         let open = matches!(tracked.disposition, Open | Disputed | Blocking { .. });
         assert!(!open, "{id:?} is open");
-        if tracked.disposition == Allowed || !tracked.held.is_empty() {
+        if tracked.disposition == Allowed || tracked.held.iter().any(|h| !h.resolved) {
             let approval = run.evidence().iter().rev().find_map(|e| match &e.result {
                 StageResult::Approve(approval) => Some(approval),
                 _ => None,

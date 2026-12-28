@@ -8,13 +8,13 @@ Report every problem at its actual severity and kind. Include `follow_up.when` a
 
 Use `Continues` for the same problem. When continuing or answering `Reopened`, explain in `value` what changed and what acting now would achieve. Cite the new evidence. For example, a dependency now returns empty names in ordinary use. Cite the commit and explain which caller fails and how a correction would prevent it.
 
-For a finding settled without a fix, or a minor one raised to blocking severity, Processfile looks for both a nonblank assessment and a followable reference never previously cited about that finding. Earlier citations include rechecks, held repetitions, challenges and arbitration. Adding a value later to the same evidence is insufficient. Without both, the engine records the repetition separately and leaves severity and disposition alone.
+For a finding settled without a fix, or a minor one raised to blocking severity, Processfile looks for both a nonblank assessment and a followable reference never previously cited about that finding. If several answers concern one finding, any one answer supplying both suffices for the entire objection, regardless of order. Earlier citations include rechecks, held repetitions, challenges and arbitration. Adding a value later to the same evidence is insufficient. Without both, the engine records the repetition separately and leaves severity and disposition alone.
 
 Report lost or weakened validation even with old evidence. Validation claims, failed or missing checks relied on for closure, reintroduced fixed defects and unresolved blockers keep their usual handling. Unsupported confirmation of a settlement still reopens it. Never both confirm closure and repeat a finding.
 
 ## Deciding
 
-Read `processfile report <run>` for follow-ups and held repetitions. Check the evidence with `inspect`. A held repetition always costs a personal decision at approval, even after a later fix or where approval would have been automatic. Neither approval nor correction can be delegated at that wait. Use the identifier from `status` to approve if satisfied, or request a correction, for example:
+Read `processfile report <run>` for follow-ups and held repetitions. Check the evidence with `inspect`. While a hold remains unresolved, only a person may approve or request a correction. A supported confirmation of the settlement, a verified fix or a definitive settlement after renewed challenge resolves the hold. The report retains the history. All other approval reasons and grant limits still apply. Use the identifier from `status` to approve if satisfied, or request a correction, for example:
 
 ```sh
 processfile decide <run> fix --for <id> --message "Handle empty names in the caller and test that path."
@@ -40,8 +40,8 @@ A temporary harness used the in-memory test simulator on base `86d0286` and rule
 | E. Fixed defect reintroduced on refresh | 12 | 12 | 0 | 0 |
 | F. Missing advisory check used for closure | 10 | 10 | 0 | 0 |
 | G. Material disagreement provisionally allowed | 6 | 6 | 1 | 1 |
-| H. Real defect repeated with only old evidence | 10 | 9 | 0 | 2 |
+| H. Real defect repeated with only old evidence | 10 | 9 | 0 | 1 |
 | I. Missing follow-up once | 4 | 5 | 0 | 0 |
-| Total | 82 | 79 | 1 | 5 |
+| Total | 82 | 79 | 1 | 4 |
 
-B models the pattern in #43, which consumed 23 of 24 launches. The fixture saved two challenges. Across all fixtures three attempts were saved. In C–F and H, a miss meant a seeded issue reaching simulated merge without a recorded fix. Both versions missed zero of five. Automated handling alone missed H under rules 12. The simulated owner noticed the held defect, requested a fix, then approved. Approving immediately would have missed it. Scripted outcomes cannot measure actual reviewer behavior, CLI schema acceptance, usage, time saved or real missed issues.
+B models the pattern in #43, which consumed 23 of 24 launches. The fixture saved two challenges. Across all fixtures three attempts were saved. In C–F and H, a miss meant a seeded issue reaching simulated merge without a recorded fix. Both versions missed zero of five. Automated handling alone missed H under rules 12. The simulated owner noticed the held defect, requested a fix and the reviewer verified it. The resolved hold required no second personal decision. Approving immediately would have missed it. Scripted outcomes cannot measure actual reviewer behavior, CLI schema acceptance, usage, time saved or real missed issues.

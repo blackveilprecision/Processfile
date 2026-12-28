@@ -257,6 +257,10 @@ pub struct Reopening {
 /// A repetition reserved for personal approval. Its severity never enters forms().
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Held {
+    #[serde(default)]
+    pub resolved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_up: Option<FollowUp>,
     pub commit: String,
     pub raised: Option<Finding>,
     pub evidence: Vec<Reference>,
@@ -269,6 +273,12 @@ impl TrackedFinding {
             if !self.cited.contains(reference) {
                 self.cited.push(reference.clone());
             }
+        }
+    }
+
+    fn resolve_holds(&mut self) {
+        for repeat in &mut self.held {
+            repeat.resolved = true;
         }
     }
 
@@ -338,6 +348,9 @@ impl TrackedFinding {
 
     /// What a challenger or arbiter concluded. Only a decision that closes the finding relies on anything.
     fn settle(&mut self, to: Disposition, basis: Vec<Reference>, relies_on: BTreeSet<String>) {
+        if to.settled() && to != Disposition::Allowed {
+            self.resolve_holds();
+        }
         self.cite(&basis);
         self.disposition = to;
         self.basis = basis;
@@ -1522,35 +1535,44 @@ impl Run {
     fn reviewed(&mut self, review: Review) {
         let commit = self.commit();
         let blocking = self.process.blocking_severity;
-        // Match against evolving forms, but measure novelty against the start of this review.
-        let before = self.findings.clone();
-        let lost: BTreeSet<_> = before
-            .iter()
-            .filter(|(_, f)| self.basis_lost(f))
-            .map(|(id, _)| *id)
-            .collect();
-        let hold = |id: &FindingId,
-                    current: Disposition,
-                    raised: Option<&Finding>,
-                    evidence: &[Reference],
-                    value: &Option<String>| {
-            let Some(old) = before.get(id) else {
-                return false;
-            };
-            if old.kind() == FindingKind::Validation
-                || raised.is_some_and(|f| f.kind == FindingKind::Validation)
-            {
-                return false;
-            }
-            let settled = current.settled() && !lost.contains(id);
-            let escalated =
-                current == Disposition::Minor && raised.is_some_and(|f| f.severity >= blocking);
-            let grounds = value.as_ref().is_some_and(|v| !v.trim().is_empty())
+        // Decide once per finding. A single answer must supply both value and new evidence.
+        // Match later entries against earlier wording without counting this review's citations.
+        let mut forms = self.findings.clone();
+        let mut actionable = BTreeMap::new();
+        let grounded = |old: &TrackedFinding, evidence: &[Reference], value: &Option<String>| {
+            value.as_ref().is_some_and(|v| !v.trim().is_empty())
                 && evidence
                     .iter()
-                    .any(|r| supported(std::slice::from_ref(r)) && !old.cited.contains(r));
-            (settled || escalated) && !grounds
+                    .any(|r| supported(std::slice::from_ref(r)) && !old.cited.contains(r))
         };
+        for (id, old) in &forms {
+            if let Some(Recheck::Reopened { evidence, value }) = review.rechecks.get(id)
+                && grounded(old, evidence, value)
+            {
+                actionable.insert(*id, evidence.clone());
+            }
+        }
+        for raised in &review.findings {
+            if let Some(id) = Self::earlier_in(&forms, raised)
+                && let Some(old) = forms.get_mut(&id)
+            {
+                let f = &raised.finding;
+                if f.kind == FindingKind::Validation || grounded(old, &f.evidence, &raised.value) {
+                    actionable.entry(id).or_insert_with(|| again(f));
+                }
+                old.restated.push(f.clone());
+            }
+        }
+        let gated: BTreeSet<_> = self
+            .findings
+            .iter()
+            .filter(|(id, old)| {
+                old.kind() != FindingKind::Validation
+                    && !self.basis_lost(old)
+                    && !actionable.contains_key(id)
+            })
+            .map(|(id, _)| *id)
+            .collect();
         let replacements = self.replacements(&review);
         let mut gone: BTreeSet<String> = self.items_gone().cloned().collect();
         gone.extend(self.reviewed.take().into_iter().flat_map(|r| r.gone));
@@ -1575,18 +1597,24 @@ impl Run {
                 continue;
             };
             tracked.cite(evidence);
+            if matches!(recheck, Recheck::Holds { .. }) && stands && tracked.disposition.settled() {
+                tracked.resolve_holds();
+            }
             match recheck {
                 Recheck::Reopened { value, .. }
-                    if hold(id, tracked.disposition, None, evidence, value) =>
+                    if tracked.disposition.settled() && gated.contains(id) =>
                 {
                     tracked.hold(Held {
                         commit: commit.clone(),
+                        resolved: false,
+                        follow_up: None,
                         raised: None,
                         evidence: evidence.clone(),
                         value: value.clone(),
                     });
                 }
                 Recheck::Fixed { .. } if stands && tracked.seen_in != commit => {
+                    tracked.resolve_holds();
                     tracked.disposition = Disposition::Fixed;
                     tracked.basis = evidence.clone();
                     tracked.relies_on = relies_on;
@@ -1608,7 +1636,8 @@ impl Run {
                     }
                 }
                 Recheck::Reopened { .. } => {
-                    tracked.seen(&commit, Some(evidence.clone()), blocking);
+                    let reason = actionable.get(id).unwrap_or(evidence).clone();
+                    tracked.seen(&commit, Some(reason), blocking);
                 }
             }
         }
@@ -1630,15 +1659,14 @@ impl Run {
                 self.track(finding, None, caused_by, follow_up);
                 continue;
             };
-            if hold(
-                &id,
-                tracked.disposition,
-                Some(&finding),
-                &finding.evidence,
-                &value,
-            ) {
+            if gated.contains(&id)
+                && (tracked.disposition.settled()
+                    || (tracked.disposition == Disposition::Minor && finding.severity >= blocking))
+            {
                 tracked.cite(&finding.evidence);
                 tracked.hold(Held {
+                    resolved: false,
+                    follow_up,
                     commit: commit.clone(),
                     evidence: finding.evidence.clone(),
                     raised: Some(finding),
@@ -1648,7 +1676,10 @@ impl Run {
             }
             tracked.follow_up = follow_up;
             // An answer that leaves it closed would contradict this, and make the review incomplete.
-            let reason = again(&finding);
+            let reason = actionable
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| again(&finding));
             tracked.restate(finding);
             tracked.seen(&commit, Some(reason), blocking);
         }
@@ -1724,12 +1755,19 @@ impl Run {
 
     /// The earlier finding that is raised again: the one it names, otherwise prefer exact content before ignoring severity.
     fn earlier(&self, raised: &Raised) -> Option<FindingId> {
+        Self::earlier_in(&self.findings, raised)
+    }
+
+    fn earlier_in(
+        findings: &BTreeMap<FindingId, TrackedFinding>,
+        raised: &Raised,
+    ) -> Option<FindingId> {
         if let Some(Relation::Continues(id)) = raised.relation {
             return Some(id);
         }
         let mut same = raised.finding.clone();
         for exact in [true, false] {
-            for (id, tracked) in &self.findings {
+            for (id, tracked) in findings {
                 let held = tracked.held.iter().filter_map(|h| h.raised.as_ref());
                 for form in tracked.forms().chain(held) {
                     if !exact {
@@ -2283,7 +2321,7 @@ impl Run {
             );
         }
         for (id, tracked) in &self.findings {
-            if !tracked.held.is_empty() {
+            if tracked.held.iter().any(|h| !h.resolved) {
                 reasons.insert(ApprovalReason::ReviewerDisagrees(*id));
             }
         }

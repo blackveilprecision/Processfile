@@ -1576,6 +1576,7 @@ fn report_shows_what_a_person_is_asked_to_approve() {
     let first = review(json!([finding("It is rude", Value::Null)]), json!({}));
     let mut raised = finding("Still too abrupt", json!({"Continues":1}));
     raised["value"] = "Avoid offending readers".into();
+    raised["follow_up"] = json!({"when":"before merge","action":"check tone"});
     raised["finding"]["evidence"] = file();
     let second = review(json!([raised]), json!({}));
     let project = disputed(ruling("Uncertain", "Proceed"))
@@ -1589,6 +1590,7 @@ fn report_shows_what_a_person_is_asked_to_approve() {
         for detail in [
             "Held for personal approval",
             "Still too abrupt",
+            "Follow up (before merge) check tone",
             "Avoid offending readers",
             "Follow up (before release) check names",
         ] {

@@ -154,7 +154,7 @@ delegates:
     allow_reasons: [broken_compatibility, lasting_consequences]
 ```
 
-Every reason must be covered. Unclassified paths and real runtimes need no opt-in. Security, data loss, protected paths (including trusted and shared files), disputed validation, held repetitions, provisionally allowed findings and missing required checks always stay with you. `may` still limits the actions. Nothing becomes automatic.
+Every reason must be covered. Unclassified paths and real runtimes need no opt-in. Security, data loss, protected paths (including trusted and shared files), disputed validation, unresolved held repetitions, provisionally allowed findings and missing required checks always stay with you. `may` still limits the actions. Nothing becomes automatic.
 
 Before acting, the delegate must independently check the agreed scope, diff, checks and reviews. Read the reasons in `status` and examine flags and lasting decisions with `report` and `inspect`. Each opt-in covers every such flag or decision for the reviewed candidate, including flags from failed attempts. The engine cannot tell a small compatibility break from a large one. Leave spending, changes of scope or architecture, irreversible operations such as live migration and material disagreements to the owner. Neither `approve` nor `fix` authorizes them. Publishing a change gives no permission to apply it to irreplaceable data.
 

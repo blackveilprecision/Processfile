@@ -1904,6 +1904,87 @@ fn personal(sim: &Sim) {
 }
 
 #[test]
+fn one_grounded_answer_sends_the_whole_objection_to_challenge() {
+    for two_raised in [false, true] {
+        for fresh_first in [false, true] {
+            let mut sim = closed_by(Closed::Refuted, &[], true, &[]);
+            let answer = |raised, fresh: bool| {
+                let refs = if fresh {
+                    vec![Reference::Commit("caller".into())]
+                } else {
+                    evidence()
+                };
+                let StageResult::Review(r) = repeat(raised, refs, Some("The caller fails")) else {
+                    unreachable!()
+                };
+                r
+            };
+            let mut review = answer(two_raised, fresh_first);
+            review.findings.extend(answer(true, !fresh_first).findings);
+            sim.decide(Action::Repeat(Review, "again".into())).unwrap();
+            sim.returns(Review, StageResult::Review(review));
+            sim.until(Challenge);
+            let f = &sim.run.findings()[&FindingId(1)];
+            assert_eq!(f.disposition, Disposition::Open);
+            assert!(f.held.is_empty(), "{two_raised} {fresh_first}");
+            assert!(f.cited.contains(&Reference::Commit("caller".into())));
+            sim.returns(Challenge, challenge(vec![(1, Conclusion::Nonblocking)]));
+            sim.drive();
+            assert_eq!(disposition(&sim), Disposition::Nonblocking);
+            delegable(&sim);
+        }
+    }
+}
+
+fn delegable(sim: &Sim) {
+    let Wait::Approval(reasons) = sim.wait() else {
+        panic!("expected approval")
+    };
+    assert!(!reasons.is_empty());
+    assert!(
+        reasons.iter().all(|r| r.delegable(&BTreeSet::new())),
+        "{reasons:?}"
+    );
+}
+
+#[test]
+fn supported_confirmation_resolves_only_the_held_disagreement() {
+    for way in [Closed::Refuted, Closed::Allowed] {
+        let mut sim = closed_by(way, &[], true, &[]);
+        sim.decide(Action::Repeat(Review, "again".into())).unwrap();
+        sim.returns(Review, repeat(true, evidence(), None));
+        sim.drive();
+        personal(&sim);
+        sim.decide(Action::Repeat(Review, "verify".into())).unwrap();
+        sim.returns(
+            Review,
+            review(
+                vec![],
+                vec![(
+                    1,
+                    Recheck::Holds {
+                        evidence: evidence(),
+                    },
+                )],
+            ),
+        );
+        sim.drive();
+        assert_eq!(sim.run.findings()[&FindingId(1)].held.len(), 1);
+        if matches!(way, Closed::Allowed) {
+            assert_eq!(
+                sim.wait(),
+                &Wait::Approval(BTreeSet::from([
+                    ApprovalReason::Path(PathReason::Unclassified),
+                    ApprovalReason::ProvisionallyAllowed(FindingId(1))
+                ]))
+            );
+        } else {
+            delegable(&sim);
+        }
+    }
+}
+
+#[test]
 fn held_evidence_is_not_new_on_the_next_review() {
     for raised in [true, false] {
         let mut sim = closed_by(Closed::Refuted, &[], true, &[]);
@@ -1950,9 +2031,11 @@ fn held_evidence_is_not_new_on_the_next_review() {
         sim.until(Challenge);
         assert_eq!(disposition(&sim), Disposition::Open);
         sim.returns(Challenge, challenge(vec![(1, Conclusion::Confirmed)]));
+        sim.returns(Implement, needing_approval("fixed"));
         sim.drive();
         assert_eq!(disposition(&sim), Disposition::Fixed);
-        personal(&sim);
+        assert_eq!(sim.run.findings()[&FindingId(1)].held.len(), 5);
+        delegable(&sim);
         sim.decide(Action::Approve).unwrap();
         assert_eq!(sim.drive(), [Merge]);
     }
@@ -2116,5 +2199,83 @@ fn timing_and_action_are_required_even_before_a_nonblocking_ruling() {
             ]
         );
         assert_eq!(sim.run.findings()[&FindingId(1)].follow_up, follow_up());
+    }
+}
+
+#[test]
+fn held_defect_requires_a_person_until_review_verifies_the_fix() {
+    let mut sim = Sim::new();
+    sim.returns(Review, review(vec![finding("f")], vec![]));
+    sim.returns(Challenge, challenge(vec![(1, Conclusion::Refuted)]));
+    sim.until(PreMerge);
+    refresh_with(&mut sim, Severity::High, Refresh::Merged(candidate("next")));
+    sim.returns(Review, repeat(true, evidence(), Some("The caller fails")));
+    let mut stages = sim.drive();
+    personal(&sim);
+    sim.decide(Action::Fix("Repair the caller".into())).unwrap();
+    sim.returns(
+        Review,
+        review(
+            vec![],
+            vec![(
+                1,
+                Recheck::Fixed {
+                    evidence: evidence(),
+                },
+            )],
+        ),
+    );
+    stages.extend(sim.drive());
+    assert_eq!(disposition(&sim), Disposition::Fixed);
+    assert_eq!(stages.last(), Some(&Merge));
+}
+
+#[test]
+fn renewed_challenge_resolves_history_but_preserves_validation_safeguards() {
+    for validation in [false, true] {
+        let mut sim = closed_by(Closed::Refuted, &[], true, &[]);
+        sim.decide(Action::Repeat(Review, "again".into())).unwrap();
+        sim.returns(Review, repeat(true, evidence(), None));
+        sim.drive();
+        personal(&sim);
+
+        sim.decide(Action::Repeat(Review, "verify".into())).unwrap();
+        let answer = if validation {
+            let StageResult::Review(mut r) = repeat(true, evidence(), None) else {
+                unreachable!()
+            };
+            r.findings[0].finding.kind = FindingKind::Validation;
+            StageResult::Review(r)
+        } else {
+            repeat(
+                true,
+                vec![Reference::Commit("caller".into())],
+                Some("The caller fails"),
+            )
+        };
+        sim.returns(Review, answer);
+        sim.until(Challenge);
+        assert_eq!(disposition(&sim), Disposition::Open);
+        let conclusion = if validation {
+            Conclusion::Refuted
+        } else {
+            Conclusion::Nonblocking
+        };
+        sim.returns(Challenge, challenge(vec![(1, conclusion)]));
+        sim.drive();
+        let f = &sim.run.findings()[&FindingId(1)];
+        assert_eq!(f.held.len(), 1);
+        assert!(f.held[0].resolved);
+        if validation {
+            let Wait::Approval(reasons) = sim.wait() else {
+                panic!("expected approval")
+            };
+            let reason = ApprovalReason::ValidationDisputed(FindingId(1));
+            assert!(reasons.contains(&reason));
+            assert!(!reason.delegable(&BTreeSet::new()));
+        } else {
+            assert_eq!(f.disposition, Disposition::Nonblocking);
+            delegable(&sim);
+        }
     }
 }

@@ -356,6 +356,9 @@ fn all_roles_take_part_in_one_run_from_plan_to_merge() {
         "`follow_up`",
         "`value`",
         "what acting now gains",
+        "Report repeats even without new evidence",
+        "Lost or weakened validation needs neither",
+        "Unresolved held repetitions require personal approval",
     ] {
         assert!(prompt.contains(duty), "{prompt}");
     }

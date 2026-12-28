@@ -712,7 +712,14 @@ fn show_follow_up(out: &mut dyn Write, tracked: &TrackedFinding) -> io::Result<(
         writeln!(out, "      Follow up ({}) {}", f.when, f.action)?;
     }
     for held in &tracked.held {
-        writeln!(out, "      Held for personal approval on {}", held.commit)?;
+        if held.resolved {
+            writeln!(out, "      Held on {} (resolved)", held.commit)?;
+        } else {
+            writeln!(out, "      Held for personal approval on {}", held.commit)?;
+        }
+        if let Some(f) = &held.follow_up {
+            writeln!(out, "        Follow up ({}) {}", f.when, f.action)?;
+        }
         if let Some(f) = &held.raised {
             writeln!(out, "        [{:?}] {}", f.severity, f.summary)?;
             if let Some(b) = &f.behavior {

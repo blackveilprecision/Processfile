@@ -41,7 +41,7 @@ Unknown or repeated settings are errors. Without `allow_no_required_checks`, at 
 
 ## 4. States and outcomes
 
-Runs are **`running`** while holders work, **`paused`** after technical interruption (record reason and known reset time) until `resume`, or **`awaiting_human`** for authorization until `decide`, listing valid actions. **`completed`** (merged) and **`stopped`** (cancelled, with reason) are final. Pauses and waits retain no run lock. Only the dispatching engine, supervisor and delegate tree may remain (§10). Disagreement alone never waits for a person except held repetitions at approval (§7).
+Runs are **`running`** while holders work, **`paused`** after technical interruption (record reason and known reset time) until `resume`, or **`awaiting_human`** for authorization until `decide`, listing valid actions. **`completed`** (merged) and **`stopped`** (cancelled, with reason) are final. Pauses and waits retain no run lock. Only the dispatching engine, supervisor and delegate tree may remain (§10). Only unresolved holds (§7) make disagreement alone require personal approval.
 
 | Result | Effect |
 |---|---|
@@ -87,7 +87,7 @@ After a run, what only `work` has (uncommitted files, staged content, stashes, c
 
 **Identity.** Reviewers classify findings as new, continued or caused by an earlier fix, recording when and how to follow up each. The engine checks feasibility alone, never meanings.
 
-Repeating a finding settled without a fix or escalating a minor one to blocking requires a value assessment and followable evidence never previously cited about it. Otherwise the repetition is **held**, recorded separately without changing disposition or severity, requiring personal approval. Validation claims and findings losing supporting checks are never held.
+Repeating a finding settled without a fix or escalating a minor finding to blocking requires one answer with value assessment and previously uncited followable evidence for that finding. Otherwise repetitions are **held** separately, preserving disposition and severity until supported confirmation, fix or definitive settlement. Validation claims and findings losing supporting checks bypass holds.
 
 Except when held, continued findings retain number, descriptions and at least their severity. Closed ones reopen, recording candidate, reason and previous standing.
 
@@ -104,7 +104,7 @@ Except when held, continued findings retain number, descriptions and at least th
 **Arbitration** settles all open disputes in one new-session turn, with both sides' evidence and the cheapest method.
 
 - **Plan objections.** Arbiters refute with evidence, request specific reconciliation (checked again), or provisionally overrule mere preferences, never wrong facts, missing requirements or invalid assumptions. At the reconciliation limit, one new-session alternative based on requirements, verified facts and causes of failure counts as a replan. Failure or exhausted replans require a person.
-- **Findings** use §7 conclusions. Confirmation mandates `fix` or `replan`. Under uncertainty the arbiter provisionally chooses `fix`, `proceed` or `replan`. One request covers all findings. A settled one reopens if a later review does not confirm its reasons, except held repetitions awaiting personal approval (§7).
+- **Findings** use §7 conclusions. Confirmation mandates `fix` or `replan`. Under uncertainty the arbiter provisionally chooses `fix`, `proceed` or `replan`. One request covers all findings. A settled one reopens if a later review does not confirm its reasons, except held repetitions (§7).
 
 **Provisional decisions** let work continue under uncertainty, favoring the most reversible option. They and planners' assumptions record question, options, choice, evidence, confidence, consequences and correction.
 
@@ -129,7 +129,7 @@ Apply results in obligation order regardless of completion order. Review counts 
 Approval is automatic only if **every** changed path matches `automatic_paths` and none of these applies:
 
 - changes to trusted snapshot files, shared files or paths in `human_paths`;
-- a held repetition, a validation finding settled without a fix, or a blocking one provisionally allowed;
+- an unresolved hold, a validation finding settled without a fix, or a blocking one provisionally allowed;
 - any role ever had a real runtime this run;
 - no required check, or a provisional plan decision whose consequences outlast reverting the code;
 - an *authorization flag* from any agent, even in a failed attempt, for security, data loss or compatibility.
