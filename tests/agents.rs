@@ -213,7 +213,7 @@ fn lines() -> Value {
 }
 
 fn finding() -> Value {
-    json!({ "finding": { "kind": "Ordinary", "severity": "High", "summary": "A name with a space is cut off.",
+    json!({ "follow_up": {"when":"before release","action":"check names"}, "finding": { "kind": "Ordinary", "severity": "High", "summary": "A name with a space is cut off.",
                          "behavior": null, "evidence": [lines()] }, "relation": null })
 }
 
@@ -351,6 +351,14 @@ fn all_roles_take_part_in_one_run_from_plan_to_merge() {
     }
     // The project's own instruction is there as well.
     let prompt = agents.call("review-1", "prompt");
+    for duty in [
+        "Report everything",
+        "`follow_up`",
+        "`value`",
+        "what acting now gains",
+    ] {
+        assert!(prompt.contains(duty), "{prompt}");
+    }
     assert!(
         prompt.contains(
             fs::read_to_string("examples/prompts/review.md")
@@ -1076,6 +1084,12 @@ fn agents_are_told_what_the_engine_demands() {
         let number = turns.entry(stage.into()).or_default();
         *number += 1;
         let prompt = agents.call(&format!("{stage}-{number}"), "prompt");
+        if stage == "review" && expected == 3 {
+            assert!(
+                prompt.contains("affected behavior and dependencies and the open findings"),
+                "{prompt}"
+            );
+        }
         let demanded = demanded(&prompt);
         assert_eq!(demanded.len(), expected, "{stage}: {demanded:#?}");
         for (line, rest) in incomplete(&demanded) {

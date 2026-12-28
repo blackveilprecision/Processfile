@@ -350,6 +350,13 @@ pub fn finding(summary: &str) -> Finding {
     }
 }
 
+pub fn follow_up() -> Option<FollowUp> {
+    Some(FollowUp {
+        when: "Before release".into(),
+        action: "Add a regression test".into(),
+    })
+}
+
 /// Reports all findings as new ones.
 pub fn review(findings: Vec<Finding>, rechecks: Vec<(u32, Recheck)>) -> StageResult {
     let new = findings.into_iter().map(|f| (f, Relation::New));
@@ -360,6 +367,8 @@ pub fn review_of(findings: Vec<(Finding, Relation)>, rechecks: Vec<(u32, Recheck
     let raised = findings.into_iter().map(|(finding, relation)| Raised {
         finding,
         relation: Some(relation),
+        follow_up: follow_up(),
+        value: None,
     });
     StageResult::Review(Review {
         findings: raised.collect(),

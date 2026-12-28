@@ -72,7 +72,7 @@ fn pass() -> Value {
 
 fn finding(summary: &str, relation: Value) -> Value {
     json!({
-        "finding": { "kind": "Ordinary", "severity": "High", "summary": summary },
+        "follow_up": {"when":"before release","action":"check names"}, "finding": { "kind": "Ordinary", "severity": "High", "summary": summary },
         "relation": relation,
     })
 }
@@ -1082,18 +1082,25 @@ fn provisional_decision_replaces_neither_a_check_nor_a_policy() {
 fn settled_finding_stands_only_as_long_as_reviews_confirm_it() {
     let recheck = |kind: &str, evidence: Value| json!({ "1": { kind: { "evidence": evidence } } });
     let first = review(json!([finding("It is rude", Value::Null)]), json!({}));
+    let new = json!([{ "File": { "path": "greet.sh", "lines": [1, 1] } }]);
     let again = |words| {
-        review(
-            json!([finding(words, json!({ "Continues": 1 }))]),
-            json!({}),
-        )
+        let mut repeat = finding(words, json!({ "Continues": 1 }));
+        repeat["finding"]["evidence"] = new.clone();
+        repeat["value"] = "The first line now changes the greeting".into();
+        review(json!([repeat]), json!({}))
     };
     let nowhere = json!([{ "File": { "path": "nowhere", "lines": null } }]);
     let cases = [
         (review(json!([]), recheck("Holds", file())), true),
         (review(json!([]), recheck("Holds", json!([]))), false),
         (review(json!([]), recheck("Holds", nowhere)), false),
-        (review(json!([]), recheck("Reopened", file())), false),
+        (
+            review(
+                json!([]),
+                json!({"1":{"Reopened":{"evidence":new,"value":"The first line changed"}}}),
+            ),
+            false,
+        ),
         (again("It is ruder than it looked"), false),
     ];
     each(cases, |(second, stands)| {
@@ -1562,4 +1569,30 @@ fn authorization_flag_survives_the_attempt_that_raised_it() {
             project.decide(&run, "approve", 0);
         }
     });
+}
+
+#[test]
+fn report_shows_what_a_person_is_asked_to_approve() {
+    let first = review(json!([finding("It is rude", Value::Null)]), json!({}));
+    let mut raised = finding("Still too abrupt", json!({"Continues":1}));
+    raised["value"] = "Avoid offending readers".into();
+    raised["finding"]["evidence"] = file();
+    let second = review(json!([raised]), json!({}));
+    let project = disputed(ruling("Uncertain", "Proceed"))
+        .then("review", &[first, second])
+        .project();
+    let run = project.run(11);
+    project.decide_with(&run, &["fix", "--message", "Greet me"], 11);
+    assert!(reason(&project, &run).contains("without new grounds"));
+    for command in ["report", "inspect"] {
+        let text = project.cli(&[command, &run]).text;
+        for detail in [
+            "Held for personal approval",
+            "Still too abrupt",
+            "Avoid offending readers",
+            "Follow up (before release) check names",
+        ] {
+            assert!(text.contains(detail), "{text}");
+        }
+    }
 }

@@ -21,7 +21,7 @@ Runs have ordered **obligations**, each requiring **evidence** (recorded result 
 | `approve`: approval | candidate, base, policy, digest of all evidence above |
 | `merge`: merge commit | everything above, and the target still equals the base |
 
-Content digests ignore run, attempt and time, so unchanged plans preserve implementation. A rejection, or a person repeating a valid stage, adds a numbered **request**, naming its cause and superseding older evidence.
+Content digests ignore run, attempt and time, so unchanged plans preserve implementation. Rejections and personal repeats of valid stages add numbered **requests** naming causes and superseding older evidence.
 
 A stage's **definition** is the digest of its role, prompt, runtime and output schema. New planner and implementer definitions apply from the next turn and discard nothing.
 
@@ -41,7 +41,7 @@ Unknown or repeated settings are errors. Without `allow_no_required_checks`, at 
 
 ## 4. States and outcomes
 
-A run is **`running`** while its holder works. A technical interruption, recorded with reason and known reset time, makes it **`paused`** until `resume`. A required authorization makes it **`awaiting_human`** until `decide`, listing valid actions. **`completed`** (merged) and **`stopped`** (cancelled, with reason) are final. Pauses and waits retain no run lock. Only the dispatching engine, supervisor and delegate tree may remain (§10). **Disagreement alone never waits for a person** (§8).
+Runs are **`running`** while holders work, **`paused`** after technical interruption (record reason and known reset time) until `resume`, or **`awaiting_human`** for authorization until `decide`, listing valid actions. **`completed`** (merged) and **`stopped`** (cancelled, with reason) are final. Pauses and waits retain no run lock. Only the dispatching engine, supervisor and delegate tree may remain (§10). Disagreement alone never waits for a person except held repetitions at approval (§7).
 
 | Result | Effect |
 |---|---|
@@ -81,17 +81,21 @@ After a run, what only `work` has (uncommitted files, staged content, stashes, c
 
 ## 7. Review, tests and verdict
 
-**Test inventory.** The engine lists every added, modified, deleted or renamed file whose path matches `tests.paths` or content `tests.content`, before or after the change. The reviewer must assess each as sound, replaced by a named passing check, or lost validation, a blocking *validation finding*.
+**Test inventory.** The engine lists additions, modifications, deletions and renames matching `tests.paths` or `tests.content` before or after the change. Reviewers must assess each as sound, replaced by a named passing check, or lost validation (blocking *validation finding*).
 
-**Scope.** Initial, new-plan, new-base and person-requested reviews cover everything. Others cover changes since the last reviewed candidate, keeping unchanged items' assessments. Every review must answer, with evidence, each blocking finding that is open or was settled without a fix, even after a replan.
+**Scope.** Initial, new-plan, new-base and person-requested reviews cover everything. Others cover changes since last review, affected behavior and dependencies, retaining unchanged items' assessments. Every review must answer, with evidence, each blocking finding that is open or was settled without a fix, even after a replan.
 
-**Identity.** Reviewers classify each finding as new, continuing an earlier finding or caused by its fix. The engine checks feasibility alone, never comparing meanings. A continued finding keeps its number, descriptions and at least its severity. A closed one reopens, recording candidate, reason and where it stood.
+**Identity.** Reviewers classify findings as new, continued or caused by an earlier fix, recording when and how to follow up each. The engine checks feasibility alone, never meanings.
+
+Repeating a finding settled without a fix or escalating a minor one to blocking requires a value assessment and followable evidence never previously cited about it. Otherwise the repetition is **held**, recorded separately without changing disposition or severity, requiring personal approval. Validation claims and findings losing supporting checks are never held.
+
+Except when held, continued findings retain number, descriptions and at least their severity. Closed ones reopen, recording candidate, reason and previous standing.
 
 **Evidence** refers to a file and lines, commit, check result, attempt or artifact. The engine marks references it cannot resolve for the examined candidate. Explanation alone supports nothing; the next participant judges the rest.
 
-**Lasting evidence.** A test replacement counts while a check named for it passes on the current candidate. A finding stays closed while every passing check cited to close it still passes. Otherwise, or if the process lacks such a check, a focused review considers the test or finding again. Failing required checks stop progress first. Other evidence only supports judgment and may change.
+**Lasting evidence.** Test replacements require a named check passing on the current candidate. Closure requires every passing check cited for it to keep passing. Missing or lapsed passes trigger focused reconsideration of affected tests and findings. Failing required checks stop progress first. Other evidence only supports judgment and may change.
 
-**Challenge.** Findings at or above `blocking_severity` go to a separate-session challenger: confirmed, refuted, pre-existing, nonblocking or uncertain. An evidenced conclusion settles the finding; uncertainty or missing evidence makes it **disputed**. A new base changing that severity can make earlier findings blocking, never nonblocking. A review or challenge omitting an answer, or a review both raising and closing a finding, is incomplete.
+**Challenge.** Ignoring held repetitions, findings at or above `blocking_severity` go to a separate-session challenger: confirmed, refuted, pre-existing, nonblocking or uncertain. An evidenced conclusion settles the finding; uncertainty or missing evidence makes it **disputed**. A new base changing that severity can make earlier findings blocking, never nonblocking. A review or challenge omitting an answer, or a review both raising and closing a finding, is incomplete.
 
 **Verdict.** `replan` if a decision calls for it, else `fix` if any blocking finding is confirmed or decided that way, else `pass`. Other findings become follow-ups.
 
@@ -99,8 +103,8 @@ After a run, what only `work` has (uncommitted files, staged content, stashes, c
 
 **Arbitration** settles all open disputes in one new-session turn, with both sides' evidence and the cheapest method.
 
-- **Plan objections.** The arbiter refutes one with evidence, asks for a specific reconciliation, which is checked again, or provisionally overrules a mere preference, but never a wrong fact, missing requirement or invalid assumption. At the reconciliation limit, a new session makes one alternative plan from the requirements, the verified facts and why the earlier approach failed, which counts as a replan. If that fails, or none is left, a person decides.
-- **Findings** get the conclusions of §7. A confirmed one means `fix` or `replan`, whatever the arbiter prefers. For an uncertain one, it provisionally chooses `fix`, `proceed` or `replan`. One request covers all findings. A settled one reopens if a later review does not confirm its reasons.
+- **Plan objections.** Arbiters refute with evidence, request specific reconciliation (checked again), or provisionally overrule mere preferences, never wrong facts, missing requirements or invalid assumptions. At the reconciliation limit, one new-session alternative based on requirements, verified facts and causes of failure counts as a replan. Failure or exhausted replans require a person.
+- **Findings** use §7 conclusions. Confirmation mandates `fix` or `replan`. Under uncertainty the arbiter provisionally chooses `fix`, `proceed` or `replan`. One request covers all findings. A settled one reopens if a later review does not confirm its reasons, except held repetitions awaiting personal approval (§7).
 
 **Provisional decisions** let work continue under uncertainty, favoring the most reversible option. They and planners' assumptions record question, options, choice, evidence, confidence, consequences and correction.
 
@@ -118,14 +122,14 @@ Only exit 0 passes a required check. Missing command, timeout or skip is *no res
 
 Apply results in obligation order regardless of completion order. Review counts only after acceptable `test`. Required check failure supersedes review. Review may name pending checks, but only passing checks can replace tests or support closure (§7). Partial results permit no verdict, approval or merge. Stale or superseded results cannot satisfy obligations. Retain history and flags. Merge requires fresh review and all required checks passing on the final candidate and base.
 
-**Shared files.** A check's `shared_files`, such as a manifest, are both process and product. A candidate changing one may change the check's meaning: the file is assessed like a test, and a person must approve.
+**Shared files.** A check's `shared_files` are process and product. Changes to them require assessment as tests and personal approval.
 
 ## 10. Approval
 
 Approval is automatic only if **every** changed path matches `automatic_paths` and none of these applies:
 
 - changes to trusted snapshot files, shared files or paths in `human_paths`;
-- a validation finding settled without a fix, or a blocking one provisionally allowed;
+- a held repetition, a validation finding settled without a fix, or a blocking one provisionally allowed;
 - any role ever had a real runtime this run;
 - no required check, or a provisional plan decision whose consequences outlast reverting the code;
 - an *authorization flag* from any agent, even in a failed attempt, for security, data loss or compatibility.

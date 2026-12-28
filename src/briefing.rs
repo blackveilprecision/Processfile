@@ -307,8 +307,8 @@ impl Briefing<'_> {
         }
         if let Some(since) = &self.work.since {
             line(format!(
-                "\nThe scope is what has changed since the last review, at {since}: `git diff {since} {}`. Look at more \
-                 only as far as that affects it.",
+                "\nThe scope is what has changed since the last review, at {since}: `git diff {since} {}`. Review the affected behavior and \
+                 dependencies and the open findings. Look further only as far as that requires.",
                 self.commit
             ));
         }
@@ -366,7 +366,11 @@ impl Briefing<'_> {
             Stage::Review => {
                 "Examine the change against the task, the plan and the code around it. Raise what is wrong as findings, each \
                  with what goes wrong because of it, and evidence. Assess the listed files, which contain tests or decide \
-                 what is tested. An empty list of findings is a good answer if nothing is wrong."
+                 what is tested. Report everything you find with the severity and kind you believe. Give `follow_up` \
+                 for each finding, saying when and how to address it if it does not block. When continuing a finding or \
+                 answering `Reopened`, say in `value` what is new and what acting now gains, and cite what shows it. \
+                 Processfile decides whether to start another round and sends held repetitions to a person at approval. \
+                 An empty list of findings is a good answer if nothing is wrong."
             }
             Stage::Challenge => {
                 "Try to refute each of the listed findings, by experiment where that is possible. Confirm what you cannot \

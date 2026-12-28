@@ -19,7 +19,8 @@ review:
         result:
           Review:
             findings:
-              - finding:
+              - follow_up: { when: Before release, action: Check greeting tone }
+                finding:
                   kind: Ordinary
                   severity: High
                   summary: The greeting talks down to people.
@@ -31,7 +32,8 @@ review:
         result:
           Review:
             findings:
-              - finding:
+              - follow_up: { when: Before release, action: Check script compatibility }
+                finding:
                   kind: Ordinary
                   severity: High
                   summary: Scripts may compare the greeting with the old one.

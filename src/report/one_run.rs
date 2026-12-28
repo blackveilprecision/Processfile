@@ -324,6 +324,7 @@ fn findings(out: &mut dyn Write, run: &Run) -> io::Result<()> {
             f.disposition,
             f.finding.summary
         )?;
+        show_follow_up(out, f)?;
         for e in run.evidence() {
             if let StageResult::Arbitrate(rulings) = &e.result
                 && let Some(r) = rulings.get(id)

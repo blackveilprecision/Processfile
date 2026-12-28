@@ -626,7 +626,7 @@ fn reviewed(findings: &str, assessments: &str, rechecks: &str) -> String {
 
 #[test]
 fn stricter_target_has_earlier_minor_findings_answered() {
-    let finding = "{ finding: { kind: Ordinary, severity: Medium, summary: Rude., behavior: null, \
+    let finding = "{ follow_up: { when: Later, action: Rephrase }, finding: { kind: Ordinary, severity: Medium, summary: Rude., behavior: null, \
                    evidence: [] }, relation: null }";
     let first = then(&MOVE, &reviewed(finding, "", ""));
     let fixed = reviewed("", "", &format!("1: {{ Fixed: {{ evidence: {FILE} }} }}"));

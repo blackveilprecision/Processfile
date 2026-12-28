@@ -117,6 +117,8 @@ An implementer that is started again finds its files as they were, in the same s
 
 `limits.retries` changes the number of repetitions. Being cut off never uses up the retries of failures, or the other way round, but every start of a CLI uses your subscription.
 
+After a correction, review focuses on changed behavior, dependencies and open findings. `processfile report <run>` shows follow-ups and any [repeated objections that need your decision](docs/review-value.md).
+
 ### Let somebody else approve
 
 You can let somebody else, such as an agent that reviews the result, approve merges in your place. Say so in `settings.yaml` in the directory of the runs, which no repository and no stage can change:
@@ -152,7 +154,7 @@ delegates:
     allow_reasons: [broken_compatibility, lasting_consequences]
 ```
 
-Every reason must be covered. Unclassified paths and real runtimes need no opt-in. Security, data loss, protected paths (including trusted and shared files), disputed validation, provisionally allowed findings and missing required checks always stay with you. `may` still limits the actions. Nothing becomes automatic.
+Every reason must be covered. Unclassified paths and real runtimes need no opt-in. Security, data loss, protected paths (including trusted and shared files), disputed validation, held repetitions, provisionally allowed findings and missing required checks always stay with you. `may` still limits the actions. Nothing becomes automatic.
 
 Before acting, the delegate must independently check the agreed scope, diff, checks and reviews. Read the reasons in `status` and examine flags and lasting decisions with `report` and `inspect`. Each opt-in covers every such flag or decision for the reviewed candidate, including flags from failed attempts. The engine cannot tell a small compatibility break from a large one. Leave spending, changes of scope or architecture, irreversible operations such as live migration and material disagreements to the owner. Neither `approve` nor `fix` authorizes them. Publishing a change gives no permission to apply it to irreplaceable data.
 

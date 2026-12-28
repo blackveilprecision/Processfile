@@ -53,7 +53,8 @@ review:
         result:
           Review:
             findings:
-              - finding:
+              - follow_up: { when: Before release, action: Use one greeting source }
+                finding:
                   kind: Ordinary
                   severity: High
                   summary: The greeting is in two places now, so a new message no longer reaches everybody.

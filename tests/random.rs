@@ -6,7 +6,7 @@ use common::*;
 use processfile::config::Snapshot;
 use processfile::engine::*;
 use processfile::model::*;
-use processfile::policy::Disposition;
+use processfile::policy::{ApprovalReason, Disposition};
 use processfile::settings::{Grant, Permission};
 use processfile::store::Store;
 use std::collections::{BTreeMap, BTreeSet};
@@ -74,6 +74,19 @@ impl Random {
             0 | 1 => vec![check],
             2 => [evidence(), vec![check]].concat(),
             _ => evidence(),
+        }
+    }
+
+    fn repeat_evidence(&mut self, run: &Run, tracked: &TrackedFinding) -> Vec<Reference> {
+        if let Some(held) = tracked.held.last()
+            && self.one_in(2)
+        {
+            return held.evidence.clone();
+        }
+        if self.one_in(2) {
+            vec![Reference::Commit(run.candidate().unwrap().commit.clone())]
+        } else {
+            self.evidence(run)
         }
     }
 
@@ -166,7 +179,10 @@ impl Random {
                         let evidence = self.evidence(run);
                         let recheck = match choice {
                             0 => Recheck::Holds { evidence },
-                            1 => Recheck::Reopened { evidence },
+                            1 => Recheck::Reopened {
+                                evidence: self.repeat_evidence(run, t),
+                                value: self.one_in(2).then(|| "changed caller".into()),
+                            },
                             _ if t.seen_in == *commit => Recheck::Holds { evidence },
                             _ => Recheck::Fixed { evidence },
                         };
@@ -198,6 +214,17 @@ impl Random {
                 let StageResult::Review(mut review) = review_of(raised.collect(), rechecks) else {
                     unreachable!()
                 };
+                for raised in &mut review.findings {
+                    if self.one_in(30) {
+                        raised.follow_up = None;
+                    }
+                    if let Some(Relation::Continues(id)) = raised.relation
+                        && let Some(t) = run.findings().get(&id)
+                    {
+                        raised.finding.evidence = self.repeat_evidence(run, t);
+                        raised.value = self.one_in(2).then(|| "changed caller".into());
+                    }
+                }
                 // Mostly the item is assessed, whether or not that is necessary.
                 if self.below(4) > 0 {
                     review.assessments = self.assessments(run);
@@ -318,6 +345,7 @@ struct World {
     replaced: BTreeMap<String, Assessment>,
     /// The checks that passed among the evidence that closed a finding, or confirmed later that it is closed.
     relied: BTreeMap<FindingId, BTreeSet<String>>,
+    cited: BTreeMap<FindingId, Vec<Reference>>,
     /// The findings that a challenger had to look at, at some time.
     serious: BTreeSet<FindingId>,
     approved: BTreeSet<Digest>,
@@ -345,6 +373,7 @@ impl World {
             gone: BTreeSet::new(),
             replaced: BTreeMap::new(),
             relied: BTreeMap::new(),
+            cited: BTreeMap::new(),
             serious: BTreeSet::new(),
             approved: BTreeSet::new(),
             contains: String::new(),
@@ -471,6 +500,36 @@ impl World {
             _ => return,
         };
         for (id, tracked) in after.findings() {
+            let cited = self.cited.entry(*id).or_default();
+            let refs = match result {
+                StageResult::Review(r) => r.rechecks.get(id).map(|answer| match answer {
+                    Recheck::Fixed { evidence }
+                    | Recheck::Holds { evidence }
+                    | Recheck::Reopened { evidence, .. } => evidence,
+                }),
+                StageResult::Challenge(a) if was(id) == Some(Open) => {
+                    a.get(id).map(|a| &a.evidence)
+                }
+                StageResult::Arbitrate(a) if was(id) == Some(Disputed) => {
+                    a.get(id).map(|a| &a.answer.evidence)
+                }
+                _ => None,
+            };
+            // Only explicit continuations carry citations in this generator.
+            let mut remember = |r: &Reference| {
+                if !cited.contains(r) {
+                    cited.push(r.clone());
+                }
+            };
+            if let StageResult::Review(review) = result {
+                for raised in &review.findings {
+                    if raised.relation == Some(Relation::Continues(*id)) {
+                        raised.finding.evidence.iter().for_each(&mut remember);
+                    }
+                }
+            }
+            refs.into_iter().flatten().for_each(remember);
+            assert!(cited.iter().all(|r| tracked.cited.contains(r)));
             let earlier = before.findings().get(id);
             if !closed(tracked) || earlier.is_none_or(|t| t.reopened != tracked.reopened) {
                 self.relied.remove(id);
@@ -690,6 +749,14 @@ impl World {
 
     /// The run is completed if and only if a merge happened and the engine could know it.
     fn compare(&self, run: &Run) {
+        if let Status::AwaitingHuman(Wait::Approval(reasons)) = run.status() {
+            for (id, t) in run.findings() {
+                assert_eq!(
+                    reasons.contains(&ApprovalReason::ReviewerDisagrees(*id)),
+                    !t.held.is_empty()
+                );
+            }
+        }
         let known = self.landed.is_some() && !self.unclear && !self.merging();
         assert_eq!(run.status() == &Status::Completed, known);
         if run.status() == &Status::Stopped {
@@ -796,7 +863,8 @@ impl Walk {
             return Correction::Other;
         }
         if self.run.findings().values().any(|t| {
-            t.disposition == Allowed
+            !t.held.is_empty()
+                || t.disposition == Allowed
                 || (t.finding.kind == FindingKind::Validation
                     && matches!(
                         t.disposition,
@@ -917,6 +985,7 @@ impl Walk {
                     assert!(answered, "{id:?} was overlooked");
                 }
             }
+            self.follow_review(&before, &event, counts);
             self.world.follow(&event, counts);
             if let Event::Finished {
                 end: End::Completed(result),
@@ -939,7 +1008,6 @@ impl Walk {
             if matches!(event, Event::Refreshed { .. }) && minor(&self.run) < minor(&before) {
                 self.count("weighed again");
             }
-            self.follow_review(&before, &event, counts);
             if let Event::Finished { flags, .. } = &event
                 && failed
                 && !flags.is_empty()
@@ -986,7 +1054,7 @@ impl Walk {
         result
     }
 
-    /// What a review that counts raises is not closed afterwards, whatever else the review says.
+    /// Predict the disposition for isolated repeats. Multiple entries may also reopen the same finding.
     fn follow_review(&mut self, before: &Run, event: &Event, counts: bool) {
         let Event::Finished {
             end: End::Completed(StageResult::Review(review)),
@@ -995,6 +1063,55 @@ impl Walk {
         else {
             return;
         };
+        if counts {
+            for (id, old) in before.findings() {
+                let (evidence, value, validation, escalates) =
+                    match (&review.findings[..], review.rechecks.get(id)) {
+                        ([], Some(Recheck::Reopened { evidence, value })) => {
+                            (evidence, value, false, false)
+                        }
+                        ([r], None) if r.relation == Some(Relation::Continues(*id)) => (
+                            &r.finding.evidence,
+                            &r.value,
+                            r.finding.kind == FindingKind::Validation,
+                            r.finding.severity >= self.world.process.blocking_severity,
+                        ),
+                        _ => continue,
+                    };
+                let gated = match old.disposition {
+                    Disposition::Rejected
+                    | Disposition::Allowed
+                    | Disposition::Nonblocking
+                    | Disposition::PreExisting => !self.world.basis_lost(id),
+                    Disposition::Minor => escalates,
+                    _ => false,
+                };
+                if !gated || validation || old.kind() == FindingKind::Validation {
+                    continue;
+                }
+                let new = evidence.iter().any(|r| {
+                    !matches!(r, Reference::Text(_) | Reference::Unresolved { .. })
+                        && !self
+                            .world
+                            .cited
+                            .get(id)
+                            .is_some_and(|refs| refs.contains(r))
+                });
+                let now = &self.run.findings()[id];
+                if new && value.as_ref().is_some_and(|v| !v.trim().is_empty()) {
+                    assert_ne!(now.disposition, old.disposition);
+                    self.count("grounded repeat");
+                } else {
+                    assert_eq!(now.disposition, old.disposition);
+                    assert!(
+                        now.held
+                            .iter()
+                            .any(|h| h.evidence == *evidence && h.value == *value)
+                    );
+                    self.count("held repeat");
+                }
+            }
+        }
         for raised in &review.findings {
             let Some(Relation::Continues(id)) = raised.relation else {
                 continue;
@@ -1004,7 +1121,16 @@ impl Walk {
             };
             if counts {
                 let tracked = &self.run.findings()[&id];
-                assert!(!closed(tracked), "{id:?} was raised and stays closed");
+                if closed(tracked) {
+                    assert!(
+                        tracked
+                            .held
+                            .iter()
+                            .any(|h| h.raised.as_ref() == Some(&raised.finding)
+                                && h.commit == self.world.commit())
+                    );
+                    continue;
+                }
                 let reopening = tracked.reopened.last().unwrap();
                 assert_eq!(reopening.disposition, old.disposition);
                 assert_eq!(reopening.seen_in, self.world.commit());
@@ -1398,6 +1524,8 @@ fn random_runs_never_break_the_rules() {
         "caused by a fix",
         "closed finding lost its evidence",
         "closed finding raised again",
+        "held repeat",
+        "grounded repeat",
         "completed",
         "conflict",
         "delivered twice",
@@ -1489,7 +1617,7 @@ fn check_findings(run: &Run) {
     for (id, tracked) in run.findings() {
         let open = matches!(tracked.disposition, Open | Disputed | Blocking { .. });
         assert!(!open, "{id:?} is open");
-        if tracked.disposition == Allowed {
+        if tracked.disposition == Allowed || !tracked.held.is_empty() {
             let approval = run.evidence().iter().rev().find_map(|e| match &e.result {
                 StageResult::Approve(approval) => Some(approval),
                 _ => None,

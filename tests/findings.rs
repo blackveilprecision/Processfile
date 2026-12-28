@@ -316,7 +316,8 @@ fn settled_decision_is_kept_only_if_a_later_review_confirms_it() {
 
     let unconfirmed = Recheck::Holds { evidence: vec![] };
     let changed = Recheck::Reopened {
-        evidence: evidence(),
+        value: Some("Dependency changed".into()),
+        evidence: vec![Reference::Commit("dependency".into())],
     };
     for recheck in [unconfirmed, changed] {
         let mut sim = next_review(recheck);
@@ -337,7 +338,8 @@ fn reopened_finding_is_challenged_again_even_for_the_same_candidate() {
     sim.decide(Action::Repeat(Review, "look closer".into()))
         .unwrap();
     let reopened = Recheck::Reopened {
-        evidence: evidence(),
+        value: Some("Dependency changed".into()),
+        evidence: vec![Reference::Commit("dependency".into())],
     };
     sim.returns(Review, review(vec![], vec![(1, reopened)]));
     sim.returns(Challenge, challenge(vec![(1, Conclusion::Confirmed)]));
@@ -498,7 +500,12 @@ fn other_words_can_make_a_finding_more_severe_but_never_less() {
     };
     let continues = |severity| {
         let raised = (with(severity), Relation::Continues(FindingId(1)));
-        review_of(vec![raised], vec![])
+        let StageResult::Review(mut review) = review_of(vec![raised], vec![]) else {
+            unreachable!()
+        };
+        review.findings[0].value = Some("A new caller makes this common".into());
+        review.findings[0].finding.evidence = evidence();
+        StageResult::Review(review)
     };
     // Too harmless to be challenged at first.
     let mut sim = Sim::new();
@@ -658,6 +665,8 @@ fn replaced_test_is_assessed_again_once_no_replacement_passes() {
         };
         first.findings.push(Raised {
             finding: finding("something else"),
+            follow_up: follow_up(),
+            value: None,
             relation: None,
         });
         sim.returns(Review, StageResult::Review(first));
@@ -990,7 +999,13 @@ fn review_cannot_raise_a_finding_and_leave_it_closed() {
         match name {
             "fixed" => vec![(1, Recheck::Fixed { evidence })],
             "holds" => vec![(1, Recheck::Holds { evidence })],
-            "reopened" => vec![(1, Recheck::Reopened { evidence })],
+            "reopened" => vec![(
+                1,
+                Recheck::Reopened {
+                    evidence: vec![Reference::Commit("changed".into())],
+                    value: Some("Changed dependency".into()),
+                },
+            )],
             _ => vec![],
         }
     };
@@ -1023,6 +1038,12 @@ fn review_cannot_raise_a_finding_and_leave_it_closed() {
                 if contradiction {
                     assert!(failure.unwrap().contains("raised again"), "{case}");
                     assert_eq!(sim.run.findings(), &old, "{case}");
+                } else if before.settled()
+                    && answer == "none"
+                    && raised.0.kind == FindingKind::Ordinary
+                {
+                    assert_eq!(tracked.disposition, before, "{case}");
+                    assert_eq!(tracked.held.len(), 1);
                 } else if before == blocking {
                     // It is still there, and still has to be fixed.
                     assert_eq!(tracked.disposition, blocking, "{case}");
@@ -1159,7 +1180,8 @@ fn more_permissive_target_releases_no_finding_that_counted() {
         let reopened = vec![(
             1,
             Recheck::Reopened {
-                evidence: evidence(),
+                value: Some("Dependency changed".into()),
+                evidence: vec![Reference::Commit("dependency".into())],
             },
         )];
         sim.returns(
@@ -1669,7 +1691,16 @@ fn closed_finding_that_lost_its_evidence_is_challenged_unless_something_else_sup
             },
             |_| {
                 let evidence = evidence();
-                review(vec![], vec![(1, Recheck::Reopened { evidence })])
+                review(
+                    vec![],
+                    vec![(
+                        1,
+                        Recheck::Reopened {
+                            evidence,
+                            value: None,
+                        },
+                    )],
+                )
             },
             |_| {
                 review_of(
@@ -1707,7 +1738,16 @@ fn closed_finding_that_lost_its_evidence_is_challenged_unless_something_else_sup
     repeat_checks(&mut sim, &failed);
     sim.until(Review);
     let evidence = evidence();
-    let back = review(vec![], vec![(1, Recheck::Reopened { evidence })]);
+    let back = review(
+        vec![],
+        vec![(
+            1,
+            Recheck::Reopened {
+                evidence,
+                value: None,
+            },
+        )],
+    );
     sim.returns(Review, back);
     sim.returns(Challenge, challenge(vec![(1, Conclusion::Confirmed)]));
     sim.trace.clear();
@@ -1832,5 +1872,249 @@ fn closed_finding_is_considered_again_on_a_new_base_without_its_check() {
         sim.returns(Review, review(vec![], vec![]));
         sim.step();
         assert_eq!(sim.run.failures().len(), usize::from(answered));
+    }
+}
+
+fn repeat(raised: bool, evidence: Vec<Reference>, value: Option<&str>) -> StageResult {
+    let value = value.map(str::to_owned);
+    if !raised {
+        return review(vec![], vec![(1, Recheck::Reopened { evidence, value })]);
+    }
+    let f = Finding {
+        evidence,
+        ..finding("consumer fails")
+    };
+    let StageResult::Review(mut r) =
+        review_of(vec![(f, Relation::Continues(FindingId(1)))], vec![])
+    else {
+        unreachable!()
+    };
+    r.findings[0].value = value;
+    StageResult::Review(r)
+}
+
+fn personal(sim: &Sim) {
+    let reason = ApprovalReason::ReviewerDisagrees(FindingId(1));
+    let Wait::Approval(reasons) = sim.wait() else {
+        panic!("expected approval")
+    };
+    assert!(reasons.contains(&reason));
+    use processfile::settings::AllowedReason::*;
+    assert!(!reason.delegable(&BTreeSet::from([BrokenCompatibility, LastingConsequences])));
+}
+
+#[test]
+fn held_evidence_is_not_new_on_the_next_review() {
+    for raised in [true, false] {
+        let mut sim = closed_by(Closed::Refuted, &[], true, &[]);
+        let first = vec![Reference::Commit("caller".into())];
+        let gain = Some("The changed dependency breaks its caller");
+        for (i, answer) in [
+            repeat(raised, first.clone(), None),
+            repeat(raised, first, gain),
+            repeat(raised, evidence(), gain),
+            repeat(
+                raised,
+                vec![
+                    Reference::Text("new".into()),
+                    Reference::Unresolved {
+                        claimed: Box::new(Reference::Attempt(99)),
+                        reason: "unknown".into(),
+                    },
+                ],
+                gain,
+            ),
+            repeat(raised, vec![Reference::Attempt(1)], Some("  ")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            sim.decide(Action::Repeat(Review, "again".into())).unwrap();
+            sim.returns(Review, answer);
+            assert_eq!(sim.drive(), [Review]);
+            let f = &sim.run.findings()[&FindingId(1)];
+            assert_eq!(f.disposition, Disposition::Rejected);
+            assert_eq!(f.held.len(), i + 1);
+            assert_eq!(f.basis, evidence());
+            personal(&sim);
+        }
+        sim.decide(Action::Fix("Change dependency".into())).unwrap();
+        sim.returns(
+            Review,
+            repeat(
+                raised,
+                vec![Reference::Commit("new dependency".into())],
+                gain,
+            ),
+        );
+        sim.until(Challenge);
+        assert_eq!(disposition(&sim), Disposition::Open);
+        sim.returns(Challenge, challenge(vec![(1, Conclusion::Confirmed)]));
+        sim.drive();
+        assert_eq!(disposition(&sim), Disposition::Fixed);
+        personal(&sim);
+        sim.decide(Action::Approve).unwrap();
+        assert_eq!(sim.drive(), [Merge]);
+    }
+}
+
+#[test]
+fn citations_survive_holds_and_arbitration() {
+    let mut sim = Sim::new();
+    sim.returns(Review, review(vec![finding("f")], vec![]));
+    sim.returns(Challenge, challenge(vec![(1, Conclusion::Uncertain)]));
+    let mut ruling = arbitrate(vec![(1, Conclusion::Nonblocking, Choice::Proceed)]);
+    if let StageResult::Arbitrate(a) = &mut ruling {
+        a.get_mut(&FindingId(1)).unwrap().answer.evidence = vec![Reference::Attempt(1)];
+    }
+    sim.returns(Arbitrate, ruling);
+    sim.until(PreMerge);
+    assert_eq!(disposition(&sim), Disposition::Nonblocking);
+    let cited = vec![Reference::Attempt(2)];
+    sim.decide(Action::Repeat(Review, "check".into())).unwrap();
+    sim.returns(
+        Review,
+        review(
+            vec![],
+            vec![(
+                1,
+                Recheck::Holds {
+                    evidence: cited.clone(),
+                },
+            )],
+        ),
+    );
+    sim.until(PreMerge);
+    for refs in [cited, evidence()] {
+        sim.decide(Action::Repeat(Review, "again".into())).unwrap();
+        sim.returns(Review, repeat(true, refs, Some("Look again")));
+        sim.until(PreMerge);
+    }
+    let f = &sim.run.findings()[&FindingId(1)];
+    assert_eq!(f.follow_up, follow_up());
+    assert_eq!(f.held.len(), 2);
+    sim.drive();
+    personal(&sim);
+}
+
+#[test]
+fn held_wording_matches_without_raising_severity_on_refresh() {
+    let low = |s| Finding {
+        severity: Severity::Low,
+        ..finding(s)
+    };
+    let mut sim = Sim::new();
+    sim.returns(Review, review(vec![low("original")], vec![]));
+    sim.until(PreMerge);
+    sim.decide(Action::Repeat(Review, "check".into())).unwrap();
+    sim.returns(Review, review(vec![low("original")], vec![]));
+    sim.until(PreMerge);
+    assert!(sim.run.findings()[&FindingId(1)].held.is_empty());
+    assert_eq!(disposition(&sim), Disposition::Minor);
+    sim.decide(Action::Repeat(Review, "check severity".into()))
+        .unwrap();
+    let continues = Relation::Continues(FindingId(1));
+    sim.returns(
+        Review,
+        review_of(
+            vec![
+                (low("other"), continues),
+                (finding("other"), Relation::New),
+                (finding("third"), continues),
+            ],
+            vec![],
+        ),
+    );
+    sim.until(PreMerge);
+    refresh_with(
+        &mut sim,
+        Severity::Medium,
+        Refresh::Merged(candidate("next")),
+    );
+    assert!(sim.until(Review).since.is_none());
+    sim.returns(Review, review(vec![finding("third")], vec![]));
+    sim.drive();
+    personal(&sim);
+    assert_eq!(sim.run.findings().len(), 1);
+    let f = &sim.run.findings()[&FindingId(1)];
+    assert_eq!(
+        (f.disposition, f.severity()),
+        (Disposition::Minor, Severity::Low)
+    );
+    assert_eq!(f.held.len(), 3);
+}
+
+#[test]
+fn validation_and_distinct_findings_still_get_a_challenge() {
+    for (initial, repeat_kind) in [
+        (FindingKind::Ordinary, FindingKind::Validation),
+        (FindingKind::Validation, FindingKind::Ordinary),
+    ] {
+        for severity in [Severity::Low, Severity::High] {
+            let mut sim = Sim::new();
+            let first = Finding {
+                kind: initial,
+                severity,
+                ..finding("f")
+            };
+            sim.returns(Review, review(vec![first], vec![]));
+            if initial == FindingKind::Validation || severity == Severity::High {
+                sim.returns(Challenge, challenge(vec![(1, Conclusion::Refuted)]));
+            }
+            sim.until(PreMerge);
+            refresh_with(&mut sim, Severity::High, Refresh::Merged(candidate("next")));
+            assert!(sim.until(Review).since.is_none());
+            let again = Finding {
+                kind: repeat_kind,
+                severity,
+                ..finding("f")
+            };
+            sim.returns(
+                Review,
+                review_of(
+                    vec![
+                        (again, Relation::Continues(FindingId(1))),
+                        (finding("distinct"), Relation::New),
+                    ],
+                    vec![],
+                ),
+            );
+            sim.until(Challenge);
+            for id in [1, 2] {
+                assert_eq!(sim.disposition(id), Disposition::Open);
+                assert!(sim.run.findings()[&FindingId(id)].held.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn timing_and_action_are_required_even_before_a_nonblocking_ruling() {
+    for follow in [
+        None,
+        Some(FollowUp {
+            when: " ".into(),
+            action: "fix".into(),
+        }),
+        Some(FollowUp {
+            when: "later".into(),
+            action: "".into(),
+        }),
+    ] {
+        let mut sim = Sim::new();
+        let StageResult::Review(mut r) = review(vec![finding("f")], vec![]) else {
+            unreachable!()
+        };
+        r.findings[0].follow_up = follow;
+        sim.returns(Review, StageResult::Review(r));
+        sim.returns(Review, review(vec![finding("f")], vec![]));
+        sim.returns(Challenge, challenge(vec![(1, Conclusion::Nonblocking)]));
+        assert_eq!(
+            sim.drive(),
+            [
+                Plan, CheckPlan, Implement, Test, Review, Review, Challenge, PreMerge, Merge
+            ]
+        );
+        assert_eq!(sim.run.findings()[&FindingId(1)].follow_up, follow_up());
     }
 }

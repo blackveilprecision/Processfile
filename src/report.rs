@@ -268,6 +268,10 @@ fn explain(reason: &ApprovalReason) -> String {
         ApprovalReason::ProvisionallyAllowed(id) => {
             format!("finding {} was only allowed provisionally", id.0)
         }
+        ApprovalReason::ReviewerDisagrees(id) => format!(
+            "the reviewer repeated settled or deferred finding {} without new grounds. Decide whether it matters",
+            id.0
+        ),
         ApprovalReason::LastingConsequences => {
             "a provisional decision of the plan has lasting consequences".into()
         }
@@ -703,6 +707,30 @@ fn show_decision(
     Ok(())
 }
 
+fn show_follow_up(out: &mut dyn Write, tracked: &TrackedFinding) -> io::Result<()> {
+    if let Some(f) = &tracked.follow_up {
+        writeln!(out, "      Follow up ({}) {}", f.when, f.action)?;
+    }
+    for held in &tracked.held {
+        writeln!(out, "      Held for personal approval on {}", held.commit)?;
+        if let Some(f) = &held.raised {
+            writeln!(out, "        [{:?}] {}", f.severity, f.summary)?;
+            if let Some(b) = &f.behavior {
+                writeln!(out, "        {b}")?;
+            }
+        }
+        writeln!(
+            out,
+            "        Value: {}",
+            held.value.as_deref().unwrap_or("unspecified")
+        )?;
+        for r in &held.evidence {
+            writeln!(out, "        {}", cite(r))?;
+        }
+    }
+    Ok(())
+}
+
 fn show_finding(out: &mut dyn Write, id: FindingId, tracked: &TrackedFinding) -> io::Result<()> {
     let Finding {
         summary, behavior, ..
@@ -728,6 +756,7 @@ fn show_finding(out: &mut dyn Write, id: FindingId, tracked: &TrackedFinding) ->
     for form in &tracked.restated {
         writeln!(out, "      also described as: {}", form.summary)?;
     }
+    show_follow_up(out, tracked)?;
     for reopening in &tracked.reopened {
         let reason: Vec<_> = reopening.reason.iter().map(cite).collect();
         writeln!(
@@ -981,20 +1010,35 @@ fn explain_result(result: &StageResult) -> Vec<String> {
                 .collect()
         }
         StageResult::Review(review) => {
-            let raised = review.findings.iter().map(|Raised { finding, relation }| {
-                let relation = match relation {
-                    None | Some(Relation::New) => String::new(),
-                    Some(Relation::Continues(id)) => format!(", continues finding {}", id.0),
-                    Some(Relation::CausedByFixOf(id)) => {
-                        format!(", caused by the fix of finding {}", id.0)
-                    }
-                };
-                let (severity, summary) = (finding.severity, &finding.summary);
-                format!(
-                    "raised [{severity:?}]{relation}: {summary}{}",
-                    because(&finding.evidence)
-                )
-            });
+            let raised = review.findings.iter().map(
+                |Raised {
+                     finding,
+                     relation,
+                     follow_up,
+                     value,
+                 }| {
+                    let follow = follow_up
+                        .as_ref()
+                        .map(|f| format!(", follow up ({}) {}", f.when, f.action))
+                        .unwrap_or_default();
+                    let gain = value
+                        .as_ref()
+                        .map(|v| format!(", value: {v}"))
+                        .unwrap_or_default();
+                    let relation = match relation {
+                        None | Some(Relation::New) => String::new(),
+                        Some(Relation::Continues(id)) => format!(", continues finding {}", id.0),
+                        Some(Relation::CausedByFixOf(id)) => {
+                            format!(", caused by the fix of finding {}", id.0)
+                        }
+                    };
+                    let (severity, summary) = (finding.severity, &finding.summary);
+                    format!(
+                        "raised [{severity:?}]{relation}: {summary}{}{follow}{gain}",
+                        because(&finding.evidence)
+                    )
+                },
+            );
             let assessed = review
                 .assessments
                 .iter()
@@ -1009,7 +1053,14 @@ fn explain_result(result: &StageResult) -> Vec<String> {
                 let (what, evidence) = match recheck {
                     Recheck::Fixed { evidence } => ("is fixed", evidence),
                     Recheck::Holds { evidence } => ("stays as it is", evidence),
-                    Recheck::Reopened { evidence } => ("is open again", evidence),
+                    Recheck::Reopened { evidence, value } => {
+                        return format!(
+                            "reviewer asked to reopen finding {}, value: {}{}",
+                            id.0,
+                            value.as_deref().unwrap_or("unspecified"),
+                            because(evidence)
+                        );
+                    }
                 };
                 format!("finding {} {what}{}", id.0, because(evidence))
             });

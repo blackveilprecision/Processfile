@@ -30,7 +30,8 @@ review:
         result:
           Review:
             findings:
-              - finding:
+              - follow_up: { when: Before release, action: Preserve spaces in names }
+                finding:
                   kind: Ordinary
                   severity: High
                   summary: A name with a space is cut off.
