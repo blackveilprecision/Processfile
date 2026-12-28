@@ -41,7 +41,7 @@ Unknown or repeated settings are errors. Without `allow_no_required_checks`, at 
 
 ## 4. States and outcomes
 
-A run is **`running`** while its holder works. A technical interruption, recorded with reason and known reset time, makes it **`paused`** until `resume`. A required authorization makes it **`awaiting_human`** until `decide`, listing valid actions. **`completed`** (merged) and **`stopped`** (cancelled, with reason) are final. Pauses and waits retain no run lock. Only the dispatching engine, supervisor and delegate tree may remain (§10). **Disagreement alone never waits for a person** (§8).
+A run is **`running`** while held for work or reserved (`run --reserve`, §10). Technical interruptions mean **`paused`** until `resume`, recording reason and known reset time. Required authorization means **`awaiting_human`** until `decide`, listing valid actions. **`completed`** (merged) and **`stopped`** (cancelled, with reason) are final. Pauses and waits retain no run lock. Only the dispatching engine, supervisor and delegate tree may remain (§10). **Disagreement alone never waits for a person** (§8).
 
 | Result | Effect |
 |---|---|
@@ -55,7 +55,7 @@ A run is **`running`** while its holder works. A technical interruption, recorde
 
 **Limits.** A new base resets plan corrections (2) and reconciliations (2), passing checks reset validation repairs (3), a passing verdict resets review rejections (2), and a replan resets all four. Refreshes (2) count until a person is asked to approve. Replans (2) and stage attempts (40) never reset. `retry` allows, beyond use and until reset, 5 more stage attempts or 1 of anything else.
 
-**Human decisions** are `approve`, `fix`, `replan`, `repeat` (a stage), `retry` (extend an exhausted limit, or re-examine an unclear merge), `merged` or `not-merged` (what became of one), and `cancel`. One identifier from `status` binds each decision to run, revision, evidence and wait. Mismatches and commands from stages are refused with reasons. Only `approve` and `fix` can be delegated (§10).
+**Human decisions** are `approve`, `fix`, `replan`, `repeat` (a stage), `retry` (extend an exhausted limit, or re-examine an unclear merge), `merged` or `not-merged` (what became of one), and `cancel`. A `status` identifier binds each decision to run, revision, evidence and wait. Mismatches and commands from stages are refused with reasons. Only `approve` and `fix` are delegable (§10).
 
 ## 5. Runtimes and supervision
 
@@ -118,21 +118,23 @@ Only exit 0 passes a required check. Missing command, timeout or skip is *no res
 
 Apply results in obligation order regardless of completion order. Review counts only after acceptable `test`. Required check failure supersedes review. Review may name pending checks, but only passing checks can replace tests or support closure (§7). Partial results permit no verdict, approval or merge. Stale or superseded results cannot satisfy obligations. Retain history and flags. Merge requires fresh review and all required checks passing on the final candidate and base.
 
-**Shared files.** A check's `shared_files`, such as a manifest, are both process and product. A candidate changing one may change the check's meaning: the file is assessed like a test, and a person must approve.
+**Shared files.** `shared_files` are process and product. Changes may alter a check's meaning. Assess them like tests and require personal approval.
 
 ## 10. Approval
 
-Approval is automatic only if **every** changed path matches `automatic_paths` and none of these applies:
+Automatic approval requires **every** changed path to match `automatic_paths` and excludes:
 
 - changes to trusted snapshot files, shared files or paths in `human_paths`;
 - a validation finding settled without a fix, or a blocking one provisionally allowed;
-- any role ever had a real runtime this run;
+- any role ever assigned a real runtime this run;
 - no required check, or a provisional plan decision whose consequences outlast reverting the code;
-- an *authorization flag* from any agent, even in a failed attempt, for security, data loss or compatibility.
+- any agent's security, data loss or compatibility *authorization flag*, including failed attempts.
 
-Otherwise a person or their **delegate** approves. Grants (§3) name the `delegate`, the granting person (`granted_by`), `repository` (main checkout or Git common directory) and `target`. Optional `may` lists `approve` (default), `fix` or both. Optional `allow_reasons` lists `broken_compatibility` (flag), `lasting_consequences` (plan decision) or both. Omission adds none. Empty lists, empty or unknown entries and repeated reasons are errors. Nobody grants to themselves. Repositories, stages and delegates cannot grant authority or select delegates.
+Otherwise a person or their **delegate** approves. Grants (§3) name `delegate`, grantor (`granted_by`), `repository` (main checkout or Git common directory) and `target`. Optional `may` lists `approve` (default), `fix` or both. Optional `allow_reasons` lists `broken_compatibility` (flag), `lasting_consequences` (plan decision) or both, defaulting to neither. Empty lists, empty or unknown entries and repeated reasons are errors. No self-grants. Repositories, stages and delegates cannot grant authority or select delegates.
 
-Delegates act only while a reviewed candidate awaits approval and every reason is a path outside both lists, a real runtime or allowed by their grant. Allowed reasons extend neither `may` nor automation. Other reasons, waits and pauses require a person. Delegated `fix` requires a nonblank message and requests reimplementation (§4), approving nothing and raising no limit.
+Delegates act only while a reviewed candidate awaits approval. Permitted reasons are paths outside both lists, real runtimes and reasons covered by `allow_reasons` or advance authorization. Other reasons, waits and pauses require a person. Neither opt-in extends `may` or automation. Delegated `fix` requires a nonblank message and requests reimplementation (§4), approving nothing and raising no limit.
+
+**Advance authorization** covers trusted-file reasons for one delegated `approve`, excluding `allow_reasons`. Before any attempt, `authorize` binds a reserved run to a unique settings `authorizations` entry specifying run, repository, target, base, delegate, `granted_by` and complete expected Git tree. Live target and run base must equal that base. Require an exact, well-formed candidate tree.
 
 **Dispatch (2.3).** After all checks, launch only the selected delegate whose existing grant covers this approval wait. Dispatch adds no access, authority or approval. Persist selection, dispatch identity and ownership before launch under the grant-independent wait identifier. Reconcile on restart. Dispatch at most once per wait across grants, restarts and duplicates. Attempt limits bound corrections and dispatches.
 
@@ -144,13 +146,13 @@ With dispatch enabled, only the selected delegate or a person decides approval w
 
 Delegates independently assess scope and evidence, then record decisions directly under their grant and identifier. Spending, scope or architecture changes, irreversible operations (including live migration) and material disagreements remain the owner's decisions. The engine cannot judge them.
 
-At recording the engine checks settings, reasons, permissions and grant-specific identifier (§4), refusing changed, withdrawn, ambiguous or insufficient grants. Later withdrawal leaves decisions intact. Until merge, `cancel` stops the run. Records retain the grant and distinguish delegated from personal decisions, delegated from automatic approvals and corrections from approvals. Older programs refuse unknown grant fields. Under Trusted Local, names are declarations. The engine cannot verify command issuers or grant authors.
+At recording, verify reasons, permissions and identifier (§4, including grant and any authorization). Refuse changed, withdrawn, ambiguous or insufficient settings authority. Later withdrawal leaves decisions intact. Records retain authority and distinguish delegated, personal and automatic decisions, and corrections from approvals. Older programs refuse unknown grant fields, authorization settings and authorized runs. Trusted Local cannot verify declared command issuers or grant authors.
 
 ## 11. Base movement and merge
 
 **Invariant:** the target commit is the candidate's ancestor, so merged and validated trees match.
 
-**Refreshes are lazy.** The engine reads the target only before the final checks, again before approval, and in the merge. It snapshots the target alone, and merges the target into the candidate (needs Git 2.38) without moving a branch, so an interrupted refresh is repeated. Then all but plan and implementation repeat, those only if the plan is rejected. The run records process changes, what became stale, and why. Reread the target after preparation. Accept only a match, treating later movement as subsequent to refresh. Otherwise prepare again. Returning to the recorded base before acceptance consumes no refresh and preserves valid evidence and approval.
+**Refreshes are lazy.** Read the target only before final checks, before approval, during merge and for advance authorization (§10). Snapshot only the target. Merge it into the candidate (Git 2.38 required) without moving branches. Repeat interrupted refreshes. Repeat planning and implementation only on plan rejection, everything else always. Record process changes, what became stale and why. Reread the target after preparation. Accept only a match, treating later movement as subsequent to refresh. Otherwise prepare again. Returning to the recorded base before acceptance consumes no refresh and preserves valid evidence and approval.
 
 **Conflicts** go to the implementer, as merged files with markers in `work`, once the plan is accepted on the new base. The resolved candidate's parents are always the previous candidate and new base. It may discard either side's changes. Reviewers see both commits, Git's automatic merges and where line counts show either side's changes partly or wholly missing. A loss alone neither blocks nor needs a person, but lost validation must be assessed. Conflict markers left there make it incomplete, except examples a file already contained, even under an earlier name, and no more often.
 

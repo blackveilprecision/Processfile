@@ -34,6 +34,23 @@ fn example_reads_as_annotated() {
         assert!(EXAMPLE.contains(from), "{from}");
         read(&EXAMPLE.replace(from, to))
     };
+    let entry = settings.authorization("1a2b3c4d").unwrap();
+    assert_eq!(entry.delegate, grant.delegate);
+    assert_eq!(entry.granted_by, grant.granted_by);
+    assert_eq!(entry.repository, grant.repository);
+    assert_eq!(entry.target, grant.target);
+    assert!(variant("1a2b3c4d", "*").is_err());
+    assert!(variant(&entry.tree, "abc").is_err());
+    assert!(variant(&entry.base, &entry.base.to_uppercase()).is_err());
+    let block = include_str!("../README.md")
+        .split_once("```yaml\nauthorizations:")
+        .unwrap()
+        .1
+        .split_once("```")
+        .unwrap()
+        .0;
+    let example = read(&format!("authorizations:{block}")).unwrap();
+    assert_eq!(example.authorization(&entry.run).unwrap().tree, entry.tree);
     let may = "may: [approve, fix]";
     let reasons = "allow_reasons: [broken_compatibility, lasting_consequences]";
     assert_eq!(
@@ -57,6 +74,7 @@ fn example_reads_as_annotated() {
     for defaults in [Settings::read(state.path()).unwrap(), read("").unwrap()] {
         assert!(defaults.writable.is_empty());
         assert!(defaults.delegates.is_empty());
+        assert!(defaults.authorizations.is_empty());
     }
 }
 
