@@ -1469,7 +1469,7 @@ fn eventful() -> Project {
         ),
         (
             "review",
-            "return: { result: { Review: { assessments: {}, rechecks: {}, findings: [{ finding: \
+            "return: { result: { Review: { assessments: {}, rechecks: {}, findings: [{ follow_up: { when: Later, action: Shorten }, finding: \
              { kind: Ordinary, severity: High, summary: Too long }, relation: New }] } } }"
                 .into(),
         ),

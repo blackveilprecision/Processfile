@@ -91,6 +91,7 @@ pub enum ApprovalReason {
     Flag(Flag),
     /// Lost validation was reported and settled without a fix.
     ValidationDisputed(FindingId),
+    ReviewerDisagrees(FindingId),
     /// A blocking finding was allowed provisionally, however reversible the arbiter considers it.
     ProvisionallyAllowed(FindingId),
     /// A provisional decision about the plan whose consequences outlast reverting the code.
@@ -114,6 +115,7 @@ impl ApprovalReason {
                 PathReason::HumanPath | PathReason::TrustedFile | PathReason::SharedFile,
             )
             | Self::Flag(Flag::Security | Flag::DataLoss)
+            | Self::ReviewerDisagrees(_)
             | Self::ValidationDisputed(_)
             | Self::ProvisionallyAllowed(_)
             | Self::NoRequiredChecks => false,

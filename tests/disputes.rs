@@ -72,7 +72,7 @@ fn pass() -> Value {
 
 fn finding(summary: &str, relation: Value) -> Value {
     json!({
-        "finding": { "kind": "Ordinary", "severity": "High", "summary": summary },
+        "follow_up": {"when":"before release","action":"check names"}, "finding": { "kind": "Ordinary", "severity": "High", "summary": summary },
         "relation": relation,
     })
 }
@@ -1562,4 +1562,42 @@ fn authorization_flag_survives_the_attempt_that_raised_it() {
             project.decide(&run, "approve", 0);
         }
     });
+}
+
+#[test]
+fn report_shows_what_a_person_is_asked_to_approve() {
+    let first = review(json!([finding("It is rude", Value::Null)]), json!({}));
+    let mut raised = finding("Still too abrupt", json!({"Continues":1}));
+    raised["value"] = "Avoid offending readers".into();
+    raised["follow_up"] = json!({"when":"before merge","action":"check tone"});
+    raised["finding"]["evidence"] = file();
+    let second = review(json!([raised]), json!({}));
+    let project = disputed(ruling("Uncertain", "Proceed"))
+        .then("review", &[first, second])
+        .project();
+    // Only an operator's machine settings enable focused rechecks (#53).
+    fs::create_dir_all(project.home()).unwrap();
+    fs::write(
+        project.home().join(processfile::settings::SETTINGS),
+        "focused_rechecks: true\n",
+    )
+    .unwrap();
+    let run = project.run(11);
+    project.decide_with(&run, &["fix", "--message", "Greet me"], 11);
+    assert!(reason(&project, &run).contains("without new grounds"));
+    let report = project.cli(&["report", &run]).text;
+    assert!(report.contains("  Rechecks: focused (#53)"), "{report}");
+    assert_eq!(project.status(&run)["focused_rechecks"], true);
+    for command in ["report", "inspect"] {
+        let text = project.cli(&[command, &run]).text;
+        for detail in [
+            "Held for personal approval",
+            "Still too abrupt",
+            "Follow up (before merge) check tone",
+            "Avoid offending readers",
+            "Follow up (before release) check names",
+        ] {
+            assert!(text.contains(detail), "{text}");
+        }
+    }
 }

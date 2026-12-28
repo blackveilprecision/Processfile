@@ -1109,3 +1109,34 @@ fn correction_and_renewed_approval_each_need_both_opt_ins() {
     assert_eq!(store.replay(&id).unwrap(), store.load(&id).unwrap());
     refused(&p, &id, &renewed, "approve the merge");
 }
+
+/// Only the machine settings enable focused rechecks (#53). `run` records them, and `status` shows what was recorded,
+/// whatever the settings say later.
+#[test]
+fn focused_rechecks_are_recorded_from_the_settings_when_a_run_is_created() {
+    for focused in [false, true] {
+        let project = Project::new(APPROVAL);
+        if focused {
+            fs::create_dir_all(project.home()).unwrap();
+            fs::write(project.home().join(SETTINGS), "focused_rechecks: true\n").unwrap();
+        }
+        let result = project.cli(&["run", "--input", "../task.md"]);
+        assert_eq!(result.code, 11, "{}", result.text);
+        let said = "Focused rechecks: on (recorded for this run)";
+        assert_eq!(result.text.contains(said), focused, "{}", result.text);
+        let run = result.text.split(' ').nth(1).unwrap();
+        if focused {
+            fs::remove_file(project.home().join(SETTINGS)).unwrap();
+        }
+        assert_eq!(project.status(run)["focused_rechecks"], focused);
+        let status = project.cli(&["status", run]).text;
+        let line = "  Rechecks:  focused (#53), recorded when the run was created";
+        assert_eq!(status.contains(line), focused, "{status}");
+        let report = project.cli(&["report", run]).text;
+        assert_eq!(
+            report.contains("  Rechecks: focused (#53)"),
+            focused,
+            "{report}"
+        );
+    }
+}

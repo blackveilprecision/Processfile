@@ -317,6 +317,7 @@ fn settled_decision_is_kept_only_if_a_later_review_confirms_it() {
     let unconfirmed = Recheck::Holds { evidence: vec![] };
     let changed = Recheck::Reopened {
         evidence: evidence(),
+        value: None,
     };
     for recheck in [unconfirmed, changed] {
         let mut sim = next_review(recheck);
@@ -338,6 +339,7 @@ fn reopened_finding_is_challenged_again_even_for_the_same_candidate() {
         .unwrap();
     let reopened = Recheck::Reopened {
         evidence: evidence(),
+        value: None,
     };
     sim.returns(Review, review(vec![], vec![(1, reopened)]));
     sim.returns(Challenge, challenge(vec![(1, Conclusion::Confirmed)]));
@@ -585,6 +587,10 @@ fn replaced_by(sim: &Sim, checks: &[&str], rechecks: Vec<(u32, Recheck)>) -> Sta
 
 /// Adds advisory checks: two after the implementation, one before the merge, and one at both times.
 fn advised() -> Sim {
+    advised_as(false)
+}
+
+fn advised_as(focused: bool) -> Sim {
     let mut process = process("base");
     for (name, triggers) in [
         ("first", vec![Trigger::PostImplementation]),
@@ -599,7 +605,10 @@ fn advised() -> Sim {
         };
         process.checks.insert(name.into(), check);
     }
-    Sim::with(process)
+    match focused {
+        true => Sim::focused_with(process),
+        false => Sim::with(process),
+    }
 }
 
 /// What checks said instead of passing. `None` stands for nothing at all.
@@ -658,6 +667,8 @@ fn replaced_test_is_assessed_again_once_no_replacement_passes() {
         };
         first.findings.push(Raised {
             finding: finding("something else"),
+            follow_up: follow_up(),
+            value: None,
             relation: None,
         });
         sim.returns(Review, StageResult::Review(first));
@@ -990,7 +1001,13 @@ fn review_cannot_raise_a_finding_and_leave_it_closed() {
         match name {
             "fixed" => vec![(1, Recheck::Fixed { evidence })],
             "holds" => vec![(1, Recheck::Holds { evidence })],
-            "reopened" => vec![(1, Recheck::Reopened { evidence })],
+            "reopened" => vec![(
+                1,
+                Recheck::Reopened {
+                    evidence,
+                    value: None,
+                },
+            )],
             _ => vec![],
         }
     };
@@ -1160,6 +1177,7 @@ fn more_permissive_target_releases_no_finding_that_counted() {
             1,
             Recheck::Reopened {
                 evidence: evidence(),
+                value: None,
             },
         )];
         sim.returns(
@@ -1497,11 +1515,19 @@ fn result_of(sim: &Sim, name: &str) -> Reference {
 /// A run that waits for approval, after its only finding was closed because of these checks, and of a file if that is said.
 /// All advisory checks passed, except for these.
 fn closed_by(way: Closed, named: &[&str], file: bool, except: &[&str]) -> Sim {
+    closed_after(advised(), way, named, file, except)
+}
+
+/// The same, in a run with focused rechecks (#53).
+fn focused_closed_by(way: Closed, named: &[&str], file: bool, except: &[&str]) -> Sim {
+    closed_after(advised_as(true), way, named, file, except)
+}
+
+fn closed_after(mut sim: Sim, way: Closed, named: &[&str], file: bool, except: &[&str]) -> Sim {
     let failed: Vec<_> = except
         .iter()
         .map(|name| (*name, Some(CheckStatus::Failed)))
         .collect();
-    let mut sim = advised();
     for commit in ["one", "two"] {
         sim.returns(Implement, needing_approval(commit));
         sim.returns(Test, StageResult::Test(results(&EARLY, &failed)));
@@ -1669,7 +1695,16 @@ fn closed_finding_that_lost_its_evidence_is_challenged_unless_something_else_sup
             },
             |_| {
                 let evidence = evidence();
-                review(vec![], vec![(1, Recheck::Reopened { evidence })])
+                review(
+                    vec![],
+                    vec![(
+                        1,
+                        Recheck::Reopened {
+                            evidence,
+                            value: None,
+                        },
+                    )],
+                )
             },
             |_| {
                 review_of(
@@ -1707,7 +1742,16 @@ fn closed_finding_that_lost_its_evidence_is_challenged_unless_something_else_sup
     repeat_checks(&mut sim, &failed);
     sim.until(Review);
     let evidence = evidence();
-    let back = review(vec![], vec![(1, Recheck::Reopened { evidence })]);
+    let back = review(
+        vec![],
+        vec![(
+            1,
+            Recheck::Reopened {
+                evidence,
+                value: None,
+            },
+        )],
+    );
     sim.returns(Review, back);
     sim.returns(Challenge, challenge(vec![(1, Conclusion::Confirmed)]));
     sim.trace.clear();
@@ -1833,4 +1877,853 @@ fn closed_finding_is_considered_again_on_a_new_base_without_its_check() {
         sim.step();
         assert_eq!(sim.run.failures().len(), usize::from(answered));
     }
+}
+
+fn repeat(raised: bool, evidence: Vec<Reference>, value: Option<&str>) -> StageResult {
+    let value = value.map(str::to_owned);
+    if !raised {
+        return review(vec![], vec![(1, Recheck::Reopened { evidence, value })]);
+    }
+    let f = Finding {
+        evidence,
+        ..finding("consumer fails")
+    };
+    let StageResult::Review(mut r) =
+        review_of(vec![(f, Relation::Continues(FindingId(1)))], vec![])
+    else {
+        unreachable!()
+    };
+    r.findings[0].value = value;
+    StageResult::Review(r)
+}
+
+fn personal(sim: &Sim) {
+    let reason = ApprovalReason::ReviewerDisagrees(FindingId(1));
+    let Wait::Approval(reasons) = sim.wait() else {
+        panic!("expected approval")
+    };
+    assert!(reasons.contains(&reason));
+    use processfile::settings::AllowedReason::*;
+    assert!(!reason.delegable(&BTreeSet::from([BrokenCompatibility, LastingConsequences])));
+}
+
+#[test]
+fn one_grounded_answer_sends_the_whole_objection_to_challenge() {
+    for two_raised in [false, true] {
+        for fresh_first in [false, true] {
+            let mut sim = focused_closed_by(Closed::Refuted, &[], true, &[]);
+            let answer = |raised, fresh: bool| {
+                let refs = if fresh {
+                    vec![Reference::Commit("caller".into())]
+                } else {
+                    evidence()
+                };
+                let StageResult::Review(r) = repeat(raised, refs, Some("The caller fails")) else {
+                    unreachable!()
+                };
+                r
+            };
+            let mut review = answer(two_raised, fresh_first);
+            review.findings.extend(answer(true, !fresh_first).findings);
+            sim.decide(Action::Repeat(Review, "again".into())).unwrap();
+            sim.returns(Review, StageResult::Review(review));
+            sim.until(Challenge);
+            let f = &sim.run.findings()[&FindingId(1)];
+            assert_eq!(f.disposition, Disposition::Open);
+            assert!(f.held.is_empty(), "{two_raised} {fresh_first}");
+            assert!(f.cited.contains(&Reference::Commit("caller".into())));
+            sim.returns(Challenge, challenge(vec![(1, Conclusion::Nonblocking)]));
+            sim.drive();
+            assert_eq!(disposition(&sim), Disposition::Nonblocking);
+            delegable(&sim);
+        }
+    }
+}
+
+fn delegable(sim: &Sim) {
+    let Wait::Approval(reasons) = sim.wait() else {
+        panic!("expected approval")
+    };
+    assert!(!reasons.is_empty());
+    assert!(
+        reasons.iter().all(|r| r.delegable(&BTreeSet::new())),
+        "{reasons:?}"
+    );
+}
+
+#[test]
+fn supported_confirmation_resolves_only_the_held_disagreement() {
+    for way in [Closed::Refuted, Closed::Allowed] {
+        let mut sim = focused_closed_by(way, &[], true, &[]);
+        sim.decide(Action::Repeat(Review, "again".into())).unwrap();
+        sim.returns(Review, repeat(true, evidence(), None));
+        sim.drive();
+        personal(&sim);
+        sim.decide(Action::Repeat(Review, "verify".into())).unwrap();
+        sim.returns(
+            Review,
+            review(
+                vec![],
+                vec![(
+                    1,
+                    Recheck::Holds {
+                        evidence: evidence(),
+                    },
+                )],
+            ),
+        );
+        sim.drive();
+        assert_eq!(sim.run.findings()[&FindingId(1)].held.len(), 1);
+        if matches!(way, Closed::Allowed) {
+            assert_eq!(
+                sim.wait(),
+                &Wait::Approval(BTreeSet::from([
+                    ApprovalReason::Path(PathReason::Unclassified),
+                    ApprovalReason::ProvisionallyAllowed(FindingId(1))
+                ]))
+            );
+        } else {
+            delegable(&sim);
+        }
+    }
+}
+
+#[test]
+fn held_evidence_is_not_new_on_the_next_review() {
+    for raised in [true, false] {
+        let mut sim = focused_closed_by(Closed::Refuted, &[], true, &[]);
+        let first = vec![Reference::Commit("caller".into())];
+        let gain = Some("The changed dependency breaks its caller");
+        for (i, answer) in [
+            repeat(raised, first.clone(), None),
+            repeat(raised, first, gain),
+            repeat(raised, evidence(), gain),
+            repeat(
+                raised,
+                vec![
+                    Reference::Text("new".into()),
+                    Reference::Unresolved {
+                        claimed: Box::new(Reference::Attempt(99)),
+                        reason: "unknown".into(),
+                    },
+                ],
+                gain,
+            ),
+            repeat(raised, vec![Reference::Attempt(1)], Some("  ")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            sim.decide(Action::Repeat(Review, "again".into())).unwrap();
+            sim.returns(Review, answer);
+            assert_eq!(sim.drive(), [Review]);
+            let f = &sim.run.findings()[&FindingId(1)];
+            assert_eq!(f.disposition, Disposition::Rejected);
+            assert_eq!(f.held.len(), i + 1);
+            assert_eq!(f.basis, evidence());
+            personal(&sim);
+        }
+        sim.decide(Action::Fix("Change dependency".into())).unwrap();
+        sim.returns(
+            Review,
+            repeat(
+                raised,
+                vec![Reference::Commit("new dependency".into())],
+                gain,
+            ),
+        );
+        sim.until(Challenge);
+        assert_eq!(disposition(&sim), Disposition::Open);
+        sim.returns(Challenge, challenge(vec![(1, Conclusion::Confirmed)]));
+        sim.returns(Implement, needing_approval("fixed"));
+        sim.drive();
+        assert_eq!(disposition(&sim), Disposition::Fixed);
+        assert_eq!(sim.run.findings()[&FindingId(1)].held.len(), 5);
+        delegable(&sim);
+        sim.decide(Action::Approve).unwrap();
+        assert_eq!(sim.drive(), [Merge]);
+    }
+}
+
+#[test]
+fn citations_survive_holds_and_arbitration() {
+    let mut sim = Sim::focused();
+    sim.returns(Review, review(vec![finding("f")], vec![]));
+    sim.returns(Challenge, challenge(vec![(1, Conclusion::Uncertain)]));
+    let mut ruling = arbitrate(vec![(1, Conclusion::Nonblocking, Choice::Proceed)]);
+    if let StageResult::Arbitrate(a) = &mut ruling {
+        a.get_mut(&FindingId(1)).unwrap().answer.evidence = vec![Reference::Attempt(1)];
+    }
+    sim.returns(Arbitrate, ruling);
+    sim.until(PreMerge);
+    assert_eq!(disposition(&sim), Disposition::Nonblocking);
+    let cited = vec![Reference::Attempt(2)];
+    sim.decide(Action::Repeat(Review, "check".into())).unwrap();
+    sim.returns(
+        Review,
+        review(
+            vec![],
+            vec![(
+                1,
+                Recheck::Holds {
+                    evidence: cited.clone(),
+                },
+            )],
+        ),
+    );
+    sim.until(PreMerge);
+    for refs in [cited, evidence()] {
+        sim.decide(Action::Repeat(Review, "again".into())).unwrap();
+        sim.returns(Review, repeat(true, refs, Some("Look again")));
+        sim.until(PreMerge);
+    }
+    let f = &sim.run.findings()[&FindingId(1)];
+    assert_eq!(f.follow_up, follow_up());
+    assert_eq!(f.held.len(), 2);
+    sim.drive();
+    personal(&sim);
+}
+
+#[test]
+fn held_wording_matches_without_raising_severity_on_refresh() {
+    let low = |s| Finding {
+        severity: Severity::Low,
+        ..finding(s)
+    };
+    let mut sim = Sim::focused();
+    sim.returns(Review, review(vec![low("original")], vec![]));
+    sim.until(PreMerge);
+    sim.decide(Action::Repeat(Review, "check".into())).unwrap();
+    sim.returns(Review, review(vec![low("original")], vec![]));
+    sim.until(PreMerge);
+    assert!(sim.run.findings()[&FindingId(1)].held.is_empty());
+    assert_eq!(disposition(&sim), Disposition::Minor);
+    sim.decide(Action::Repeat(Review, "check severity".into()))
+        .unwrap();
+    let continues = Relation::Continues(FindingId(1));
+    sim.returns(
+        Review,
+        review_of(
+            vec![
+                (low("other"), continues),
+                (finding("other"), Relation::New),
+                (finding("third"), continues),
+            ],
+            vec![],
+        ),
+    );
+    sim.until(PreMerge);
+    refresh_with(
+        &mut sim,
+        Severity::Medium,
+        Refresh::Merged(candidate("next")),
+    );
+    assert!(sim.until(Review).since.is_none());
+    sim.returns(Review, review(vec![finding("third")], vec![]));
+    sim.drive();
+    personal(&sim);
+    assert_eq!(sim.run.findings().len(), 1);
+    let f = &sim.run.findings()[&FindingId(1)];
+    assert_eq!(
+        (f.disposition, f.severity()),
+        (Disposition::Minor, Severity::Low)
+    );
+    // All three answers of the third review are about the finding and held together, the Low one too.
+    assert_eq!(f.held.len(), 4);
+}
+
+#[test]
+fn validation_and_distinct_findings_still_get_a_challenge() {
+    for (initial, repeat_kind) in [
+        (FindingKind::Ordinary, FindingKind::Validation),
+        (FindingKind::Validation, FindingKind::Ordinary),
+    ] {
+        for severity in [Severity::Low, Severity::High] {
+            let mut sim = Sim::focused();
+            let first = Finding {
+                kind: initial,
+                severity,
+                ..finding("f")
+            };
+            sim.returns(Review, review(vec![first], vec![]));
+            if initial == FindingKind::Validation || severity == Severity::High {
+                sim.returns(Challenge, challenge(vec![(1, Conclusion::Refuted)]));
+            }
+            sim.until(PreMerge);
+            refresh_with(&mut sim, Severity::High, Refresh::Merged(candidate("next")));
+            assert!(sim.until(Review).since.is_none());
+            let again = Finding {
+                kind: repeat_kind,
+                severity,
+                ..finding("f")
+            };
+            sim.returns(
+                Review,
+                review_of(
+                    vec![
+                        (again, Relation::Continues(FindingId(1))),
+                        (finding("distinct"), Relation::New),
+                    ],
+                    vec![],
+                ),
+            );
+            sim.until(Challenge);
+            for id in [1, 2] {
+                assert_eq!(sim.disposition(id), Disposition::Open);
+                assert!(sim.run.findings()[&FindingId(id)].held.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn timing_and_action_are_required_even_before_a_nonblocking_ruling() {
+    for follow in [
+        None,
+        Some(FollowUp {
+            when: " ".into(),
+            action: "fix".into(),
+        }),
+        Some(FollowUp {
+            when: "later".into(),
+            action: "".into(),
+        }),
+    ] {
+        let mut sim = Sim::focused();
+        let StageResult::Review(mut r) = review(vec![finding("f")], vec![]) else {
+            unreachable!()
+        };
+        r.findings[0].follow_up = follow;
+        sim.returns(Review, StageResult::Review(r));
+        sim.returns(Review, review(vec![finding("f")], vec![]));
+        sim.returns(Challenge, challenge(vec![(1, Conclusion::Nonblocking)]));
+        assert_eq!(
+            sim.drive(),
+            [
+                Plan, CheckPlan, Implement, Test, Review, Review, Challenge, PreMerge, Merge
+            ]
+        );
+        assert_eq!(sim.run.findings()[&FindingId(1)].follow_up, follow_up());
+    }
+}
+
+#[test]
+fn held_defect_requires_a_person_until_review_verifies_the_fix() {
+    let mut sim = Sim::focused();
+    sim.returns(Review, review(vec![finding("f")], vec![]));
+    sim.returns(Challenge, challenge(vec![(1, Conclusion::Refuted)]));
+    sim.until(PreMerge);
+    refresh_with(&mut sim, Severity::High, Refresh::Merged(candidate("next")));
+    sim.returns(Review, repeat(true, evidence(), Some("The caller fails")));
+    let mut stages = sim.drive();
+    personal(&sim);
+    sim.decide(Action::Fix("Repair the caller".into())).unwrap();
+    sim.returns(
+        Review,
+        review(
+            vec![],
+            vec![(
+                1,
+                Recheck::Fixed {
+                    evidence: evidence(),
+                },
+            )],
+        ),
+    );
+    stages.extend(sim.drive());
+    assert_eq!(disposition(&sim), Disposition::Fixed);
+    assert_eq!(stages.last(), Some(&Merge));
+}
+
+#[test]
+fn renewed_challenge_resolves_history_but_preserves_validation_safeguards() {
+    for validation in [false, true] {
+        let mut sim = focused_closed_by(Closed::Refuted, &[], true, &[]);
+        sim.decide(Action::Repeat(Review, "again".into())).unwrap();
+        sim.returns(Review, repeat(true, evidence(), None));
+        sim.drive();
+        personal(&sim);
+
+        sim.decide(Action::Repeat(Review, "verify".into())).unwrap();
+        let answer = if validation {
+            let StageResult::Review(mut r) = repeat(true, evidence(), None) else {
+                unreachable!()
+            };
+            r.findings[0].finding.kind = FindingKind::Validation;
+            StageResult::Review(r)
+        } else {
+            repeat(
+                true,
+                vec![Reference::Commit("caller".into())],
+                Some("The caller fails"),
+            )
+        };
+        sim.returns(Review, answer);
+        sim.until(Challenge);
+        assert_eq!(disposition(&sim), Disposition::Open);
+        let conclusion = if validation {
+            Conclusion::Refuted
+        } else {
+            Conclusion::Nonblocking
+        };
+        sim.returns(Challenge, challenge(vec![(1, conclusion)]));
+        sim.drive();
+        let f = &sim.run.findings()[&FindingId(1)];
+        assert_eq!(f.held.len(), 1);
+        assert!(f.held[0].resolved_in.is_some());
+        if validation {
+            let Wait::Approval(reasons) = sim.wait() else {
+                panic!("expected approval")
+            };
+            let reason = ApprovalReason::ValidationDisputed(FindingId(1));
+            assert!(reasons.contains(&reason));
+            assert!(!reason.delegable(&BTreeSet::new()));
+        } else {
+            assert_eq!(f.disposition, Disposition::Nonblocking);
+            delegable(&sim);
+        }
+    }
+}
+
+/// Without focused rechecks (#53), which is the default, the rules before them apply: a review needs no follow-up, a bare
+/// repetition reopens a settled finding, nothing is held, and the new fields change nothing.
+#[test]
+fn without_focused_rechecks_the_earlier_rules_apply() {
+    assert!(!processfile::settings::Settings::default().focused_rechecks);
+    assert!(!Sim::new().run.focused_rechecks());
+    assert!(Sim::focused().run.focused_rechecks());
+
+    let mut sim = Sim::new();
+    let StageResult::Review(mut r) = review(vec![finding("f")], vec![]) else {
+        unreachable!()
+    };
+    r.findings[0].follow_up = None;
+    sim.returns(Review, StageResult::Review(r));
+    sim.returns(Challenge, challenge(vec![(1, Conclusion::Nonblocking)]));
+    assert_eq!(
+        sim.drive(),
+        [
+            Plan, CheckPlan, Implement, Test, Review, Challenge, PreMerge, Merge
+        ]
+    );
+    assert_eq!(sim.run.findings()[&FindingId(1)].follow_up, None);
+
+    // The same answers, without and with what only focused rechecks look at.
+    let answered = |raised: bool, filled: bool| {
+        let mut sim = closed_by(Closed::Refuted, &[], true, &[]);
+        let value = filled.then_some("A new caller fails");
+        let StageResult::Review(mut r) = repeat(raised, evidence(), value) else {
+            unreachable!()
+        };
+        for raised in &mut r.findings {
+            raised.follow_up = follow_up().filter(|_| filled);
+        }
+        sim.decide(Action::Repeat(Review, "again".into())).unwrap();
+        sim.returns(Review, StageResult::Review(r));
+        sim.until(Challenge);
+        sim.run.findings()[&FindingId(1)].clone()
+    };
+    for raised in [true, false] {
+        let bare = answered(raised, false);
+        assert_eq!(bare.disposition, Disposition::Open, "{raised}");
+        assert_eq!(bare.reopened.len(), 1);
+        assert!(bare.held.is_empty() && bare.cited.is_empty() && bare.follow_up.is_none());
+        assert_eq!(answered(raised, true), bare);
+    }
+    // A minor finding continued as blocking: other_words_can_make_a_finding_more_severe_but_never_less.
+}
+
+/// A raised entry with what focused rechecks (#53) look at.
+fn entry(f: Finding, relation: Relation, refs: Vec<Reference>, value: Option<&str>) -> Raised {
+    let StageResult::Review(mut r) = review_of(
+        vec![(
+            Finding {
+                evidence: refs,
+                ..f
+            },
+            relation,
+        )],
+        vec![],
+    ) else {
+        unreachable!()
+    };
+    let mut raised = r.findings.remove(0);
+    raised.value = value.map(str::to_owned);
+    raised
+}
+
+fn low(summary: &str) -> Finding {
+    Finding {
+        severity: Severity::Low,
+        ..finding(summary)
+    }
+}
+
+/// Gives the next review these answers in both orders, and returns what became of the findings in both, with the inputs of
+/// the challenge if there is one.
+fn in_both_orders(
+    setup: &dyn Fn() -> Sim,
+    raised: Vec<Raised>,
+    rechecks: Vec<(u32, Recheck)>,
+) -> (Sim, Option<Inputs>) {
+    let mut judged = Vec::new();
+    for reversed in [false, true] {
+        let mut sim = setup();
+        let mut raised = raised.clone();
+        if reversed {
+            raised.reverse();
+        }
+        sim.until(Review);
+        sim.returns(
+            Review,
+            StageResult::Review(processfile::model::Review {
+                findings: raised,
+                assessments: BTreeMap::new(),
+                rechecks: rechecks
+                    .iter()
+                    .cloned()
+                    .map(|(id, r)| (FindingId(id), r))
+                    .collect(),
+            }),
+        );
+        sim.step();
+        assert!(sim.run.failures().is_empty(), "{:?}", sim.run.failures());
+        let inputs = match sim.run.next() {
+            Next::Run(work) if work.stage == Challenge => Some(work.inputs),
+            _ => None,
+        };
+        judged.push((sim, inputs));
+    }
+    let (second, second_inputs) = judged.pop().unwrap();
+    let (first, first_inputs) = judged.pop().unwrap();
+    assert_eq!(first.run.findings(), second.run.findings());
+    assert_eq!(first_inputs, second_inputs);
+    (first, first_inputs)
+}
+
+/// A finding refuted on an earlier review, and another review of the same candidate asked for.
+fn refuted() -> Sim {
+    let mut sim = focused_closed_by(Closed::Refuted, &[], true, &[]);
+    sim.decide(Action::Repeat(Review, "again".into())).unwrap();
+    sim
+}
+
+/// A Low finding that stays minor, and another review of the same candidate asked for.
+fn minor() -> Sim {
+    let mut sim = Sim::focused();
+    sim.returns(Review, review(vec![low("minor")], vec![]));
+    sim.until(PreMerge);
+    assert_eq!(disposition(&sim), Disposition::Minor);
+    sim.decide(Action::Repeat(Review, "again".into())).unwrap();
+    sim
+}
+
+fn commit(name: &str) -> Vec<Reference> {
+    vec![Reference::Commit(name.into())]
+}
+
+/// Ruling 2: all answers about one finding are judged together, in content order, whatever order they came in.
+#[test]
+fn answers_about_one_finding_give_the_same_state_in_both_orders() {
+    let one = Relation::Continues(FindingId(1));
+    let gain = Some("A new caller fails");
+    // Two grounded continuations of a settled finding: one reopening, with both reasons in content order.
+    let a = entry(finding("caller a"), one, commit("a"), gain);
+    let b = entry(finding("caller b"), one, commit("b"), gain);
+    let (sim, inputs) = in_both_orders(&refuted, vec![b.clone(), a.clone()], vec![]);
+    assert!(inputs.is_some());
+    let f = &sim.run.findings()[&FindingId(1)];
+    assert_eq!(f.disposition, Disposition::Open);
+    assert_eq!(f.reopened.len(), 1);
+    let reason: Vec<_> = [&a, &b]
+        .iter()
+        .flat_map(|r| {
+            let said = Reference::Text(format!("raised again: {}", r.finding.summary));
+            [said].into_iter().chain(r.finding.evidence.clone())
+        })
+        .collect();
+    assert_eq!(f.reopened[0].reason, reason);
+    assert_eq!(f.basis, reason);
+    assert_eq!(f.follow_up, a.follow_up);
+    assert!(f.held.is_empty());
+    for r in commit("a").iter().chain(&commit("b")) {
+        assert!(f.cited.contains(r));
+    }
+
+    // A grounded `Reopened` with a grounded continuation: the reason starts with the `Reopened` evidence.
+    let reopened = Recheck::Reopened {
+        evidence: commit("reopened"),
+        value: gain.map(Into::into),
+    };
+    let bare = entry(finding("f"), one, evidence(), None);
+    let (sim, _) = in_both_orders(&refuted, vec![a.clone(), bare.clone()], vec![(1, reopened)]);
+    let f = &sim.run.findings()[&FindingId(1)];
+    assert_eq!(f.disposition, Disposition::Open);
+    assert_eq!(f.reopened.len(), 1);
+    assert_eq!(f.reopened[0].reason[0], commit("reopened")[0]);
+    assert_eq!(f.follow_up, a.follow_up);
+
+    // Grounded `Continues` plus the same finding as `New` without a value, so without grounds: both are about it, one challenge, nothing held.
+    let words = finding("the same words");
+    let grounded = entry(words.clone(), one, commit("c"), gain);
+    let same = entry(words, Relation::New, commit("c"), None);
+    let (sim, inputs) = in_both_orders(&refuted, vec![same, grounded], vec![]);
+    assert_eq!(sim.run.findings().len(), 1);
+    assert!(inputs.is_some());
+    let f = &sim.run.findings()[&FindingId(1)];
+    assert_eq!((f.disposition, f.held.len()), (Disposition::Open, 0));
+
+    // Both without grounds: held, two entries in content order.
+    let high = entry(finding("bare high"), one, evidence(), None);
+    let lower = entry(
+        Finding {
+            severity: Severity::Medium,
+            ..finding("bare medium")
+        },
+        one,
+        evidence(),
+        gain,
+    );
+    let (sim, inputs) = in_both_orders(&refuted, vec![lower.clone(), high.clone()], vec![]);
+    assert!(inputs.is_none());
+    let f = &sim.run.findings()[&FindingId(1)];
+    assert_eq!(f.disposition, Disposition::Rejected);
+    let held: Vec<_> = f.held.iter().map(|h| h.raised.clone()).collect();
+    assert_eq!(held, [Some(high.finding), Some(lower.finding)]);
+    assert_eq!(f.seen_in, sim.run.candidate().unwrap().commit);
+
+    // New entries: two that differ only in severity are one finding, as the more severe one; distinct ones keep their ids.
+    let fresh = || {
+        let mut sim = Sim::focused();
+        sim.until(Review);
+        sim
+    };
+    let (sim, _) = in_both_orders(
+        &fresh,
+        vec![
+            entry(low("twice"), Relation::New, evidence(), None),
+            entry(finding("twice"), Relation::New, evidence(), None),
+        ],
+        vec![],
+    );
+    assert_eq!(sim.run.findings().len(), 1);
+    let f = &sim.run.findings()[&FindingId(1)];
+    let with_evidence = |f: Finding| Finding {
+        evidence: evidence(),
+        ..f
+    };
+    assert_eq!(f.finding, with_evidence(finding("twice")));
+    assert_eq!(f.restated, [with_evidence(low("twice"))]);
+    let (sim, _) = in_both_orders(
+        &fresh,
+        vec![
+            entry(finding("one"), Relation::New, evidence(), None),
+            entry(finding("two"), Relation::New, evidence(), None),
+        ],
+        vec![],
+    );
+    assert_eq!(sim.run.findings().len(), 2);
+}
+
+/// Ruling 3: a `Reopened` answer counts toward the escalation of a minor finding.
+#[test]
+fn reopened_counts_toward_escalating_a_minor_finding() {
+    let one = Relation::Continues(FindingId(1));
+    let gain = Some("The bound overflows now");
+    let high = entry(finding("minor, but worse"), one, evidence(), None);
+    let still = entry(low("minor, as before"), one, evidence(), None);
+    // A grounded `Reopened` with an escalation without grounds: challenged, with the `Reopened` evidence as the reason.
+    let reopened = Recheck::Reopened {
+        evidence: commit("decisive"),
+        value: gain.map(Into::into),
+    };
+    let (sim, inputs) = in_both_orders(
+        &minor,
+        vec![still.clone(), high.clone()],
+        vec![(1, reopened)],
+    );
+    assert!(inputs.is_some());
+    let f = &sim.run.findings()[&FindingId(1)];
+    assert_eq!(f.disposition, Disposition::Open);
+    assert!(f.held.is_empty());
+    assert_eq!(f.seen_in, sim.run.candidate().unwrap().commit);
+    assert_eq!(f.reopened.len(), 1);
+    assert_eq!(f.reopened[0].disposition, Disposition::Minor);
+    assert_eq!(f.reopened[0].reason[0], commit("decisive")[0]);
+    assert_eq!(f.basis, f.reopened[0].reason);
+    // The challenger is asked a new question because of it.
+    let (other, _) = in_both_orders(
+        &minor,
+        vec![high.clone()],
+        vec![(
+            1,
+            Recheck::Reopened {
+                evidence: commit("other"),
+                value: gain.map(Into::into),
+            },
+        )],
+    );
+    let question = |sim: &Sim| match sim.run.next() {
+        Next::Run(work) => work.inputs,
+        next => panic!("{next:?}"),
+    };
+    assert_ne!(question(&sim), question(&other));
+
+    // Both without grounds: held, the `Reopened` answer first and on its own.
+    let bare = Recheck::Reopened {
+        evidence: evidence(),
+        value: None,
+    };
+    let (sim, inputs) = in_both_orders(&minor, vec![still.clone(), high.clone()], vec![(1, bare)]);
+    assert!(inputs.is_none());
+    let f = &sim.run.findings()[&FindingId(1)];
+    assert_eq!(
+        (f.disposition, f.severity()),
+        (Disposition::Minor, Severity::Low)
+    );
+    assert_eq!(f.held.len(), 3);
+    assert_eq!(f.held[0].raised, None);
+    assert_eq!(f.held[1].raised, Some(high.finding.clone()));
+
+    // A lone `Reopened`, with or without grounds, is no escalation.
+    for value in [None, gain] {
+        let lone = Recheck::Reopened {
+            evidence: commit("lone"),
+            value: value.map(Into::into),
+        };
+        let (sim, inputs) = in_both_orders(&minor, vec![], vec![(1, lone)]);
+        assert!(inputs.is_none());
+        let f = &sim.run.findings()[&FindingId(1)];
+        assert_eq!((f.disposition, f.held.len()), (Disposition::Minor, 0));
+    }
+    // Nor is a minor finding repeated below the blocking severity.
+    let (sim, _) = in_both_orders(&minor, vec![still], vec![]);
+    let f = &sim.run.findings()[&FindingId(1)];
+    assert_eq!((f.disposition, f.held.len()), (Disposition::Minor, 0));
+}
+
+/// A grounded escalation is seen on the commit where it happened, so that no review of that commit can call it fixed.
+#[test]
+fn grounded_escalation_marks_the_commit() {
+    let mut sim = Sim::focused();
+    sim.returns(Implement, needing_approval("c1"));
+    sim.returns(Review, review(vec![low("minor")], vec![]));
+    sim.drive();
+    assert_eq!(disposition(&sim), Disposition::Minor);
+    sim.decide(Action::Fix("another change".into())).unwrap();
+    sim.returns(Implement, needing_approval("c2"));
+    sim.until(Review);
+    let worse = entry(
+        finding("minor, but worse"),
+        Relation::Continues(FindingId(1)),
+        commit("caller"),
+        Some("The caller overflows"),
+    );
+    sim.returns(
+        Review,
+        StageResult::Review(processfile::model::Review {
+            findings: vec![worse],
+            assessments: BTreeMap::new(),
+            rechecks: BTreeMap::new(),
+        }),
+    );
+    sim.until(Challenge);
+    let f = &sim.run.findings()[&FindingId(1)];
+    assert_eq!(
+        (f.disposition, f.seen_in.as_str()),
+        (Disposition::Open, "c2")
+    );
+    sim.returns(Challenge, challenge(vec![(1, Conclusion::Refuted)]));
+    sim.drive();
+    assert_eq!(disposition(&sim), Disposition::Rejected);
+    assert!(matches!(sim.wait(), Wait::Approval(_)));
+    sim.decide(Action::Repeat(Review, "look again".into()))
+        .unwrap();
+    let fixed = Recheck::Fixed {
+        evidence: evidence(),
+    };
+    sim.returns(Review, review(vec![], vec![(1, fixed)]));
+    let failures = sim.run.failures().len();
+    sim.step();
+    assert_eq!(disposition(&sim), Disposition::Rejected);
+    let (_, failure) = sim.run.failures().last_key_value().unwrap();
+    assert_eq!(sim.run.failures().len(), failures + 1);
+    assert!(
+        failure.contains("called fixed without a supported fix"),
+        "{failure}"
+    );
+}
+
+/// Only an answer that the engine acts on resolves a hold: a challenge, an accepted fix, or a supported confirmation of a
+/// settled finding.
+#[test]
+fn only_a_valid_outcome_resolves_a_hold() {
+    let escalate = |sim: &mut Sim| {
+        let worse = entry(
+            finding("worse"),
+            Relation::Continues(FindingId(1)),
+            evidence(),
+            None,
+        );
+        sim.until(Review);
+        sim.returns(
+            Review,
+            StageResult::Review(processfile::model::Review {
+                findings: vec![worse],
+                assessments: BTreeMap::new(),
+                rechecks: BTreeMap::new(),
+            }),
+        );
+        sim.drive();
+        assert!(sim.run.findings()[&FindingId(1)].disagrees());
+        personal(sim);
+    };
+    // An ignored `Fixed`, or a `Holds` on a minor finding, resolves nothing.
+    let mut sim = minor();
+    escalate(&mut sim);
+    for answer in [
+        Recheck::Fixed {
+            evidence: vec![Reference::Text("trust me".into())],
+        },
+        Recheck::Holds {
+            evidence: evidence(),
+        },
+    ] {
+        sim.decide(Action::Repeat(Review, "again".into())).unwrap();
+        sim.returns(Review, review(vec![], vec![(1, answer)]));
+        sim.drive();
+        assert!(sim.run.failures().is_empty());
+        assert!(sim.run.findings()[&FindingId(1)].disagrees());
+        personal(&sim);
+    }
+    // An accepted `Fixed` on a later candidate resolves it.
+    sim.decide(Action::Fix("rename".into())).unwrap();
+    sim.returns(Implement, needing_approval("later"));
+    let fixed = Recheck::Fixed {
+        evidence: evidence(),
+    };
+    sim.returns(Review, review(vec![], vec![(1, fixed)]));
+    sim.drive();
+    let f = &sim.run.findings()[&FindingId(1)];
+    assert_eq!(f.disposition, Disposition::Fixed);
+    assert_eq!(f.held[0].resolved_in.as_deref(), Some("later"));
+    delegable(&sim);
+
+    // An unsupported confirmation of a settled finding resolves it only through the challenge that it leads to.
+    let mut sim = refuted();
+    sim.returns(Review, repeat(true, evidence(), None));
+    sim.drive();
+    personal(&sim);
+    sim.decide(Action::Repeat(Review, "verify".into())).unwrap();
+    let unsupported = Recheck::Holds {
+        evidence: vec![Reference::Text("still fine".into())],
+    };
+    sim.returns(Review, review(vec![], vec![(1, unsupported)]));
+    sim.until(Challenge);
+    let f = &sim.run.findings()[&FindingId(1)];
+    assert_eq!(f.disposition, Disposition::Open);
+    assert!(!f.disagrees());
+    sim.returns(Challenge, challenge(vec![(1, Conclusion::Refuted)]));
+    sim.drive();
+    delegable(&sim);
 }

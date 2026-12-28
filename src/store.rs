@@ -197,6 +197,9 @@ pub enum Entry {
     Created {
         task: Digest,
         process: Box<Process>,
+        /// Whether the machine settings enabled focused rechecks (#53) when the run was created. Absent means off.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        focused_rechecks: bool,
     },
     Event(Event),
 }
@@ -481,6 +484,7 @@ impl Store {
         task: &str,
         process: Process,
         repository: Option<&str>,
+        focused_rechecks: bool,
     ) -> Result<Run, Error> {
         let artifact = Artifact {
             version: artifact::VERSION,
@@ -488,7 +492,7 @@ impl Store {
             body: Body::Task(task.into()),
         };
         let artifact = self.write(&artifact)?;
-        let state = Run::new(run, task, process.clone());
+        let state = Run::created(run, task, process.clone(), focused_rechecks);
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -509,6 +513,7 @@ impl Store {
         let entry = Entry::Created {
             task: artifact.0.clone(),
             process: Box::new(process),
+            focused_rechecks,
         };
         let id = format!("{run}/created");
         record(&tx, 1, &id, &entry, Some(&artifact), None, &state)?;
@@ -795,8 +800,16 @@ impl Store {
                 });
             }
             match (recorded.entry, &mut replayed) {
-                (Entry::Created { task, process }, None) => {
-                    replayed = Some(Run::new(run, &self.read_task(&task)?, *process));
+                (
+                    Entry::Created {
+                        task,
+                        process,
+                        focused_rechecks,
+                    },
+                    None,
+                ) => {
+                    let task = self.read_task(&task)?;
+                    replayed = Some(Run::created(run, &task, *process, focused_rechecks));
                 }
                 (Entry::Event(event), Some(replayed)) => {
                     replayed.apply(run, event).map_err(|_| Error::Diverged)?;

@@ -144,6 +144,18 @@ impl Mirror {
         open: fn(&Path) -> Result<Store, Error>,
         grants: &[processfile::settings::Grant],
     ) -> (Self, Run) {
+        Self::created(run, snapshot, base, open, grants, false)
+    }
+
+    /// With focused rechecks (#53) recorded for the run, or not.
+    pub fn created(
+        run: &str,
+        snapshot: &Snapshot,
+        base: &str,
+        open: fn(&Path) -> Result<Store, Error>,
+        grants: &[processfile::settings::Grant],
+        focused_rechecks: bool,
+    ) -> (Self, Run) {
         let directory = tempfile::tempdir().unwrap();
         let repository = grants.first().map(|g| g.repository.as_str());
         if repository.is_some() {
@@ -157,7 +169,9 @@ impl Mirror {
         let mut store = open(directory.path()).unwrap();
         store.save_snapshot(snapshot).unwrap();
         let process = snapshot.process(base, environment()).unwrap();
-        let created = store.create(run, "task", process, repository).unwrap();
+        let created = store
+            .create(run, "task", process, repository, focused_rechecks)
+            .unwrap();
         let mirror = Mirror {
             directory,
             store,
@@ -350,6 +364,13 @@ pub fn finding(summary: &str) -> Finding {
     }
 }
 
+pub fn follow_up() -> Option<FollowUp> {
+    Some(FollowUp {
+        when: "Before release".into(),
+        action: "Add a regression test".into(),
+    })
+}
+
 /// Reports all findings as new ones.
 pub fn review(findings: Vec<Finding>, rechecks: Vec<(u32, Recheck)>) -> StageResult {
     let new = findings.into_iter().map(|f| (f, Relation::New));
@@ -360,6 +381,8 @@ pub fn review_of(findings: Vec<(Finding, Relation)>, rechecks: Vec<(u32, Recheck
     let raised = findings.into_iter().map(|(finding, relation)| Raised {
         finding,
         relation: Some(relation),
+        follow_up: follow_up(),
+        value: None,
     });
     StageResult::Review(Review {
         findings: raised.collect(),
@@ -452,6 +475,18 @@ impl Sim {
         Self::with(process("base"))
     }
 
+    /// A run with focused rechecks (#53), as if the machine settings had enabled them.
+    pub fn focused() -> Self {
+        Self::focused_with(process("base"))
+    }
+
+    pub fn focused_with(process: Process) -> Self {
+        Sim {
+            run: Run::created("run", "task", process, true),
+            ..Sim::new()
+        }
+    }
+
     pub fn with(process: Process) -> Self {
         Sim {
             run: Run::new("run", "task", process),
@@ -468,7 +503,14 @@ impl Sim {
 
     /// A run that is also stored.
     pub fn stored(limits: Limits) -> Self {
-        let (mirror, run) = Mirror::new("run", &snapshot(&limits), "base", Store::open);
+        Self::stored_with(limits, false)
+    }
+
+    /// A run that is also stored, with focused rechecks (#53) recorded at its creation or not.
+    pub fn stored_with(limits: Limits, focused_rechecks: bool) -> Self {
+        let snapshot = snapshot(&limits);
+        let (mirror, run) =
+            Mirror::created("run", &snapshot, "base", Store::open, &[], focused_rechecks);
         Sim {
             run,
             mirror: Some(mirror),

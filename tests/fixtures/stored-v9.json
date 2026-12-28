@@ -122,7 +122,7 @@
           },
           "plan_checker": "ddaa5a61b3248e4e195420aadb05a0172183a5f506bccc0104d0015c8146c6fd",
           "real_runtime": false,
-          "reviewer": "4cc3a1e5ca004cc0c109001bf7db53ac45279624a10984461494027be0e05894",
+          "reviewer": "0911b3ac53a033a893f91af3e664c8045528f08c91f92d252c03cd767ee66293",
           "snapshot": "76c446cbdaf7767b6e67985dc1250dd15d288cfbd45155a02892590afb29011c"
         },
         "task": "1ebe31d8d105e6482280565325414e93481d29071df9a8ed5408fc9f1fa643c7"
@@ -366,7 +366,7 @@
           "inputs": {
             "Base": "751bbc009e4ccaff946a3bc62bf453a7b95af64a0e55530e8f1f4d031fa41822",
             "Candidate": "30f8f0a6b4deceb1de82efd9197694c7da4939f1a0329770a846f156f92a7b91",
-            "Definition": "4cc3a1e5ca004cc0c109001bf7db53ac45279624a10984461494027be0e05894",
+            "Definition": "0911b3ac53a033a893f91af3e664c8045528f08c91f92d252c03cd767ee66293",
             "Inventory": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
             "Plan": "4fb952c4c303e9678c3b5d7ae723741e6041c69324667c8c2946cf6a13dfc4da"
           },
@@ -392,7 +392,12 @@
                       "severity": "High",
                       "summary": "f"
                     },
-                    "relation": "New"
+                    "follow_up": {
+                      "action": "Add a regression test",
+                      "when": "Before release"
+                    },
+                    "relation": "New",
+                    "value": null
                   }
                 ],
                 "rechecks": {}
@@ -508,7 +513,7 @@
     {
       "Event": {
         "TargetRead": {
-          "evidence": "2c204c88494177135f22a23c09181a5cbed684114a2fcd128245be5f1bd69832",
+          "evidence": "838dbf9972e128bd6ab6e175d6a77587caf7bcfce97339acd8f2d7c6a7673cc4",
           "moved": true
         }
       }
@@ -516,7 +521,7 @@
     {
       "Event": {
         "NotRefreshed": {
-          "evidence": "2c204c88494177135f22a23c09181a5cbed684114a2fcd128245be5f1bd69832",
+          "evidence": "838dbf9972e128bd6ab6e175d6a77587caf7bcfce97339acd8f2d7c6a7673cc4",
           "problem": "it is unusable"
         }
       }
@@ -525,7 +530,7 @@
       "Event": {
         "Resumed": {
           "at": {
-            "evidence": "2c204c88494177135f22a23c09181a5cbed684114a2fcd128245be5f1bd69832",
+            "evidence": "838dbf9972e128bd6ab6e175d6a77587caf7bcfce97339acd8f2d7c6a7673cc4",
             "revision": 3,
             "run": "run",
             "status": {
@@ -543,7 +548,7 @@
     {
       "Event": {
         "Refreshed": {
-          "evidence": "2c204c88494177135f22a23c09181a5cbed684114a2fcd128245be5f1bd69832",
+          "evidence": "838dbf9972e128bd6ab6e175d6a77587caf7bcfce97339acd8f2d7c6a7673cc4",
           "outcome": {
             "Conflicts": [
               "file"
@@ -591,7 +596,7 @@
             },
             "plan_checker": "ddaa5a61b3248e4e195420aadb05a0172183a5f506bccc0104d0015c8146c6fd",
             "real_runtime": false,
-            "reviewer": "4cc3a1e5ca004cc0c109001bf7db53ac45279624a10984461494027be0e05894",
+            "reviewer": "0911b3ac53a033a893f91af3e664c8045528f08c91f92d252c03cd767ee66293",
             "snapshot": "76c446cbdaf7767b6e67985dc1250dd15d288cfbd45155a02892590afb29011c"
           }
         }
@@ -694,7 +699,7 @@
           "inputs": {
             "Base": "dfe8a6b4c0eb35c5f1dd161653cf9a6b3461011f75a786bf50ce925dc9fe2b47",
             "Candidate": "5a25593c4212636bdaf0edf53e18b0f263543928a486c7b27832578e90bfadaa",
-            "Definition": "4cc3a1e5ca004cc0c109001bf7db53ac45279624a10984461494027be0e05894",
+            "Definition": "0911b3ac53a033a893f91af3e664c8045528f08c91f92d252c03cd767ee66293",
             "Inventory": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
             "Plan": "4fb952c4c303e9678c3b5d7ae723741e6041c69324667c8c2946cf6a13dfc4da"
           },
@@ -1010,7 +1015,7 @@
         "inputs": {
           "Base": "751bbc009e4ccaff946a3bc62bf453a7b95af64a0e55530e8f1f4d031fa41822",
           "Candidate": "30f8f0a6b4deceb1de82efd9197694c7da4939f1a0329770a846f156f92a7b91",
-          "Definition": "4cc3a1e5ca004cc0c109001bf7db53ac45279624a10984461494027be0e05894",
+          "Definition": "0911b3ac53a033a893f91af3e664c8045528f08c91f92d252c03cd767ee66293",
           "Inventory": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
           "Plan": "4fb952c4c303e9678c3b5d7ae723741e6041c69324667c8c2946cf6a13dfc4da"
         },
@@ -1026,7 +1031,12 @@
                   "severity": "High",
                   "summary": "f"
                 },
-                "relation": "New"
+                "follow_up": {
+                  "action": "Add a regression test",
+                  "when": "Before release"
+                },
+                "relation": "New",
+                "value": null
               }
             ],
             "rechecks": {}
@@ -1168,7 +1178,7 @@
         "inputs": {
           "Base": "dfe8a6b4c0eb35c5f1dd161653cf9a6b3461011f75a786bf50ce925dc9fe2b47",
           "Candidate": "5a25593c4212636bdaf0edf53e18b0f263543928a486c7b27832578e90bfadaa",
-          "Definition": "4cc3a1e5ca004cc0c109001bf7db53ac45279624a10984461494027be0e05894",
+          "Definition": "0911b3ac53a033a893f91af3e664c8045528f08c91f92d252c03cd767ee66293",
           "Inventory": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
           "Plan": "4fb952c4c303e9678c3b5d7ae723741e6041c69324667c8c2946cf6a13dfc4da"
         },
@@ -1341,7 +1351,7 @@
       },
       "plan_checker": "ddaa5a61b3248e4e195420aadb05a0172183a5f506bccc0104d0015c8146c6fd",
       "real_runtime": false,
-      "reviewer": "4cc3a1e5ca004cc0c109001bf7db53ac45279624a10984461494027be0e05894",
+      "reviewer": "0911b3ac53a033a893f91af3e664c8045528f08c91f92d252c03cd767ee66293",
       "snapshot": "76c446cbdaf7767b6e67985dc1250dd15d288cfbd45155a02892590afb29011c"
     },
     "real_runtime": false,

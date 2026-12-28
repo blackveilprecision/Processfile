@@ -6,7 +6,7 @@ use common::*;
 use processfile::config::Snapshot;
 use processfile::engine::*;
 use processfile::model::*;
-use processfile::policy::Disposition;
+use processfile::policy::{ApprovalReason, Disposition};
 use processfile::settings::{Grant, Permission};
 use processfile::store::Store;
 use std::collections::{BTreeMap, BTreeSet};
@@ -74,6 +74,19 @@ impl Random {
             0 | 1 => vec![check],
             2 => [evidence(), vec![check]].concat(),
             _ => evidence(),
+        }
+    }
+
+    fn repeat_evidence(&mut self, run: &Run, tracked: &TrackedFinding) -> Vec<Reference> {
+        if let Some(held) = tracked.held.last()
+            && self.one_in(2)
+        {
+            return held.evidence.clone();
+        }
+        if self.one_in(2) {
+            vec![Reference::Commit(run.candidate().unwrap().commit.clone())]
+        } else {
+            self.evidence(run)
         }
     }
 
@@ -164,9 +177,17 @@ impl Random {
                             return None;
                         }
                         let evidence = self.evidence(run);
+                        // Sometimes a held disagreement is withdrawn with a supported confirmation.
+                        if t.disagrees() && self.one_in(3) {
+                            let evidence = common::evidence();
+                            return Some((id.0, Recheck::Holds { evidence }));
+                        }
                         let recheck = match choice {
                             0 => Recheck::Holds { evidence },
-                            1 => Recheck::Reopened { evidence },
+                            1 => Recheck::Reopened {
+                                evidence: self.repeat_evidence(run, t),
+                                value: self.one_in(2).then(|| "changed caller".into()),
+                            },
                             _ if t.seen_in == *commit => Recheck::Holds { evidence },
                             _ => Recheck::Fixed { evidence },
                         };
@@ -198,6 +219,31 @@ impl Random {
                 let StageResult::Review(mut review) = review_of(raised.collect(), rechecks) else {
                     unreachable!()
                 };
+                for raised in &mut review.findings {
+                    if self.one_in(30) {
+                        raised.follow_up = None;
+                    }
+                    if let Some(Relation::Continues(id)) = raised.relation
+                        && let Some(t) = run.findings().get(&id)
+                    {
+                        raised.finding.evidence = self.repeat_evidence(run, t);
+                        raised.value = self.one_in(2).then(|| "changed caller".into());
+                    }
+                }
+                // Sometimes several answers are about one finding, such as a `Reopened` with an escalation.
+                let reopened = review
+                    .rechecks
+                    .iter()
+                    .find_map(|(id, r)| matches!(r, Recheck::Reopened { .. }).then_some(*id));
+                if let Some(id) = reopened.filter(|_| self.one_in(3)) {
+                    let t = &run.findings()[&id];
+                    for raised in &mut review.findings {
+                        if matches!(raised.relation, Some(Relation::Continues(_))) {
+                            raised.relation = Some(Relation::Continues(id));
+                            raised.finding.evidence = self.repeat_evidence(run, t);
+                        }
+                    }
+                }
                 // Mostly the item is assessed, whether or not that is necessary.
                 if self.below(4) > 0 {
                     review.assessments = self.assessments(run);
@@ -298,6 +344,8 @@ struct Flight {
 /// The facts outside the engine, and what was reported to it.
 struct World {
     process: Process,
+    /// The run has focused rechecks (#53). Otherwise the rules before them apply.
+    focused: bool,
     target: String,
     /// The one merge that really happened.
     landed: Option<String>,
@@ -318,6 +366,7 @@ struct World {
     replaced: BTreeMap<String, Assessment>,
     /// The checks that passed among the evidence that closed a finding, or confirmed later that it is closed.
     relied: BTreeMap<FindingId, BTreeSet<String>>,
+    cited: BTreeMap<FindingId, Vec<Reference>>,
     /// The findings that a challenger had to look at, at some time.
     serious: BTreeSet<FindingId>,
     approved: BTreeSet<Digest>,
@@ -328,8 +377,9 @@ struct World {
 }
 
 impl World {
-    fn new(process: Process) -> Self {
+    fn new(process: Process, focused: bool) -> Self {
         World {
+            focused,
             target: process.base.clone(),
             process,
             landed: None,
@@ -345,6 +395,7 @@ impl World {
             gone: BTreeSet::new(),
             replaced: BTreeMap::new(),
             relied: BTreeMap::new(),
+            cited: BTreeMap::new(),
             serious: BTreeSet::new(),
             approved: BTreeSet::new(),
             contains: String::new(),
@@ -471,6 +522,49 @@ impl World {
             _ => return,
         };
         for (id, tracked) in after.findings() {
+            let cited = self.cited.entry(*id).or_default();
+            let refs = match result {
+                StageResult::Review(r) => r.rechecks.get(id).map(|answer| match answer {
+                    Recheck::Fixed { evidence }
+                    | Recheck::Holds { evidence }
+                    | Recheck::Reopened { evidence, .. } => evidence,
+                }),
+                StageResult::Challenge(a) if was(id) == Some(Open) => {
+                    a.get(id).map(|a| &a.evidence)
+                }
+                StageResult::Arbitrate(a) if was(id) == Some(Disputed) => {
+                    a.get(id).map(|a| &a.answer.evidence)
+                }
+                _ => None,
+            };
+            // What was raised about it, explicitly or with the same content.
+            let mut remember = |r: &Reference| {
+                if !cited.contains(r) {
+                    cited.push(r.clone());
+                }
+            };
+            if let StageResult::Review(review) = result {
+                for raised in &review.findings {
+                    let held = tracked.held.iter().filter_map(|h| h.raised.as_ref());
+                    let mut forms = [&tracked.finding]
+                        .into_iter()
+                        .chain(&tracked.restated)
+                        .chain(held);
+                    if raised.relation == Some(Relation::Continues(*id))
+                        || forms.any(|form| *form == raised.finding)
+                    {
+                        raised.finding.evidence.iter().for_each(&mut remember);
+                    }
+                }
+            }
+            refs.into_iter().flatten().for_each(remember);
+            if self.focused {
+                assert!(cited.iter().all(|r| tracked.cited.contains(r)));
+            } else {
+                // Without focused rechecks, nothing of #53 is recorded.
+                assert!(tracked.cited.is_empty() && tracked.held.is_empty());
+                assert!(tracked.follow_up.is_none());
+            }
             let earlier = before.findings().get(id);
             if !closed(tracked) || earlier.is_none_or(|t| t.reopened != tracked.reopened) {
                 self.relied.remove(id);
@@ -693,6 +787,14 @@ impl World {
 
     /// The run is completed if and only if a merge happened and the engine could know it.
     fn compare(&self, run: &Run) {
+        if let Status::AwaitingHuman(Wait::Approval(reasons)) = run.status() {
+            for (id, t) in run.findings() {
+                assert_eq!(
+                    reasons.contains(&ApprovalReason::ReviewerDisagrees(*id)),
+                    t.disagrees()
+                );
+            }
+        }
         let known = self.landed.is_some() && !self.unclear && !self.merging();
         assert_eq!(run.status() == &Status::Completed, known);
         if run.status() == &Status::Stopped {
@@ -757,15 +859,17 @@ impl Walk {
         let process = snapshot.process("base", environment()).unwrap();
         // Some runs are stored too, and loaded again for every event. Each thread gets its share of them.
         let stored = (seed / THREADS).is_multiple_of(40);
+        // Two in three runs have focused rechecks (#53), the others the rules before them.
+        let focused = !seed.is_multiple_of(3);
         let open = Store::open_without_flush;
         let mirror =
-            stored.then(|| Mirror::with_grants("run", &snapshot, "base", open, &grants()).0);
+            stored.then(|| Mirror::created("run", &snapshot, "base", open, &grants(), focused).0);
         let walk = Walk {
             patience: random.below(8),
             random,
             mirror,
-            run: Run::new("run", "task", process.clone()),
-            world: World::new(process.clone()),
+            run: Run::created("run", "task", process.clone(), focused),
+            world: World::new(process.clone(), focused),
             events: Vec::new(),
             tally: Tally::new(),
         };
@@ -799,7 +903,8 @@ impl Walk {
             return Correction::Other;
         }
         if self.run.findings().values().any(|t| {
-            t.disposition == Allowed
+            t.disagrees()
+                || t.disposition == Allowed
                 || (t.finding.kind == FindingKind::Validation
                     && matches!(
                         t.disposition,
@@ -920,6 +1025,7 @@ impl Walk {
                     assert!(answered, "{id:?} was overlooked");
                 }
             }
+            self.follow_review(&before, &event, counts);
             self.world.follow(&event, counts);
             if let Event::Finished {
                 end: End::Completed(result),
@@ -942,7 +1048,6 @@ impl Walk {
             if matches!(event, Event::Refreshed { .. }) && minor(&self.run) < minor(&before) {
                 self.count("weighed again");
             }
-            self.follow_review(&before, &event, counts);
             if let Event::Finished { flags, .. } = &event
                 && failed
                 && !flags.is_empty()
@@ -989,7 +1094,7 @@ impl Walk {
         result
     }
 
-    /// What a review that counts raises is not closed afterwards, whatever else the review says.
+    /// What a review does with repetitions: with focused rechecks (#53), an independent prediction of the gate.
     fn follow_review(&mut self, before: &Run, event: &Event, counts: bool) {
         let Event::Finished {
             end: End::Completed(StageResult::Review(review)),
@@ -998,6 +1103,120 @@ impl Walk {
         else {
             return;
         };
+        if counts && self.world.focused {
+            self.shuffled(before, event);
+            let blocking = self.world.process.blocking_severity;
+            let commit = self.world.commit();
+            for (id, old) in before.findings() {
+                // Entries that match it by content are judged by the engine alone; this predicts the others.
+                let alike = |a: &Finding, b: &Finding| {
+                    Finding {
+                        severity: b.severity,
+                        ..a.clone()
+                    } == *b
+                };
+                let entries: Vec<&Raised> = review
+                    .findings
+                    .iter()
+                    .filter(|r| r.relation == Some(Relation::Continues(*id)))
+                    .collect();
+                let held_forms = old.held.iter().filter_map(|h| h.raised.as_ref());
+                let forms: Vec<_> = [&old.finding]
+                    .into_iter()
+                    .chain(&old.restated)
+                    .chain(held_forms)
+                    .collect();
+                let ambiguous = review.findings.iter().any(|r| {
+                    !matches!(r.relation, Some(Relation::Continues(_)))
+                        && (forms.iter().any(|form| alike(&r.finding, form))
+                            || entries.iter().any(|e| alike(&r.finding, &e.finding)))
+                });
+                if ambiguous {
+                    continue;
+                }
+                let escalated = old.disposition == Disposition::Minor
+                    && entries.iter().any(|r| r.finding.severity >= blocking);
+                let settled = matches!(
+                    old.disposition,
+                    Disposition::Rejected
+                        | Disposition::Allowed
+                        | Disposition::Nonblocking
+                        | Disposition::PreExisting
+                );
+                let reopened = match review.rechecks.get(id) {
+                    Some(Recheck::Reopened { evidence, value }) if settled || escalated => {
+                        Some((evidence, value))
+                    }
+                    _ => None,
+                };
+                let repetitions = entries.len() + usize::from(reopened.is_some());
+                let now = &self.run.findings()[id];
+                if !(settled && repetitions > 0 || escalated) {
+                    assert_eq!(now.held.len(), old.held.len(), "{id:?}");
+                    continue;
+                }
+                let validation = old.kind() == FindingKind::Validation
+                    || entries
+                        .iter()
+                        .any(|r| r.finding.kind == FindingKind::Validation);
+                let lost = review.assessments.iter().any(|(item, assessment)| {
+                    matches!(assessment, Assessment::ValidationLost(_))
+                        && old.item.as_ref() == Some(item)
+                });
+                let cited = self.world.cited.get(id);
+                let grounded = |evidence: &[Reference], value: &Option<String>| {
+                    value.as_ref().is_some_and(|v| !v.trim().is_empty())
+                        && evidence.iter().any(|r| {
+                            !matches!(r, Reference::Text(_) | Reference::Unresolved { .. })
+                                && !cited.is_some_and(|refs| refs.contains(r))
+                        })
+                };
+                let grounds = reopened.is_some_and(|(e, v)| grounded(e, v))
+                    || entries
+                        .iter()
+                        .any(|r| grounded(&r.finding.evidence, &r.value));
+                if validation || lost || self.world.basis_lost(id) {
+                    assert_eq!(now.held.len(), old.held.len(), "{id:?}");
+                    continue;
+                }
+                if grounds {
+                    assert!(now.held.len() == old.held.len(), "{id:?}");
+                    assert_ne!(now.disposition, old.disposition);
+                    // One reopening, however many answers gave grounds, seen on this commit.
+                    assert_eq!(now.reopened.len(), old.reopened.len() + 1, "{id:?}");
+                    assert_eq!(now.reopened.last().unwrap().seen_in, commit);
+                    assert_eq!(now.seen_in, commit);
+                    self.count("grounded repeat");
+                } else {
+                    assert_eq!(now.disposition, old.disposition);
+                    assert_eq!(now.severity(), old.severity());
+                    assert_eq!(now.reopened, old.reopened);
+                    assert_eq!(now.held.len(), old.held.len() + repetitions, "{id:?}");
+                    assert!(
+                        now.held[old.held.len()..]
+                            .iter()
+                            .all(|h| h.commit == commit)
+                    );
+                    if let Some((evidence, value)) = reopened {
+                        let first = &now.held[old.held.len()];
+                        assert!(first.raised.is_none() && first.evidence == *evidence);
+                        assert_eq!(first.value, *value);
+                    }
+                    assert_eq!(now.seen_in, commit);
+                    self.count("held repeat");
+                }
+            }
+            for (id, old) in before.findings() {
+                let now = &self.run.findings()[id];
+                let resolved =
+                    |t: &TrackedFinding| t.held.iter().filter(|h| h.resolved_in.is_some()).count();
+                // A hold, once resolved, stays so.
+                assert!(resolved(now) >= resolved(old));
+                for _ in resolved(old)..resolved(now) {
+                    self.count("hold resolved");
+                }
+            }
+        }
         for raised in &review.findings {
             let Some(Relation::Continues(id)) = raised.relation else {
                 continue;
@@ -1007,7 +1226,20 @@ impl Walk {
             };
             if counts {
                 let tracked = &self.run.findings()[&id];
-                assert!(!closed(tracked), "{id:?} was raised and stays closed");
+                assert!(
+                    self.world.focused || !closed(tracked),
+                    "{id:?} was raised and stays closed"
+                );
+                if closed(tracked) {
+                    assert!(
+                        tracked
+                            .held
+                            .iter()
+                            .any(|h| h.raised.as_ref() == Some(&raised.finding)
+                                && h.commit == self.world.commit())
+                    );
+                    continue;
+                }
                 let reopening = tracked.reopened.last().unwrap();
                 assert_eq!(reopening.disposition, old.disposition);
                 assert_eq!(reopening.seen_in, self.world.commit());
@@ -1016,6 +1248,37 @@ impl Walk {
                 self.count("raised and confirmed as closed");
             }
         }
+    }
+
+    /// The same review with its findings in another order leaves the findings in the same state, and asks the same.
+    fn shuffled(&mut self, before: &Run, event: &Event) {
+        let Event::Finished {
+            attempt,
+            end: End::Completed(StageResult::Review(review)),
+            flags,
+        } = event
+        else {
+            return;
+        };
+        if review.findings.len() < 2 {
+            return;
+        }
+        let mut other = review.clone();
+        other.findings.reverse();
+        let mut again = before.clone();
+        let shuffled = Event::Finished {
+            attempt: *attempt,
+            end: End::Completed(StageResult::Review(other)),
+            flags: flags.clone(),
+        };
+        again.apply("run", shuffled).unwrap();
+        assert_eq!(again.findings(), self.run.findings());
+        // The questions for a challenge are the same. Evidence digests include the review as it was given.
+        match (again.next(), self.run.next()) {
+            (Next::Run(a), Next::Run(b)) => assert_eq!(a, b),
+            (a, b) => assert_eq!(std::mem::discriminant(&a), std::mem::discriminant(&b)),
+        }
+        self.count("shuffled review");
     }
 
     fn decide(&mut self, action: Action) -> Result<(), Refused> {
@@ -1341,7 +1604,7 @@ impl Walk {
                     self.count("stored");
                 }
                 // The same recorded events lead to the same decisions.
-                let mut replay = Run::new("run", "task", process);
+                let mut replay = Run::created("run", "task", process, self.world.focused);
                 for event in self.events {
                     replay.apply("run", event).unwrap();
                 }
@@ -1401,6 +1664,10 @@ fn random_runs_never_break_the_rules() {
         "caused by a fix",
         "closed finding lost its evidence",
         "closed finding raised again",
+        "held repeat",
+        "grounded repeat",
+        "hold resolved",
+        "shuffled review",
         "completed",
         "conflict",
         "delivered twice",
@@ -1492,7 +1759,7 @@ fn check_findings(run: &Run) {
     for (id, tracked) in run.findings() {
         let open = matches!(tracked.disposition, Open | Disputed | Blocking { .. });
         assert!(!open, "{id:?} is open");
-        if tracked.disposition == Allowed {
+        if tracked.disposition == Allowed || tracked.disagrees() {
             let approval = run.evidence().iter().rev().find_map(|e| match &e.result {
                 StageResult::Approve(approval) => Some(approval),
                 _ => None,

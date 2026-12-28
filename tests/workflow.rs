@@ -197,6 +197,7 @@ fn delegated_actions_require_permission_and_coverage_of_every_reason() {
         ApprovalReason::Flag(Flag::DataLoss),
         ApprovalReason::ValidationDisputed(finding),
         ApprovalReason::ProvisionallyAllowed(finding),
+        ApprovalReason::ReviewerDisagrees(finding),
         ApprovalReason::NoRequiredChecks,
     ];
     use AllowedReason::{BrokenCompatibility, LastingConsequences};

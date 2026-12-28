@@ -310,11 +310,19 @@ impl Briefing<'_> {
             ));
         }
         if let Some(since) = &self.work.since {
-            line(format!(
-                "\nThe scope is what has changed since the last review, at {since}: `git diff {since} {}`. Look at more \
-                 only as far as that affects it.",
-                self.commit
-            ));
+            line(if self.run.focused_rechecks() {
+                format!(
+                    "\nThe scope is what has changed since the last review, at {since}: `git diff {since} {}`. Review the affected behavior and \
+                     dependencies and the open findings. Look further only as far as that requires.",
+                    self.commit
+                )
+            } else {
+                format!(
+                    "\nThe scope is what has changed since the last review, at {since}: `git diff {since} {}`. Look at more \
+                     only as far as that affects it.",
+                    self.commit
+                )
+            });
         }
         if !failures.is_empty() {
             line("\nEarlier attempts of this stage did not count:\n".into());
@@ -367,10 +375,23 @@ impl Briefing<'_> {
                  `files` every file that you meant to change, add or delete, with its path from the root of the repository: \
                  the reviewer sees where that differs from what has changed. Work of an earlier attempt may already be here."
             }
-            Stage::Review => {
+            Stage::Review if !self.run.focused_rechecks() => {
                 "Examine the change against the task, the plan and the code around it. Raise what is wrong as findings, each \
                  with what goes wrong because of it, and evidence. Assess the listed files, which contain tests or decide \
                  what is tested. An empty list of findings is a good answer if nothing is wrong."
+            }
+            Stage::Review => {
+                "Examine the change against the task, the plan and the code around it. Raise what is wrong as findings, each \
+                 with what goes wrong because of it, and evidence. Assess the listed files, which contain tests or decide \
+                 what is tested. Report everything you find, with the severity and kind that you believe. Give every \
+                 finding a `follow_up`: when and how to resolve it if it does not block. When you continue a finding or \
+                 answer `Reopened`, say in `value` what is new and what acting on it gains, and cite what shows the new \
+                 part. Processfile decides whether that starts another round. A repetition that does not start one goes to \
+                 a person, so nothing that you report is lost. Lost or weakened validation always counts. Do not also \
+                 confirm closure of a finding you raise. For a settled finding with an unresolved hold, a supported \
+                 `Holds`, or a supported `Fixed` on a changed candidate, withdraws that disagreement: raise it again with \
+                 what is new if you still hold it. \
+                 An empty list of findings is a good answer if nothing is wrong."
             }
             Stage::Challenge => {
                 "Try to refute each of the listed findings, by experiment where that is possible. Confirm what you cannot \

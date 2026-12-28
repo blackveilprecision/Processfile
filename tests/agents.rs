@@ -213,7 +213,7 @@ fn lines() -> Value {
 }
 
 fn finding() -> Value {
-    json!({ "finding": { "kind": "Ordinary", "severity": "High", "summary": "A name with a space is cut off.",
+    json!({ "follow_up": {"when":"before release","action":"check names"}, "finding": { "kind": "Ordinary", "severity": "High", "summary": "A name with a space is cut off.",
                          "behavior": null, "evidence": [lines()] }, "relation": null })
 }
 
@@ -351,6 +351,10 @@ fn all_roles_take_part_in_one_run_from_plan_to_merge() {
     }
     // The project's own instruction is there as well.
     let prompt = agents.call("review-1", "prompt");
+    // Without focused rechecks (#53) in the machine settings, the reviewer is told what it was told before them.
+    for duty in FOCUSED_DUTIES {
+        assert!(!prompt.contains(duty), "{prompt}");
+    }
     assert!(
         prompt.contains(
             fs::read_to_string("examples/prompts/review.md")
@@ -1033,12 +1037,37 @@ fn answer_to(stage: &str, turn: u32, demands: &[String]) -> Value {
     }
 }
 
+/// What a reviewer is told only with focused rechecks (#53).
+const FOCUSED_DUTIES: [&str; 7] = [
+    "Report everything",
+    "`follow_up`",
+    "`value`",
+    "what acting on it gains",
+    "A repetition that does not start one goes to a person",
+    "Lost or weakened validation always counts",
+    "withdraws that disagreement",
+];
+
 /// Every agent answers what it was told to answer, and nothing else. The engine accepts that, and refuses it if anything
-/// is left out. So it is told everything that is demanded, and nothing that is not.
+/// is left out. So it is told everything that is demanded, and nothing that is not. That holds with focused rechecks
+/// (#53), which demand more of a review, and without them.
 #[test]
 fn agents_are_told_what_the_engine_demands() {
+    told_what_the_engine_demands(false);
+    told_what_the_engine_demands(true);
+}
+
+fn told_what_the_engine_demands(focused: bool) {
     let agents = Agents::new(["claude"; 6]);
     let project = &agents.project;
+    if focused {
+        fs::create_dir_all(project.home()).unwrap();
+        fs::write(
+            project.home().join("settings.yaml"),
+            "focused_rechecks: true\n",
+        )
+        .unwrap();
+    }
     let definition = project.read("Processfile.yaml") + "limits: { plan_corrections: 0 }\n";
     project.write("Processfile.yaml", &definition);
     project.commit("No corrections");
@@ -1076,6 +1105,18 @@ fn agents_are_told_what_the_engine_demands() {
         let number = turns.entry(stage.into()).or_default();
         *number += 1;
         let prompt = agents.call(&format!("{stage}-{number}"), "prompt");
+        if stage == "review" {
+            for duty in FOCUSED_DUTIES {
+                assert_eq!(prompt.contains(duty), focused, "{duty}: {prompt}");
+            }
+        }
+        if stage == "review" && expected == 3 {
+            let scope = match focused {
+                true => "affected behavior and dependencies and the open findings",
+                false => "Look at more only as far as that affects it.",
+            };
+            assert!(prompt.contains(scope), "{prompt}");
+        }
         let demanded = demanded(&prompt);
         assert_eq!(demanded.len(), expected, "{stage}: {demanded:#?}");
         for (line, rest) in incomplete(&demanded) {

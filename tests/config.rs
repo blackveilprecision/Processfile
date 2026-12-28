@@ -174,6 +174,12 @@ fn mistakes_are_refused_and_explained() {
             "target: main\nresaerch: true",
             "unknown field `resaerch`",
         ),
+        // Only the machine settings can enable focused rechecks (#53), never a repository.
+        (
+            "target: main",
+            "target: main\nfocused_rechecks: true",
+            "unknown field `focused_rechecks`",
+        ),
         ("  replans: 2", "  replan: 2", "unknown field `replan`"),
         ("required: true", "requird: true", "unknown field `requird`"),
         (

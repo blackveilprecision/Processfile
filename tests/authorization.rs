@@ -490,7 +490,7 @@ fn one_decision_even_after_a_new_review_or_refresh() {
                 s.replace(
                     "implement:",
                     "  - - return: { result: { CheckPlan: [] } }\nimplement:",
-                ) + "  - - return: { result: { Review: { findings: [{ finding: { kind: Ordinary, severity: Low, summary: Follow-up, evidence: [] } }], assessments: {}, rechecks: {} } } }\n"
+                ) + "  - - return: { result: { Review: { findings: [{ follow_up: { when: Later, action: Shorten }, finding: { kind: Ordinary, severity: Low, summary: Follow-up, evidence: [] } }], assessments: {}, rechecks: {} } } }\n"
             },
         );
         c.wait();

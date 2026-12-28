@@ -759,7 +759,7 @@ fn inspect_shows_what_every_stage_came_to_and_why() {
         "\n        accepted\n",
         "\n        tests/name.sh has to be assessed\n",
         "\n        behavior: Passed\n",
-        "\n        raised [High]: The greeting is in two places now, so a new message no longer reaches everybody. (greet.sh:3-3)\n",
+        "\n        raised [High]: The greeting is in two places now, so a new message no longer reaches everybody. (greet.sh:3-3), follow up (Before release) Use one greeting source\n",
         "\n        tests/name.sh is sound\n",
         "\n        finding 1: Uncertain (messages/greeting.txt:1-1)\n",
         "\n        finding 1: Confirmed (greet.sh:3-3, \"With another message, greet.sh Ada still said Hello.\"), chose Replan: ",

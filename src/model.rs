@@ -302,9 +302,23 @@ pub struct Finding {
     pub evidence: Vec<Reference>,
 }
 
+/// When and how to resolve a finding if it does not block this change.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FollowUp {
+    pub when: String,
+    pub action: String,
+}
+
 /// A finding as a review reports it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Raised {
+    /// Required even if a challenger decides later that this does not block, but only where the operator enabled focused
+    /// rechecks.
+    #[serde(default)]
+    pub follow_up: Option<FollowUp>,
+    /// What is new and what acting on it now gains. Only counts where the operator enabled focused rechecks.
+    #[serde(default)]
+    pub value: Option<String>,
     pub finding: Finding,
     /// Has to be said as soon as there are earlier findings. Whether two texts mean the same defect is a judgment, which
     /// is not made by comparing them.
@@ -355,6 +369,9 @@ pub enum Recheck {
     },
     /// Something relevant to a settled finding changed.
     Reopened {
+        /// What is new and what acting on it now gains. Only counts where the operator enabled focused rechecks.
+        #[serde(default)]
+        value: Option<String>,
         evidence: Vec<Reference>,
     },
 }
