@@ -408,7 +408,7 @@ fn named_time(message: &str) -> Option<String> {
 }
 
 /// `2030-01-31T18:00:00Z` for a number of seconds since 1970.
-fn time(seconds: u64) -> String {
+pub(crate) fn time(seconds: u64) -> String {
     let (days, rest) = ((seconds / 86_400) as i64, seconds % 86_400);
     // Years are counted from March, so that a leap day is the last one.
     let shifted = days + 719_468;

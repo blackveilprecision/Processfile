@@ -139,6 +139,7 @@ fn example_writable_place_is_needed_and_must_exist() {
         writable: vec![check.clone()],
         readable: Vec::new(),
         agent: None,
+        account: None,
     };
     let error = Boundary::new(&stage, &variables).unwrap_err();
     assert!(

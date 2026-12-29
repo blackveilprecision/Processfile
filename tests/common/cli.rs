@@ -78,6 +78,21 @@ pub fn install(fake: &str, program: &Path) {
     new.into_temp_path().persist(program).unwrap();
 }
 
+/// Runs the program, and checks that whatever a run waits for, it says why, and how to go on.
+pub fn outcome(command: &mut Command, environment: &[(&str, &str)]) -> Result {
+    let output = command.envs(environment.iter().copied()).output().unwrap();
+    let mut text = String::from_utf8(output.stdout).unwrap();
+    text.push_str(std::str::from_utf8(&output.stderr).unwrap());
+    let code = output.status.code().unwrap();
+    if code == 10 || code == 11 {
+        let (_, after) = text.split_once("  Reason:    ").expect(&text);
+        let (_, commands) = after.split_once("  Possible now:\n").expect(&text);
+        assert!(!after.starts_with('\n'), "{text}");
+        assert!(commands.starts_with("    processfile "), "{text}");
+    }
+    Result { code, text }
+}
+
 /// Without the settings of whoever runs the tests, or of a run that they are a check of. And without a login: should a
 /// real agent be started in spite of `path`, it can ask no model, and uses up nothing.
 pub fn command(program: &str) -> Command {
@@ -182,19 +197,7 @@ impl Project {
     }
 
     pub fn cli_with(&self, arguments: &[&str], environment: &[(&str, &str)]) -> Result {
-        let mut command = self.command(arguments);
-        let output = command.envs(environment.iter().copied()).output().unwrap();
-        let mut text = String::from_utf8(output.stdout).unwrap();
-        text.push_str(std::str::from_utf8(&output.stderr).unwrap());
-        let code = output.status.code().unwrap();
-        // Whatever a run waits for, it says why, and how to go on.
-        if code == 10 || code == 11 {
-            let (_, after) = text.split_once("  Reason:    ").expect(&text);
-            let (_, commands) = after.split_once("  Possible now:\n").expect(&text);
-            assert!(!after.starts_with('\n'), "{text}");
-            assert!(commands.starts_with("    processfile "), "{text}");
-        }
-        Result { code, text }
+        outcome(&mut self.command(arguments), environment)
     }
 
     /// Has the program killed at this point, like in a crash, and returns what it said until then.

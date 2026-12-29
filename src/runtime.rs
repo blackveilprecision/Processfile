@@ -247,7 +247,7 @@ fn read_mock(file: &Path, stage: Stage, code: Option<i32>) -> Read {
 }
 
 /// Whether this looks like a date and time, such as `2030-01-31T18:00:00Z`. It is only ever shown to people.
-fn is_time(text: &str) -> bool {
+pub(crate) fn is_time(text: &str) -> bool {
     let form: String = text
         .chars()
         .map(|c| if c.is_ascii_digit() { '0' } else { c })

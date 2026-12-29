@@ -1,6 +1,6 @@
 # Architecture for v0.1
 
-2.3 and setup-failure (§9) rules are approved, awaiting implementation.
+Pending: 2.3, §9 setup-failure rules except preflight (#61).
 
 ## 1. Central idea: obligations and evidence
 
@@ -59,23 +59,25 @@ A run is **`running`** while held for work or reserved (`run --reserve`, §10). 
 
 ## 5. Runtimes and supervision
 
-The CLIs are used as installed; their login reaches no other process, record or log. Agents never write to macOS's login keychain. The engine disables self-loaded hooks, MCP servers, skills, memories, personal instructions and shell settings. Without a switch, the prompt gives the role precedence. Every attempt is a new session, unless continuing an interrupted or usage-limited turn of the same run, stage, role and inputs. A lost CLI session makes the attempt incomplete; the next begins anew. Attempts record session, model, CLI version and own usage, each only if completely shown. Reported costs are estimates, not expenses. Pay-per-use logins are refused. An unrecognized CLI failure pauses the run at once.
+The CLIs are used as installed; their login reaches no other process, record or log. Agents never write to macOS's login keychain. The engine disables self-loaded hooks, MCP servers, skills, memories, personal instructions and shell settings. Without a switch, the prompt gives the role precedence. Attempts are new sessions unless continuing an interrupted or usage-limited turn of identical run, stage, role, inputs and account. Lost sessions make attempts incomplete; the next begins anew. Attempts record session, model, CLI version and own usage, each only if completely shown. Reported costs are estimates, not expenses. Pay-per-use logins are refused. Unrecognized CLI failures pause the run immediately.
 
-Each agent and check has a **supervisor** process outliving the engine. It holds a lock, records the command's process-group identity before launch, enforces timeout and cancellation, ends leftovers, and writes the exit record once none are known. Linux's kernel ends every boundary process (§6), even if the supervisor is killed. The macOS supervisor ends all seen descendants, in any group. Only what certainly belongs to the command is signalled.
+**Accounts.** Machine settings may order Claude Code logins or pin one (Linux). Turns use the first unheld, or only the pin, else wait unlaunched. Usage limits hold accounts locally until reset or release, refusing pending launches.
 
-After engine restart, an exit record means "collect the result", a held lock "wait", neither "interrupted". Survivors are then ended. While any may remain, or the computer's start cannot be identified, the run pauses, workspace untouched, unless a person disowns them. Only then may another attempt continue from `work`. Unobserved command termination yields no result. Logs keep beginning and end; cuts never affect results.
+Each agent and check has a **supervisor** outliving the engine. It holds a lock, records the command's process-group identity before launch, enforces timeout and cancellation, ends leftovers, and writes the exit record once none are known. Linux ends every boundary process (§6), even after supervisor loss. The macOS supervisor ends all seen descendants, in any group. Only what certainly belongs to the command is signalled.
+
+After engine restart, an exit record means "collect the result", a held lock "wait", neither "interrupted"; survivors are ended. While any may remain or the computer's start is unidentifiable, the run pauses, workspace untouched, unless a person disowns them; only then may another attempt continue from `work`. Unobserved termination yields no result. Logs keep beginning and end; cuts never affect results.
 
 ## 6. Workspaces
 
 The engine owns a bare clone. Every workspace is a separate repository, without a remote, files shared with the clone, or anything of another run. The implementer writes in **`work`**. Other stages use **`check`**, one per concurrent stage (§9). Before every stage and after every non-passing check, it is remade and compared with the commit, including ignored files, so no leftover passes a check. If that fails, nothing is examined.
 
-**Candidates** are engine commits of files in `work`, whatever was committed there. Ignored files are build output, unless staged or listed by the implementer. For every candidate since the last completed review, the reviewer sees where the implementer's file list differs and what was ignored. Commits carry the engine's name unless an agent names an author. Without a candidate, the attempt is incomplete. The next continues there.
+**Candidates** are engine commits of files in `work`, whatever was committed there. Ignored files are build output, unless staged or listed by the implementer. For every candidate since the last completed review, the reviewer sees where the implementer's file list differs and what was ignored. Commits carry the engine's name unless an agent names an author. Attempts without candidates are incomplete; the next continues there.
 
 **Git.** In its repositories and workspaces, the engine uses no user, agent or check configuration, nor attributes or ignore rules outside examined files. The user's repository uses user configuration. The engine runs hooks in neither.
 
-Reviewers, challengers and arbiters may write in `check`, to reproduce problems. Any other change there of `HEAD` or non-ignored files makes the stage incomplete and leaves a check without result. All are kept as evidence and reach neither candidate nor other stages.
+Reviewers, challengers and arbiters may write in `check` to reproduce problems. Other `HEAD` or non-ignored file changes there make the stage incomplete, leaving a check without result. All remain evidence, reaching neither candidate nor other stages.
 
-**Boundary.** Stage agents and checks run within operating-system rules (`sandbox-exec`, `bwrap`). Without them, no stage starts. They can write only in their workspace, temporary directories, common tools' caches and packages, and, for agents, their CLI's files and login. An answer goes to a place of its attempt. Known settings among these, and programs on the `PATH`, are protected. Other runs, engine state, known key locations and secret-looking variables are hidden, except a CLI's own login. Known variables and settings that move build output are overridden. All else is readable, the network open.
+**Boundary.** Stage agents and checks run only within operating-system rules (`sandbox-exec`, `bwrap`). They can write only in their workspace, temporary directories, common tools' caches and packages, and, for agents, their CLI's files and login. Answers go to their attempt's place. Known settings among these and `PATH` programs are protected. Other runs, engine state, known key locations and secret-looking variables are hidden, except a CLI's own login. Known variables and settings that move build output are overridden. All else is readable, the network open.
 
 After a run, what only `work` has (uncommitted files, staged content, stashes, commits) is kept in the clone, and all workspaces removed. If that fails, everything stays. Logs and records always do.
 
@@ -146,7 +148,7 @@ Delegates act only while a reviewed candidate awaits approval. Permitted reasons
 
 The delegate remains outside the run and §6 boundary under §5 supervision. During dispatch, whoever decides, `decide` records and returns without continuing. Outside the delegate tree, the dispatching engine continues eligible work, or §12 recovery does after engine exit.
 
-On Linux and macOS, continuation and further dispatch require proof the delegate and all descendants across process groups ended, even after supervisor loss. On uncertainty stop for a person without redispatch.
+Continuation and further dispatch require proof the delegate and all descendants across process groups ended, even after supervisor loss. On uncertainty stop for a person without redispatch.
 
 With dispatch enabled, only the selected delegate or a person decides approval waits, launched or not. First recorded decision wins. Missing authority before launch or at recording, failure, silence, uncertainty or material disagreement reserves the wait for a person without redispatch.
 

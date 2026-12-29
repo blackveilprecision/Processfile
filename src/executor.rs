@@ -4,6 +4,7 @@
 //! whatever was launched is waited for and collected instead of launched a second time, and the workspace is only prepared
 //! for something that was not launched yet. So nothing here may depend on what only this process remembers.
 
+use crate::accounts::{self, Binding, Choice};
 use crate::artifact::{Agent, Body, Ending, Execution, Files, Output, Timings, Usage};
 use crate::boundary::{self, Boundary};
 use crate::briefing::{self, Briefing};
@@ -21,6 +22,7 @@ use crate::merge;
 use crate::model::{CheckStatus, Digest, Process, Stage};
 use crate::preflight::{Admission, Demand, Refusal};
 use crate::runtime::{self, Failed};
+use crate::settings::Settings;
 use crate::store::{self, Delivery, Entry, Store};
 use crate::supervisor::{self, Occupied, Outcome, Progress, Standing, write_whole};
 use crate::workspace::{self, Claim, Combined, Workspace, clone_directory};
@@ -290,7 +292,7 @@ pub fn usable(user: &Git, definition: &Definition) -> Result<Process, String> {
 /// Whether agents and checks can run on this machine, for the user's repository.
 pub fn confinable(user: &Git, home: &Path) -> Result<(), String> {
     let place = tempfile::tempdir().map_err(|e| e.to_string())?;
-    boundary(user, home, place.path(), place.path(), None)?.try_out()
+    boundary(user, home, place.path(), place.path(), None, None)?.try_out()
 }
 
 /// Whether the CLI of every role can be started, with a login that is not paid for by use. No model is asked.
@@ -307,11 +309,36 @@ pub fn startable(user: &Git, home: &Path, config: &Config) -> Result<(), String>
         if kind == RuntimeKind::Mock || examined.contains(&kind) {
             continue;
         }
-        let boundary = boundary(user, home, place.path(), place.path(), Some(kind))?;
-        cli::examine(kind, &boundary).map_err(|reason| format!("runtimes.{name}: {reason}"))?;
         examined.push(kind);
+        // With several accounts, the one that the first turn would use. If none can be used now, that turn waits.
+        let accounts = Settings::read(home)?.claude_accounts;
+        let account = match accounts.filter(|_| kind == RuntimeKind::ClaudeCode) {
+            None => None,
+            Some(accounts) => match accounts::peek(home, &accounts, accounts::now()) {
+                Err(e) => return Err(format!("runtimes.{name}: {e}")),
+                Ok(Choice::NoneEligible(_)) => continue,
+                Ok(Choice::Eligible { alias, .. }) => {
+                    let login = accounts::confined(&user_home()?, &alias);
+                    Some((login.map_err(|e| format!("runtimes.{name}: {e}"))?, alias))
+                }
+            },
+        };
+        let login = account.as_ref().map(|(login, _)| login.as_path());
+        let boundary = boundary(user, home, place.path(), place.path(), Some(kind), login)?;
+        cli::examine(kind, &boundary).map_err(|reason| match &account {
+            Some((_, alias)) => format!("runtimes.{name}: Claude account `{alias}`: {reason}"),
+            None => format!("runtimes.{name}: {reason}"),
+        })?;
     }
     Ok(())
+}
+
+/// The home directory of the user, where the logins of accounts are.
+fn user_home() -> Result<PathBuf, String> {
+    let variables = boundary::variables();
+    let home = variables.get("HOME").filter(|home| !home.is_empty());
+    let home = home.ok_or("`HOME` is not set, so no Claude account can be found")?;
+    Ok(PathBuf::from(home))
 }
 
 /// The boundary for a command in this workspace. An agent can read the directory of its attempt, but only write its answer.
@@ -321,6 +348,7 @@ fn boundary(
     workspace: &Path,
     directory: &Path,
     agent: Option<RuntimeKind>,
+    account: Option<&Path>,
 ) -> Result<Boundary, String> {
     let worktrees = merge::worktrees(user).map_err(|e| e.to_string())?;
     let worktrees = worktrees.iter().map(|git| git.directory());
@@ -337,6 +365,7 @@ fn boundary(
         writable,
         readable,
         agent,
+        account,
     };
     Boundary::new(&stage, &boundary::variables())
 }
@@ -810,7 +839,7 @@ impl Executor<'_> {
             } else {
                 let request = self.shell(work, name, group.command, group.seconds);
                 if directory.join(name).try_exists()? {
-                    self.execute(directory, request, None)?
+                    self.execute(directory, request, None, None)?
                 } else {
                     if self.standing()? == Standing::Cancelled {
                         return Ok(Some(End::Interrupted));
@@ -819,7 +848,7 @@ impl Executor<'_> {
                         return Ok(Some(reason.end()));
                     }
                     match prepare() {
-                        Ok(()) => self.execute(directory, request, None)?,
+                        Ok(()) => self.execute(directory, request, None, None)?,
                         Err(e) => Some(Outcome::NotStarted(e.to_string())),
                     }
                 }
@@ -854,12 +883,13 @@ impl Executor<'_> {
     }
 
     /// Runs a command within its boundary, or waits for it if it was launched before. `None` means that it is not wanted any
-    /// more.
+    /// more. A turn on an account has its login, and is launched only if the account is not held then.
     fn execute(
         &self,
         directory: &Path,
         mut request: supervisor::Request,
         agent: Option<RuntimeKind>,
+        account: Option<(&Path, &Binding)>,
     ) -> Result<Option<Outcome>, Failure> {
         let place = &directory.join(&request.name);
         if !place.exists() {
@@ -870,9 +900,26 @@ impl Executor<'_> {
                 return Ok(Some(Outcome::NotStarted("no boundary".into())));
             }
             let workspace = &request.directory;
-            match boundary(&self.user, self.home, workspace, directory, agent) {
+            let login = account.map(|(login, _)| login);
+            match boundary(&self.user, self.home, workspace, directory, agent, login) {
                 Ok(boundary) => request.confine(boundary),
                 Err(reason) => return Ok(Some(Outcome::NotStarted(reason))),
+            }
+            if let Some((_, binding)) = account {
+                let gate =
+                    |place: &Path| accounts::board(self.home, binding, place, accounts::now());
+                let mut recovered = self.recovered.borrow_mut();
+                let standing = || self.standing();
+                let ignored = self.ignored;
+                let outcome = supervisor::run_gated(
+                    place,
+                    &request,
+                    &standing,
+                    ignored,
+                    &mut recovered,
+                    &gate,
+                );
+                return outcome.map(Some);
             }
         }
         let mut recovered = self.recovered.borrow_mut();
@@ -1074,17 +1121,83 @@ impl Executor<'_> {
             Stage::Implement => &self.workspace.work,
             _ => &self.workspace.check,
         };
-        let continues = self.cut_off(work)?;
-        if !directory.join(name).exists() {
+        let place = directory.join(name);
+        // With several accounts, a turn uses the one that it is bound to, or else the first that may be used now.
+        let mut account = None;
+        let continues = if place.exists() {
+            match accounts::binding(&place)? {
+                Some(binding) => account.insert(binding).continues.clone(),
+                None => self.cut_off(work, None)?,
+            }
+        } else {
+            let accounts = match kind {
+                RuntimeKind::ClaudeCode => match Settings::read(self.home) {
+                    Ok(settings) => settings.claude_accounts,
+                    Err(reason) => return Ok(Err(End::Blocked(reason))),
+                },
+                _ => None,
+            };
+            match accounts.map(|accounts| accounts::select(self.home, &accounts, accounts::now())) {
+                None => self.cut_off(work, None)?,
+                Some(Err(e)) => return Ok(Err(End::Blocked(e.to_string()))),
+                Some(Ok(Choice::NoneEligible(reason))) => {
+                    let reason = format!("no eligible Claude account: {reason}");
+                    return Ok(Err(self.refusal(Refusal::Capacity(reason))));
+                }
+                Some(Ok(Choice::Eligible { alias, generation })) => {
+                    let continues = self.cut_off(work, Some(&alias))?;
+                    let state = self.home.to_path_buf();
+                    let binding = Binding {
+                        alias,
+                        generation,
+                        continues,
+                        state,
+                    };
+                    account.insert(binding).continues.clone()
+                }
+            }
+        };
+        let mut login = None;
+        if !place.exists() {
             if let Err(e) = self.instruct(work, directory, continues.is_some()) {
                 return Ok(Err(End::FailedToStart(e.to_string())));
             }
-            // The login can have changed since the run was started, and the CLI as well.
+            // The login can have changed since the run was started, and the CLI as well. Neither another account is tried,
+            // nor is anything that the CLI said about the login shown.
             if kind != RuntimeKind::Mock {
-                let boundary = boundary(&self.user, self.home, workspace, directory, Some(kind));
+                let named = |reason: String| match &account {
+                    Some(binding) => {
+                        let alias = &binding.alias;
+                        format!(
+                            "runtimes.{}: Claude account `{alias}`: {reason}",
+                            role.runtime
+                        )
+                    }
+                    None => reason,
+                };
+                if let Some(binding) = &account {
+                    let confined =
+                        user_home().and_then(|home| accounts::confined(&home, &binding.alias));
+                    match confined {
+                        Ok(confined) => login = Some(confined),
+                        Err(reason) => {
+                            let reason = format!("runtimes.{}: {reason}", role.runtime);
+                            return Ok(Err(End::Blocked(reason)));
+                        }
+                    }
+                }
+                let account = login.as_deref();
+                let boundary = boundary(
+                    &self.user,
+                    self.home,
+                    workspace,
+                    directory,
+                    Some(kind),
+                    account,
+                );
                 match boundary.and_then(|boundary| cli::examine(kind, &boundary)) {
                     Ok(version) => fs::write(directory.join(CLI_VERSION), version)?,
-                    Err(reason) => return Ok(Err(End::Blocked(reason))),
+                    Err(reason) => return Ok(Err(End::Blocked(named(reason)))),
                 }
             }
         }
@@ -1126,8 +1239,21 @@ impl Executor<'_> {
             boundary: Vec::new(),
             withheld: BTreeSet::new(),
         };
-        let execution = match self.execute(directory, request, Some(kind))? {
-            Some(Outcome::Forestalled) => return Ok(Err(self.refusal(Refusal::withdrawn(name)))),
+        let bound = login.as_deref().zip(account.as_ref());
+        let execution = match self.execute(directory, request, Some(kind), bound)? {
+            Some(Outcome::Forestalled) => {
+                let refusal = match &account {
+                    // The record does not say which of these it was.
+                    Some(binding) => Refusal::Capacity(format!(
+                        "the launch on Claude account `{}` was withdrawn before it began: the account may have been \
+                         held or released since it was selected, its ledger may be unreadable, or the launch was given \
+                         up while the run was interrupted",
+                        binding.alias
+                    )),
+                    None => Refusal::withdrawn(name),
+                };
+                return Ok(Err(self.refusal(refusal)));
+            }
             Some(Outcome::Ran(execution)) => execution,
             Some(Outcome::NotStarted(reason)) => return Ok(Err(End::FailedToStart(reason))),
             Some(Outcome::NeverBegan) | None => return Ok(Err(End::Interrupted)),
@@ -1175,6 +1301,10 @@ impl Executor<'_> {
             .as_ref()
             .ok()
             .and_then(|answer| answer.summary.clone());
+        // Until this is recorded, the end is not, so whoever settles the turn again records it.
+        if let (Some(binding), Err(End::UsageLimited { resets_at })) = (&account, &answer) {
+            accounts::hold(self.home, binding, resets_at.as_deref(), accounts::now())?;
+        }
         Ok(answer)
     }
 
@@ -1195,8 +1325,9 @@ impl Executor<'_> {
     }
 
     /// The session in which exactly this work was cut off, by whatever ended the turn from outside or by a usage limit. A turn
-    /// that has failed by itself, or whose stage is asked for something else now, is not gone on with.
-    fn cut_off(&self, work: &Work) -> Result<Option<String>, Failure> {
+    /// that has failed by itself, or whose stage is asked for something else now, is not gone on with. Nor is one after which
+    /// an agent ran on another Claude account than `alias`, or on none: it may have changed the workspace meanwhile.
+    fn cut_off(&self, work: &Work, alias: Option<&str>) -> Result<Option<String>, Failure> {
         for (end, output) in self.ended()? {
             // No agent has begun.
             let Some((output, agent)) = output.and_then(|mut o| o.agent.take().map(|a| (o, a)))
@@ -1210,6 +1341,13 @@ impl Executor<'_> {
             let cut_off = matches!(end, End::Interrupted | End::UsageLimited { .. });
             if !cut_off || same != *work || output.snapshot != self.run.process().snapshot {
                 return Ok(None);
+            }
+            let (role, _) = self.role(output.work.stage);
+            let attempt = attempt_directory(self.home, self.run.id(), output.work.attempt);
+            // One that cannot be read may have been on another.
+            match accounts::binding(&attempt.join(role)) {
+                Ok(binding) if binding.as_ref().map(|b| b.alias.as_str()) == alias => {}
+                _ => return Ok(None),
             }
             // If it was cut off before it had a session, there may be an earlier one.
             if agent.session.is_some() {
@@ -1444,7 +1582,7 @@ impl Executor<'_> {
                 }
             }
             let request = self.shell(work, name, &check.command, check.timeout.seconds);
-            let judged = match self.execute(directory, request, None)? {
+            let judged = match self.execute(directory, request, None, None)? {
                 Some(Outcome::NeverBegan) | None => return Ok((End::Interrupted, Some(output))),
                 Some(Outcome::Forestalled) => {
                     present = trusted?;

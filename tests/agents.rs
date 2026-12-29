@@ -7,7 +7,7 @@ use cli::*;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 const PAID: &str = r#"{"loggedIn": true, "authMethod": "api_key", "apiProvider": "firstParty", "apiKeySource": "ANTHROPIC_API_KEY"}"#;
@@ -17,6 +17,12 @@ const LIMIT: &str = "You\u{2019}ve hit your usage limit. Visit https://chatgpt.c
 
 struct Agents {
     project: Project,
+    /// What the engine is started with besides.
+    environment: Vec<(String, String)>,
+    /// The directory of `experiments/allowance.sh`, through which the engine is started if it is there.
+    allowance: Option<PathBuf>,
+    /// A home directory of its own. It is not in a temporary directory, which would then not be writable.
+    home: Option<tempfile::TempDir>,
 }
 
 /// How one turn ends.
@@ -64,7 +70,12 @@ impl Agents {
             ),
         );
         project.commit("Real agents");
-        let agents = Agents { project };
+        let agents = Agents {
+            project,
+            environment: Vec::new(),
+            allowance: None,
+            home: None,
+        };
         for name in ["claude", "codex"] {
             install("agent.sh", &agents.place("bin").join(name));
         }
@@ -101,9 +112,31 @@ impl Agents {
     }
 
     fn cli(&self, arguments: &[&str], environment: &[(&str, &str)]) -> Result {
+        outcome(&mut self.command(arguments), environment)
+    }
+
+    /// The program, with the fakes first on the `PATH`.
+    fn command(&self, arguments: &[&str]) -> Command {
         let path = format!("{}:{}", self.place("bin").display(), path());
-        let environment = [&[("PATH", path.as_str())], environment].concat();
-        self.project.cli_with(arguments, &environment)
+        let mut command = match &self.allowance {
+            None => self.project.command(arguments),
+            Some(allowance) => {
+                let mut command = cli::command("sh");
+                let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("experiments/allowance.sh");
+                command
+                    .arg(script)
+                    .arg("run")
+                    .arg(allowance)
+                    .arg(env!("CARGO_BIN_EXE_processfile"))
+                    .args(arguments)
+                    .current_dir(self.project.path(""))
+                    .env("PROCESSFILE_HOME", self.project.home());
+                command
+            }
+        };
+        command.env("PATH", path);
+        command.envs(self.environment.iter().map(|(name, value)| (name, value)));
+        command
     }
 
     fn run(&self, code: i32) -> String {
@@ -649,9 +682,8 @@ impl Agents {
 
     /// Starts or resumes a run, and kills the program and its supervisor as soon as this turn is under way.
     fn cut_off(&self, arguments: &[&str], turn: &str, role: &str) -> String {
-        let path = format!("{}:{}", self.place("bin").display(), path());
-        let mut engine = self.project.command(arguments);
-        engine.env("PATH", path).stdout(Stdio::null());
+        let mut engine = self.command(arguments);
+        engine.stdout(Stdio::null());
         let mut engine = engine.spawn().unwrap();
         let begun = self.place("calls").join(turn).join("begun");
         until(turn, || begun.exists());
@@ -1368,4 +1400,1184 @@ fn agent_does_not_depend_on_the_session_it_is_started_from() {
             }
         }
     }
+}
+
+// Several Claude accounts (S80–S89). Each test has a home directory of its own, in which the logins of the accounts are
+// files that only say whose they are.
+
+/// 2100-01-01T00:00:00Z
+const LATER: u64 = 4_102_444_800;
+
+/// A login of a subscription that says whose it is.
+fn login_of(name: &str, status: &str) -> String {
+    let mut status: Value = serde_json::from_str(status).unwrap();
+    status["marker"] = format!("login-of-{name}-5150").into();
+    status.to_string()
+}
+
+/// Claude Code reaches the usage limit of its account in this session, which is reset then.
+fn limited(session: &str, resets: u64) -> Vec<Value> {
+    let rejected = json!({ "status": "rejected", "resetsAt": resets, "isUsingOverage": false });
+    vec![
+        json!({ "type": "system", "subtype": "init", "session_id": session, "claude_code_version": "2.1.358" }),
+        json!({ "type": "rate_limit_event", "session_id": session, "rate_limit_info": rejected }),
+        json!({ "type": "assistant", "session_id": session, "error": "rate_limit", "message": {} }),
+        json!({ "type": "result", "subtype": "success", "is_error": true, "session_id": session,
+                "result": "You've hit your session limit", "total_cost_usd": 0, "modelUsage": {},
+                "usage": { "input_tokens": 0, "output_tokens": 0 } }),
+    ]
+}
+
+/// On macOS, a pool is refused before anything is launched, because of the keychain. Shows that, and says whether it is so
+/// here.
+fn refused_on_macos(settings: &str) -> bool {
+    if !cfg!(target_os = "macos") {
+        return false;
+    }
+    assert!(settings.contains("claude_accounts"), "{settings}");
+    let agents = Agents::with_accounts(["claude"; 6], &["a", "b"], settings);
+    let result = agents.cli(&RUN, &[]);
+    assert_eq!(result.code, 2, "{}", result.text);
+    assert!(
+        result
+            .text
+            .contains("claude_accounts is not supported on macOS"),
+        "{}",
+        result.text
+    );
+    let home = agents.project.home();
+    assert!(!home.join("runs").exists() && !home.join("accounts").exists());
+    assert!(agents.calls().is_empty());
+    assert_eq!(agents.examined(), "");
+    true
+}
+
+/// A stage has tried to read logins, could read a file next to them, and got none of these logins.
+fn assert_unseen(who: &str, seen: &str, logins: &[&str]) {
+    assert!(seen.contains("visible-to-every-stage"), "{who}: {seen}");
+    let refusal = match cfg!(target_os = "macos") {
+        true => "Operation not permitted",
+        false => "No such file",
+    };
+    assert!(seen.contains(refusal), "{who}: {seen}");
+    for login in logins {
+        assert!(!seen.contains(login), "{who}: {seen}");
+    }
+}
+
+#[cfg(feature = "faults")]
+fn now() -> u64 {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    since.unwrap().as_secs()
+}
+
+impl Agents {
+    /// With these accounts logged in, and these settings of the machine. The engine itself has a login elsewhere, `default`.
+    fn with_accounts(roles: [&str; 6], names: &[&str], settings: &str) -> Self {
+        let mut agents = Agents::new(roles);
+        agents.home = Some(tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap());
+        let home = agents.user_home();
+        fs::create_dir_all(&home).unwrap();
+        agents.write("accounts", "");
+        for name in names {
+            agents.login(name, SUBSCRIBED);
+        }
+        let default = agents.project.path("../default");
+        fs::create_dir_all(&default).unwrap();
+        fs::write(
+            default.join(".credentials.json"),
+            login_of("default", SUBSCRIBED),
+        )
+        .unwrap();
+        let text = |path: PathBuf| path.to_str().unwrap().to_string();
+        agents.environment = vec![
+            ("HOME".into(), text(home)),
+            ("CLAUDE_CONFIG_DIR".into(), text(default)),
+        ];
+        agents.settings(settings);
+        agents
+    }
+
+    fn user_home(&self) -> PathBuf {
+        self.home.as_ref().unwrap().path().join("home")
+    }
+
+    fn login(&self, name: &str, status: &str) {
+        let directory = self.user_home().join(".claude-accounts").join(name);
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(directory.join(".credentials.json"), login_of(name, status)).unwrap();
+    }
+
+    fn settings(&self, text: &str) {
+        let home = self.project.home();
+        fs::create_dir_all(&home).unwrap();
+        let counted = self.allowance.as_ref();
+        let counted = counted.map_or(String::new(), |place| {
+            format!("writable: ['{}/used']\n", place.display())
+        });
+        fs::write(home.join("settings.yaml"), counted + text).unwrap();
+    }
+
+    /// Every launch of a CLI is counted from now on, with `experiments/allowance.sh`.
+    fn counted(&mut self, settings: &str) {
+        let place = self.project.path("../allowance");
+        let mut setup = cli::command("sh");
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("experiments/allowance.sh");
+        let path = format!("{}:{}", self.place("bin").display(), path());
+        let output = setup.arg(script).arg("setup").arg(&place).arg("20");
+        let output = output.env("PATH", path).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        self.allowance = Some(place.canonicalize().unwrap());
+        self.settings(settings);
+    }
+
+    fn launches(&self) -> usize {
+        let used = self.allowance.as_ref().unwrap().join("used");
+        fs::read_dir(used).unwrap().count()
+    }
+
+    fn account(&self, turn: &str) -> String {
+        self.call(turn, "account").trim().into()
+    }
+
+    fn ledger(&self) -> Value {
+        let file = self.project.home().join("accounts/ledger.json");
+        fs::read(file).map_or(Value::Null, |content| {
+            serde_json::from_slice(&content).unwrap()
+        })
+    }
+
+    fn hold(&self, alias: &str) -> Value {
+        self.ledger()["aliases"][alias]["hold"].clone()
+    }
+
+    /// What this check has printed, which ran exactly once, and to its end.
+    fn checked(&self, run: &str, name: &str) -> String {
+        let outputs = self.outputs(run);
+        let executions = outputs
+            .iter()
+            .flat_map(|output| output["executions"].as_array().unwrap());
+        let ran: Vec<_> = executions.filter(|ran| ran["name"] == name).collect();
+        assert_eq!(ran.len(), 1, "{name}: {ran:?}");
+        assert_eq!(ran[0]["code"], 0, "{name}: {ran:?}");
+        fs::read_to_string(ran[0]["stdout"]["file"].as_str().unwrap()).unwrap()
+    }
+
+    fn examined(&self) -> String {
+        fs::read_to_string(self.place("examined")).unwrap_or_default()
+    }
+
+    /// The directory of the execution of the role in this attempt.
+    #[cfg(feature = "faults")]
+    fn execution(&self, run: &str, attempt: u32, role: &str) -> PathBuf {
+        let place = format!("runs/{run}/attempts/{attempt}/{role}");
+        self.project.home().join(place)
+    }
+
+    /// A turn that begins, and waits for `go` before it ends like this.
+    fn waits(&self, turn: &str, end: Turn) {
+        self.turn("claude", turn, "", end);
+        let script = "touch \"$call/begun\"\nuntil [ -e \"$here/go\" ]; do sleep 0.05; done";
+        self.write(&format!("turns/{turn}.sh"), script);
+    }
+
+    /// The run whose first planner is prepared to launch, while there is only one.
+    #[cfg(feature = "faults")]
+    fn pending(&self) -> Option<String> {
+        let runs = fs::read_dir(self.project.home().join("runs")).ok()?;
+        runs.flatten()
+            .find(|run| run.path().join("attempts/1/planner/request.json").exists())
+            .map(|run| run.file_name().into_string().unwrap())
+    }
+}
+
+/// S80: without the setting, nothing of it is even read.
+#[test]
+fn machine_without_accounts_never_looks_at_them() {
+    let agents = Agents::new(["claude", "codex", "codex", "claude", "claude", "claude"]);
+    let project = &agents.project;
+    agents.turn("claude", "plan-1", "", Turn::Answers(plan()));
+    let run = agents.run(10);
+    assert!(!project.home().join("accounts").exists());
+    // What is there, damaged and locked, is no matter of a machine without accounts.
+    let accounts = project.home().join("accounts");
+    fs::create_dir(&accounts).unwrap();
+    fs::write(accounts.join("ledger.json"), "{").unwrap();
+    fs::write(accounts.join("lock"), "").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(accounts.join("lock"), fs::Permissions::from_mode(0o000)).unwrap();
+    let none = json!({ "objections": [] });
+    agents.turn("codex", "check_plan-2", "", Turn::Answers(none));
+    let implement = Turn::Answers(implemented());
+    agents.turn("codex", "implement-1", IMPLEMENT, implement);
+    let sound = json!([{ "path": "tests/name.sh", "assessment": "Sound" }]);
+    let review = json!({ "findings": [], "assessments": sound, "rechecks": [] });
+    agents.turn("claude", "review-1", "", Turn::Answers(review));
+    let result = agents.cli(&["resume", &run], &[]);
+    assert_eq!(result.code, 11, "{}", result.text);
+    assert_eq!(
+        fs::read_to_string(accounts.join("ledger.json")).unwrap(),
+        "{"
+    );
+    for turn in ["plan-1", "review-1"] {
+        assert_eq!(agents.account(turn), "no-login");
+    }
+}
+
+/// S80: the usual login may be in the place of all accounts, whether these were ever configured or not. Its turns see it,
+/// and nobody else does.
+#[test]
+fn usual_login_among_the_accounts_stays_with_its_turns() {
+    each([false, true], |removed| {
+        let (pool, none) = ("claude_accounts: { order: [b] }\n", "capacity: {}\n");
+        if removed && refused_on_macos(pool) {
+            return;
+        }
+        let mut agents = Agents::with_accounts(
+            ["claude", "codex", "codex", "claude", "claude", "claude"],
+            &["a", "b"],
+            if removed { pool } else { none },
+        );
+        fs::write(
+            agents.user_home().join("visible.txt"),
+            "visible-to-every-stage\n",
+        )
+        .unwrap();
+        let reads = "cat ~/visible.txt ~/.claude-accounts/a/.credentials.json \
+                     ~/.claude-accounts/b/.credentials.json";
+        let look = format!("{reads} >\"$call/seen\" 2>&1 || true");
+        agents.project.replace(
+            "Processfile.yaml",
+            "command: sh -n greet.sh, run_on: [pre_merge]",
+            &format!(
+                "command: \"echo begins-to-look; {reads} 2>&1; echo has-looked\", run_on: [post_implementation]"
+            ),
+        );
+        agents.project.commit("Look for logins");
+        let ledger = agents.project.home().join("accounts/ledger.json");
+        let mut before = None;
+        let mut earlier = None;
+        if removed {
+            agents.turn("claude", "plan-1", "", Turn::Prints(limited("B", LATER), 1));
+            earlier = Some(agents.run(10));
+            assert_eq!(agents.account("plan-1"), "b");
+            before = Some(fs::read(&ledger).unwrap());
+            agents.settings(none);
+        }
+        let own = agents.user_home().join(".claude-accounts/a");
+        let own = own.to_str().unwrap().to_string();
+        agents.environment.push(("CLAUDE_CONFIG_DIR".into(), own));
+        let planned = if removed { "plan-2" } else { "plan-1" };
+        agents.turn("claude", planned, &look, Turn::Answers(plan()));
+        let accepted = Turn::Answers(json!({ "objections": [] }));
+        agents.turn("codex", "check_plan-1", &look, accepted);
+        let implement = format!("{look}\n{IMPLEMENT}");
+        agents.turn(
+            "codex",
+            "implement-1",
+            &implement,
+            Turn::Answers(implemented()),
+        );
+        let stop = Turn::Prints(failed("claude", "Stop here"), 1);
+        agents.turn("claude", "review-1", &look, stop);
+        let result = match &earlier {
+            Some(run) => agents.cli(&["resume", run], &[]),
+            None => agents.cli(&RUN, &[]),
+        };
+        assert_eq!(result.code, 10, "{}", result.text);
+        assert!(result.text.contains("Stop here"), "{}", result.text);
+        for turn in [planned, "review-1"] {
+            assert_eq!(agents.account(turn), "a", "{turn}");
+            assert_eq!(agents.continued(turn), None, "{turn}");
+            let seen = agents.call(turn, "seen");
+            assert!(seen.contains("login-of-a-5150"), "{turn}: {seen}");
+            assert_unseen(turn, &seen, &["login-of-b"]);
+        }
+        for turn in ["check_plan-1", "implement-1"] {
+            assert_unseen(turn, &agents.call(turn, "seen"), &["login-of"]);
+        }
+        let said = agents.checked(&agents.project.latest().unwrap(), "syntax");
+        assert!(said.contains("begins-to-look") && said.contains("has-looked"));
+        assert_unseen("the check", &said, &["login-of"]);
+        // The ledger is not used, and one that is there stays as it was.
+        assert_eq!(fs::read(&ledger).ok(), before);
+        assert_eq!(agents.project.home().join("accounts").exists(), removed);
+    });
+}
+
+/// S80: a login there that cannot be shown alone refuses the run before anything is launched.
+#[test]
+fn usual_login_that_cannot_be_shown_alone_refuses_before_any_launch() {
+    let mut agents = Agents::with_accounts(["claude"; 6], &["a"], "capacity: {}\n");
+    let missing = agents.user_home().join(".claude-accounts/missing");
+    let missing = missing.to_str().unwrap().to_string();
+    agents
+        .environment
+        .push(("CLAUDE_CONFIG_DIR".into(), missing));
+    let result = agents.cli(&RUN, &[]);
+    assert_eq!(result.code, 2, "{}", result.text);
+    let why = "`CLAUDE_CONFIG_DIR` names a directory that does not exist or cannot be examined";
+    assert_eq!(result.text.trim(), why);
+    assert!(!result.text.contains(".claude-accounts"), "{}", result.text);
+    let home = agents.project.home();
+    assert!(!home.join("runs").exists() && !home.join("accounts").exists());
+    assert!(agents.calls().is_empty());
+    assert_eq!(agents.examined(), "");
+}
+
+/// S81: the first one in order that is not held, and the next after a limit. Each has sessions of its own.
+#[test]
+fn turn_takes_the_first_account_that_is_not_held() {
+    let pool = "claude_accounts: { order: [a, b] }\n";
+    if refused_on_macos(pool) {
+        return;
+    }
+    let agents = Agents::with_accounts(["claude"; 6], &["a", "b"], pool);
+    let project = &agents.project;
+    agents.turn("claude", "plan-1", "", Turn::Prints(limited("A", LATER), 1));
+    let run = agents.run(10);
+    let status = project.status(&run);
+    assert_eq!(status["resets_at"], "2100-01-01T00:00:00Z");
+    assert_eq!(status["counters"]["failures_in_a_row"], 0);
+    assert_eq!(agents.account("plan-1"), "a");
+    assert_eq!(agents.hold("a"), json!({ "until": "2100-01-01T00:00:00Z" }));
+    // The hold is remembered by the next process.
+    agents.never_ends("claude", "plan-2", "B");
+    agents.cut_off(&["resume", &run], "plan-2", "planner");
+    assert_eq!(agents.account("plan-2"), "b");
+    assert_eq!(agents.continued("plan-2"), None);
+    let counters = &project.status(&run)["counters"];
+    assert_eq!(counters["failures_in_a_row"], 0);
+    // Once the hold is over, the first one is used again, in a session of its own.
+    let mut ledger = agents.ledger();
+    ledger["aliases"]["a"]["hold"]["until"] = "2000-01-01T00:00:00Z".into();
+    let file = project.home().join("accounts/ledger.json");
+    fs::write(&file, ledger.to_string()).unwrap();
+    agents.turn("claude", "plan-3", "", Turn::Answers(plan()));
+    let result = agents.cli(&["resume", &run], &[]);
+    assert_eq!(result.code, 10, "{}", result.text);
+    assert!(
+        result.text.contains("1 plan: interrupted") || result.text.contains("plan: interrupted")
+    );
+    assert_eq!(agents.account("plan-3"), "a");
+    assert_eq!(agents.continued("plan-3"), None);
+    assert_eq!(agents.hold("a"), Value::Null);
+    assert_eq!(
+        agents.calls()[..4],
+        ["check_plan-1", "plan-1", "plan-2", "plan-3"]
+    );
+}
+
+/// S81: a reset that is no time is an unknown one.
+#[test]
+fn reset_in_the_year_10000_holds_until_release() {
+    let pool = "claude_accounts: { order: [a, b] }\n";
+    if refused_on_macos(pool) {
+        return;
+    }
+    let agents = Agents::with_accounts(["claude"; 6], &["a", "b"], pool);
+    agents.turn(
+        "claude",
+        "plan-1",
+        "",
+        Turn::Prints(limited("A", 253_402_300_800), 1),
+    );
+    let run = agents.run(10);
+    assert_eq!(agents.hold("a"), json!({ "until": null }));
+    agents.turn("claude", "plan-2", "", Turn::Prints(limited("B", LATER), 1));
+    assert_eq!(agents.cli(&["resume", &run], &[]).code, 10);
+    assert_eq!(agents.account("plan-2"), "b");
+    assert_eq!(agents.calls(), ["plan-1", "plan-2"]);
+}
+
+/// S82 and S83: a pinned account never falls back, and with none to use, nothing is launched or counted.
+#[test]
+fn without_an_account_to_use_the_run_waits_without_a_launch() {
+    let held = r#"{ "aliases": { "a": { "generation": 0, "hold": { "until": null } } } }"#;
+    for pinned in [true, false] {
+        let settings = match pinned {
+            true => "claude_accounts: { order: [a, b], pin: a }\n",
+            false => "claude_accounts: { order: [a, b] }\n",
+        };
+        if refused_on_macos(settings) {
+            continue;
+        }
+        let agents = Agents::with_accounts(["claude"; 6], &["a", "b"], settings);
+        let project = &agents.project;
+        let accounts = project.home().join("accounts");
+        fs::create_dir_all(&accounts).unwrap();
+        let ledger = match pinned {
+            true => held.to_string(),
+            false => held.replace(
+                "} } }",
+                "} }, \"b\": { \"hold\": { \"until\": \"2100-01-01T00:00:00Z\" } } }",
+            ),
+        };
+        fs::write(accounts.join("ledger.json"), &ledger).unwrap();
+        let result = agents.cli(&RUN, &[]);
+        assert_eq!(result.code, 10, "{}", result.text);
+        let reason = match pinned {
+            true => "no eligible Claude account: `a` held, reset unknown (pinned)",
+            false => {
+                "no eligible Claude account: `a` held, reset unknown, `b` held until 2100-01-01T00:00:00Z"
+            }
+        };
+        assert!(result.text.contains(reason), "{}", result.text);
+        let run = project.latest().unwrap();
+        let before = project.status(&run)["counters"].clone();
+        assert_eq!(agents.cli(&["resume", &run], &[]).code, 10);
+        let after = project.status(&run)["counters"].clone();
+        for key in ["attempts", "failures_in_a_row", "interruptions_in_a_row"] {
+            assert_eq!(after[key], before[key], "{key}");
+        }
+        assert!(agents.calls().is_empty());
+        assert_eq!(agents.examined(), "");
+        if pinned {
+            continue;
+        }
+        // A person makes one eligible again, and it is used once.
+        let released = agents.cli(&["accounts", "release", "b"], &[]);
+        assert_eq!(released.code, 0, "{}", released.text);
+        assert!(
+            released.text.contains("No run continues by itself"),
+            "{}",
+            released.text
+        );
+        agents.turn("claude", "plan-1", "", Turn::Prints(limited("B", LATER), 1));
+        assert_eq!(agents.cli(&["resume", &run], &[]).code, 10);
+        assert_eq!(agents.calls(), ["plan-1"]);
+        assert_eq!(agents.account("plan-1"), "b");
+        assert_eq!(agents.hold("b"), json!({ "until": "2100-01-01T00:00:00Z" }));
+        // A limit of a turn that began before the latest release is not recorded.
+        assert_eq!(agents.cli(&["accounts", "release", "b"], &[]).code, 0);
+        agents.waits("plan-2", Turn::Prints(limited("C", LATER), 1));
+        let mut engine = agents.command(&["resume", &run]);
+        let mut engine = engine.stdout(Stdio::null()).spawn().unwrap();
+        until("plan-2", || agents.place("calls/plan-2/begun").exists());
+        assert_eq!(agents.cli(&["accounts", "release", "b"], &[]).code, 0);
+        agents.write("go", "");
+        assert_eq!(engine.wait().unwrap().code(), Some(10));
+        assert_eq!(agents.account("plan-2"), "b");
+        assert_eq!(
+            agents.ledger()["aliases"]["b"],
+            json!({ "generation": 3, "hold": null })
+        );
+    }
+}
+
+/// S84: whatever an attempt was bound to, it is collected on that, and a session only goes on with the same account.
+#[cfg(feature = "faults")]
+#[test]
+fn restart_collects_on_the_binding_and_begins_anew_elsewhere() {
+    let pool = "claude_accounts: { order: [a, b] }\n";
+    if refused_on_macos(pool) {
+        return;
+    }
+    let agents = Agents::with_accounts(["claude"; 6], &["a", "b"], pool);
+    agents.turn("claude", "plan-1", "", Turn::Prints(limited("A", LATER), 1));
+    let run = agents.run(10);
+    // Without a session of its own.
+    agents.write("turns/plan-2.out", "");
+    agents.write("turns/plan-2.sh", "touch \"$call/begun\"\nsleep 100");
+    agents.cut_off(&["resume", &run], "plan-2", "planner");
+    assert_eq!(agents.account("plan-2"), "b");
+    agents.settings("claude_accounts: { order: [a, b], pin: a }\n");
+    assert_eq!(agents.cli(&["accounts", "release", "a"], &[]).code, 0);
+    agents.turn("claude", "plan-3", "", Turn::Answers(plan()));
+    let result = agents.cli(&["resume", &run], &[]);
+    assert_eq!(result.code, 10, "{}", result.text);
+    assert_eq!(
+        agents.calls(),
+        ["check_plan-1", "plan-1", "plan-2", "plan-3"]
+    );
+    assert_eq!(agents.account("plan-3"), "a");
+    assert_eq!(agents.continued("plan-3"), None);
+}
+
+/// S84: a turn that was under way when the engine crashed is collected on its account, even if the setting is gone since.
+/// The next one uses the usual login.
+#[test]
+fn launched_turn_is_collected_once_on_its_account_after_a_rollback() {
+    let pool = "claude_accounts: { order: [a, b] }\n";
+    if refused_on_macos(pool) {
+        return;
+    }
+    let mut agents = Agents::with_accounts(["claude"; 6], &["a", "b"], "");
+    agents.counted(pool);
+    let project = &agents.project;
+    agents.waits("plan-1", Turn::Prints(limited("A", LATER), 1));
+    let mut engine = agents.command(&RUN);
+    let mut engine = engine.stdout(Stdio::null()).spawn().unwrap();
+    until("plan-1", || agents.place("calls/plan-1/begun").exists());
+    let run = project.latest().unwrap();
+    // Its supervisor and the turn go on.
+    engine.kill().unwrap();
+    engine.wait().unwrap();
+    let place = project
+        .home()
+        .join(format!("runs/{run}/attempts/1/planner"));
+    let binding: Value =
+        serde_json::from_slice(&fs::read(place.join("account.json")).unwrap()).unwrap();
+    assert_eq!(binding["alias"], "a");
+    assert!(place.join("child").exists() && !place.join("exit.json").exists());
+    assert_eq!(agents.launches(), 1);
+    assert_eq!(agents.hold("a"), Value::Null);
+    agents.settings("capacity: {}\n");
+    agents.write("go", "");
+    let result = agents.cli(&["resume", &run], &[]);
+    assert_eq!(result.code, 10, "{}", result.text);
+    let collected = || {
+        let outputs = agents.outputs(&run);
+        let agents = outputs.iter().map(|output| output["agent"].clone());
+        let sessions = agents.filter(|agent| !agent.is_null());
+        sessions
+            .map(|agent| agent["session"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(collected(), ["A"]);
+    assert_eq!(agents.calls(), ["plan-1"]);
+    assert_eq!(agents.launches(), 1);
+    assert_eq!(agents.account("plan-1"), "a");
+    assert_eq!(agents.hold("a"), json!({ "until": "2100-01-01T00:00:00Z" }));
+    assert_eq!(agents.hold("b"), Value::Null);
+    let ledger = agents.ledger();
+    agents.turn("claude", "plan-2", "", Turn::Prints(limited("U", LATER), 1));
+    let result = agents.cli(&["resume", &run], &[]);
+    assert_eq!(result.code, 10, "{}", result.text);
+    assert_eq!(collected(), ["A", "U"]);
+    assert_eq!(agents.calls(), ["plan-1", "plan-2"]);
+    assert_eq!(agents.launches(), 2);
+    assert_eq!(agents.account("plan-2"), "default");
+    assert_eq!(agents.continued("plan-2"), None);
+    assert_eq!(agents.ledger(), ledger);
+}
+
+#[cfg(feature = "faults")]
+#[test]
+fn crash_around_the_binding_launches_nothing_twice() {
+    let pool = "claude_accounts: { order: [a] }\n";
+    if refused_on_macos(pool) {
+        return;
+    }
+    each(["account-placed", "workspace-prepared"], |point| {
+        let agents = Agents::with_accounts(["claude"; 6], &["a"], pool);
+        let output = agents
+            .command(&RUN)
+            .env("PROCESSFILE_FAULT", point)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), None, "{point}");
+        let run = agents.project.latest().unwrap();
+        let place = agents.execution(&run, 1, "planner");
+        if point == "workspace-prepared" {
+            // Nothing was bound yet, and a person goes back to a single login.
+            assert!(!place.exists());
+            agents.settings("capacity: {}\n");
+        } else {
+            assert!(place.join("account.json").exists() && !place.join("request.json").exists());
+        }
+        agents.turn("claude", "plan-1", "", Turn::Prints(limited("A", LATER), 1));
+        let result = agents.cli(&["resume", &run], &[]);
+        assert_eq!(result.code, 10, "{point}: {}", result.text);
+        assert_eq!(agents.calls(), ["plan-1"], "{point}");
+        if point == "workspace-prepared" {
+            assert_eq!(agents.account("plan-1"), "default");
+            assert!(!place.join("account.json").exists());
+            assert_eq!(agents.hold("a"), Value::Null);
+        } else {
+            let exit = fs::read_to_string(place.join("exit.json")).unwrap();
+            assert!(exit.contains("NeverBegan"), "{exit}");
+            assert_eq!(agents.account("plan-1"), "a");
+        }
+    });
+}
+
+/// S85: a ledger that is damaged after the account was selected, but before the launch has a place, pauses the run.
+#[test]
+fn ledger_damaged_between_selection_and_boarding_pauses_without_a_launch() {
+    let pool = "claude_accounts: { order: [a, b] }\n";
+    if refused_on_macos(pool) {
+        return;
+    }
+    let mut agents = Agents::with_accounts(["claude"; 6], &["a", "b"], "");
+    agents.counted(pool);
+    let project = &agents.project;
+    let accounts = project.home().join("accounts");
+    let ledger = accounts.join("ledger.json");
+    agents.write("second-examination-waits", "");
+    let mut engine = agents.command(&RUN);
+    let engine = engine.stdout(Stdio::piped()).spawn().unwrap();
+    // The login is examined for the turn after the selection, and before the boarding.
+    until("the login check", || agents.examined() == "a\na\n");
+    let run = project.latest().unwrap();
+    let attempts = project.home().join(format!("runs/{run}/attempts"));
+    // Only a selection has created this.
+    assert!(accounts.join("lock").exists());
+    assert!(attempts.join("1").exists() && !attempts.join("1/planner").exists());
+    fs::write(&ledger, "{").unwrap();
+    fs::remove_file(agents.place("second-examination-waits")).unwrap();
+    let output = engine.wait_with_output().unwrap();
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert_eq!(output.status.code(), Some(10), "{text}");
+    for said in [
+        "the launch on Claude account `a` was withdrawn before it began",
+        "may have been held or released",
+        "may be unreadable",
+    ] {
+        assert!(text.contains(said), "{text}");
+    }
+    assert!(!text.contains("was held"), "{text}");
+    // Neither the same account is tried again, nor the other one.
+    let unlaunched = || {
+        assert!(!attempts.join("1/planner").exists());
+        assert!(agents.calls().is_empty());
+        assert_eq!(agents.launches(), 0);
+        assert_eq!(agents.examined(), "a\na\n");
+        assert_eq!(fs::read_to_string(&ledger).unwrap(), "{");
+        let counters = &project.status(&run)["counters"];
+        for key in ["attempts", "failures_in_a_row", "interruptions_in_a_row"] {
+            assert_eq!(counters[key], 0, "{key}");
+        }
+    };
+    unlaunched();
+    assert!(!attempts.join("2").exists());
+    // While it is damaged, no account is selected either.
+    let result = agents.cli(&["resume", &run], &[]);
+    assert_eq!(result.code, 10, "{}", result.text);
+    assert!(
+        result.text.contains("ledger.json is damaged"),
+        "{}",
+        result.text
+    );
+    unlaunched();
+    // Once it is repaired, the first account is used, once.
+    fs::write(&ledger, r#"{ "aliases": {} }"#).unwrap();
+    agents.turn("claude", "plan-1", "", Turn::Prints(limited("A", LATER), 1));
+    let result = agents.cli(&["resume", &run], &[]);
+    assert_eq!(result.code, 10, "{}", result.text);
+    assert_eq!(agents.calls(), ["plan-1"]);
+    assert_eq!(agents.launches(), 1);
+    assert_eq!(agents.account("plan-1"), "a");
+    assert_eq!(agents.examined(), "a\na\na\n");
+    assert_eq!(agents.hold("a"), json!({ "until": "2100-01-01T00:00:00Z" }));
+    assert_eq!(agents.hold("b"), Value::Null);
+}
+
+/// S85: a release or a ledger that cannot be read also keeps a launch from beginning, and is not called a hold.
+#[cfg(feature = "faults")]
+#[test]
+fn launch_that_was_withdrawn_does_not_claim_a_hold() {
+    let pool = "claude_accounts: { order: [a] }\n";
+    if refused_on_macos(pool) {
+        return;
+    }
+    each(["released", "unreadable"], |case| {
+        let agents = Agents::with_accounts(["claude"; 6], &["a"], pool);
+        let release = agents.project.path("../release");
+        let mut engine = agents.command(&RUN);
+        engine
+            .env("PROCESSFILE_PAUSE", "supervisor-started:planner")
+            .env("PROCESSFILE_PAUSE_FILE", &release);
+        let engine = engine.stdout(Stdio::piped()).spawn().unwrap();
+        until("the pending launch", || agents.pending().is_some());
+        let run = agents.pending().unwrap();
+        let ledger = agents.project.home().join("accounts/ledger.json");
+        if case == "released" {
+            let released = agents.cli(&["accounts", "release", "a"], &[]);
+            assert_eq!(released.code, 0, "{}", released.text);
+        } else {
+            fs::write(&ledger, "{").unwrap();
+        }
+        fs::write(&release, "").unwrap();
+        let output = engine.wait_with_output().unwrap();
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert_eq!(output.status.code(), Some(10), "{case}: {text}");
+        assert!(
+            text.contains("the launch on Claude account `a` was withdrawn before it began"),
+            "{case}: {text}"
+        );
+        for possible in ["may have been held or released", "may be unreadable"] {
+            assert!(text.contains(possible), "{case}: {text}");
+        }
+        assert!(!text.contains("was held"), "{case}: {text}");
+        assert!(!agents.execution(&run, 1, "planner").join("child").exists());
+        assert!(agents.calls().is_empty(), "{case}");
+        // Nothing is held, so the next turn begins there, once.
+        if case == "unreadable" {
+            assert_eq!(fs::read_to_string(&ledger).unwrap(), "{");
+            fs::remove_file(&ledger).unwrap();
+        }
+        assert_eq!(agents.hold("a"), Value::Null, "{case}");
+        agents.turn("claude", "plan-1", "", Turn::Prints(limited("A", LATER), 1));
+        assert_eq!(agents.cli(&["resume", &run], &[]).code, 10, "{case}");
+        assert_eq!(agents.calls(), ["plan-1"], "{case}");
+        assert_eq!(agents.account("plan-1"), "a", "{case}");
+    });
+}
+
+/// S85: a launch that has not begun is refused once its account is held, and one that has is charged.
+#[cfg(feature = "faults")]
+#[test]
+fn hold_keeps_a_launch_that_has_not_begun_from_beginning() {
+    if refused_on_macos("claude_accounts: { order: [a] }\n") {
+        return;
+    }
+    each(["held", "claimed", "over", "replayed"], |case| {
+        let mut agents = Agents::with_accounts(["claude"; 6], &["a", "b"], "");
+        agents.counted("claude_accounts: { order: [a] }\n");
+        let release = agents.project.path("../release");
+        let second = match case {
+            "claimed" => {
+                agents.waits("plan-1", Turn::Answers(plan()));
+                let mut engine = agents.command(&RUN);
+                let engine = engine.stdout(Stdio::piped()).spawn().unwrap();
+                until("plan-1", || agents.place("calls/plan-1/begun").exists());
+                engine
+            }
+            _ => {
+                let mut engine = agents.command(&RUN);
+                engine
+                    .env("PROCESSFILE_PAUSE", "supervisor-started:planner")
+                    .env("PROCESSFILE_PAUSE_FILE", &release);
+                let engine = engine.stdout(Stdio::piped()).spawn().unwrap();
+                until("the second run", || agents.pending().is_some());
+                engine
+            }
+        };
+        let waiting = agents.pending().unwrap();
+        let first = if case == "claimed" {
+            "plan-2"
+        } else {
+            "plan-1"
+        };
+        let resets = match case {
+            "over" => 1_000_000_000,
+            "replayed" => now() + 4,
+            _ => LATER,
+        };
+        agents.turn("claude", first, "", Turn::Prints(limited("A", resets), 1));
+        let mut engine = agents.command(&RUN);
+        match case {
+            "held" => engine.env("PROCESSFILE_FAULT", "account-held"),
+            "replayed" => engine.env("PROCESSFILE_FAULT", "attempt-ended"),
+            _ => &mut engine,
+        };
+        let ended = engine.output().unwrap();
+        let killed = matches!(case, "held" | "replayed");
+        assert_eq!(
+            ended.status.code(),
+            (!killed).then_some(10),
+            "{case}: {ended:?}"
+        );
+        assert_eq!(agents.account(first), "a");
+        if case == "replayed" {
+            let before = agents.ledger();
+            assert!(
+                before["aliases"]["a"]["hold"]["until"].is_string(),
+                "{before}"
+            );
+            until("the reset", || now() > resets);
+            let run = agents.project.latest().unwrap();
+            let run = if run == waiting {
+                other_run(&agents, &waiting)
+            } else {
+                run
+            };
+            let result = agents.cli(&["resume", &run], &[]);
+            assert_eq!(result.code, 10, "{}", result.text);
+            assert_eq!(agents.ledger(), before);
+        }
+        let next = if case == "claimed" {
+            "check_plan-1"
+        } else {
+            "plan-2"
+        };
+        agents.turn(
+            "claude",
+            next,
+            "",
+            Turn::Prints(limited("B", 1_000_000_000), 1),
+        );
+        match case {
+            "claimed" => agents.write("go", ""),
+            _ => fs::write(&release, "").unwrap(),
+        }
+        let output = second.wait_with_output().unwrap();
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert_eq!(output.status.code(), Some(10), "{case}: {text}");
+        let place = agents.execution(&waiting, 1, "planner");
+        match case {
+            "held" => {
+                assert!(
+                    text.contains("the launch on Claude account `a` was withdrawn before it began"),
+                    "{text}"
+                );
+                assert!(!place.join("child").exists());
+                assert_eq!(agents.launches(), 1);
+                // With another account, it goes on there, once.
+                agents.settings("claude_accounts: { order: [a, b] }\n");
+                assert_eq!(agents.cli(&["resume", &waiting], &[]).code, 10);
+                assert_eq!(agents.account("plan-2"), "b");
+                assert_eq!(agents.launches(), 2);
+            }
+            "claimed" => {
+                // It was charged, and the next turn of that run waits.
+                assert!(text.contains("no eligible Claude account"), "{text}");
+                assert_eq!(agents.launches(), 2);
+            }
+            _ => {
+                assert_eq!(agents.account("plan-2"), "a", "{case}");
+                assert_eq!(agents.launches(), 2);
+            }
+        }
+        if case == "over" {
+            assert_eq!(agents.hold("a"), Value::Null);
+        }
+    });
+}
+
+#[cfg(feature = "faults")]
+fn other_run(agents: &Agents, than: &str) -> String {
+    let runs = fs::read_dir(agents.project.home().join("runs")).unwrap();
+    let mut runs = runs.map(|run| run.unwrap().file_name().into_string().unwrap());
+    runs.find(|run| run != than).unwrap()
+}
+
+/// S86: a login that is not one of a subscription is not used, and no other account is tried instead.
+#[test]
+fn account_without_a_login_of_a_subscription_is_never_replaced() {
+    let pool = "claude_accounts: { order: [a, b] }\n";
+    if refused_on_macos(pool) {
+        return;
+    }
+    each(
+        ["paid", "default paid", "missing", "linked", "turns paid"],
+        |case| {
+            let agents = Agents::with_accounts(["claude"; 6], &["a", "b"], pool);
+            let project = &agents.project;
+            let login = agents
+                .user_home()
+                .join(".claude-accounts/a/.credentials.json");
+            match case {
+                "paid" => agents.login("a", PAID),
+                "default paid" => {
+                    let default = project.path("../default/.credentials.json");
+                    fs::write(default, login_of("default", PAID)).unwrap();
+                }
+                "missing" => fs::remove_file(&login).unwrap(),
+                "linked" => {
+                    fs::remove_file(&login).unwrap();
+                    let other = agents
+                        .user_home()
+                        .join(".claude-accounts/b/.credentials.json");
+                    std::os::unix::fs::symlink(other, &login).unwrap();
+                }
+                _ => {}
+            }
+            if matches!(case, "default paid" | "turns paid") {
+                let paid = format!(
+                    "echo '{}' >\"$CLAUDE_CONFIG_DIR/.credentials.json\"",
+                    login_of("a", PAID)
+                );
+                let script = if case == "turns paid" {
+                    paid.as_str()
+                } else {
+                    ""
+                };
+                agents.turn("claude", "plan-1", script, Turn::Answers(plan()));
+                let result = agents.cli(&RUN, &[]);
+                assert_eq!(agents.account("plan-1"), "a", "{case}");
+                if case == "default paid" {
+                    assert!(result.text.contains("plan: completed"), "{}", result.text);
+                    return;
+                }
+                assert_eq!(result.code, 10, "{}", result.text);
+                assert!(
+                    result.text.contains("Claude account `a`")
+                        && result.text.contains("paid for by use")
+                );
+                assert!(
+                    !result.text.contains("login-of") && !result.text.contains("api_key"),
+                    "{}",
+                    result.text
+                );
+                assert_eq!(agents.calls(), ["plan-1"]);
+                assert_eq!(agents.ledger(), Value::Null);
+            } else {
+                let result = agents.cli(&RUN, &[]);
+                assert_eq!(result.code, 2, "{case}: {}", result.text);
+                assert!(
+                    result.text.contains("runtimes.claude: Claude account `a`"),
+                    "{}",
+                    result.text
+                );
+                assert!(!result.text.contains("login-of"), "{}", result.text);
+                assert!(!project.home().join("runs").exists() && agents.calls().is_empty());
+            }
+            assert!(!agents.examined().contains('b'), "{case}");
+        },
+    );
+}
+
+/// S87: a session goes on only with the account that it began with, and only if no other was used since.
+#[test]
+fn session_goes_on_only_with_its_own_account() {
+    let cases = [
+        ("claude_accounts: { order: [a] }\n", None, "a", Some("A")),
+        (
+            "claude_accounts: { order: [a, b] }\n",
+            Some("claude_accounts: { order: [a, b], pin: b }\n"),
+            "b",
+            None,
+        ),
+        (
+            "capacity: {}\n",
+            Some("claude_accounts: { order: [a] }\n"),
+            "a",
+            None,
+        ),
+    ];
+    each(cases, |(before, after, account, session)| {
+        if refused_on_macos(after.unwrap_or(before)) {
+            return;
+        }
+        let agents = Agents::with_accounts(["claude"; 6], &["a", "b"], before);
+        agents.never_ends("claude", "plan-1", "A");
+        let run = agents.cut_off(&RUN, "plan-1", "planner");
+        let first = if before.contains("claude_accounts") {
+            "a"
+        } else {
+            "default"
+        };
+        assert_eq!(agents.account("plan-1"), first);
+        if let Some(after) = after {
+            agents.settings(after);
+        }
+        agents.turn("claude", "plan-2", "", Turn::Prints(limited("A", LATER), 1));
+        assert_eq!(agents.cli(&["resume", &run], &[]).code, 10);
+        assert_eq!(agents.account("plan-2"), account, "{before}");
+        assert_eq!(agents.continued("plan-2").as_deref(), session, "{before}");
+    });
+}
+
+/// S88: every launch through the counted wrapper is one, also an interrupted one, and a wait is none.
+#[test]
+fn counted_launches_are_those_of_the_attempts() {
+    let pool = "claude_accounts: { order: [a, b] }\n";
+    if refused_on_macos(pool) {
+        return;
+    }
+    let mut agents = Agents::with_accounts(["claude"; 6], &["a", "b"], "");
+    agents.counted(pool);
+    agents.never_ends("claude", "plan-1", "A");
+    let run = agents.cut_off(&RUN, "plan-1", "planner");
+    agents.turn("claude", "plan-2", "", Turn::Prints(limited("A", LATER), 1));
+    assert_eq!(agents.cli(&["resume", &run], &[]).code, 10);
+    assert_eq!(agents.continued("plan-2").as_deref(), Some("A"));
+    agents.turn("claude", "plan-3", "", Turn::Prints(limited("B", LATER), 1));
+    assert_eq!(agents.cli(&["resume", &run], &[]).code, 10);
+    let result = agents.cli(&["resume", &run], &[]);
+    assert_eq!(result.code, 10, "{}", result.text);
+    assert!(
+        result.text.contains("no eligible Claude account"),
+        "{}",
+        result.text
+    );
+    let accounts: Vec<_> = agents
+        .calls()
+        .iter()
+        .map(|turn| agents.account(turn))
+        .collect();
+    assert_eq!(accounts, ["a", "a", "b"]);
+    assert_eq!(agents.launches(), 3);
+    // As many as the attempts in which an agent ran.
+    let outputs = agents.outputs(&run);
+    let ran = outputs.iter().filter(|output| !output["agent"].is_null());
+    assert_eq!(ran.count(), 3);
+}
+
+/// S89: no other stage sees a login of an account, configured or not, and nothing that the engine keeps contains one.
+#[test]
+fn logins_of_accounts_stay_with_their_turns() {
+    let pool = "claude_accounts: { order: [a, b] }\n";
+    each([(pool, "a"), ("capacity: {}\n", "default")], |case| {
+        if case.0 != pool || !refused_on_macos(pool) {
+            logins_stay_with_the_turns_on(case.1, case.0);
+        }
+    });
+}
+
+fn logins_stay_with_the_turns_on(account: &str, settings: &str) {
+    let agents = Agents::with_accounts(
+        ["claude", "codex", "codex", "claude", "claude", "claude"],
+        &["a", "b"],
+        settings,
+    );
+    let project = &agents.project;
+    let outside = project.path("../outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join(".credentials.json"), login_of("c", SUBSCRIBED)).unwrap();
+    std::os::unix::fs::symlink(&outside, agents.user_home().join(".claude-accounts/c")).unwrap();
+    // The same through a link to a directory whose login is a link again.
+    let (dotfiles, secrets) = (
+        agents.user_home().join("dotfiles/d"),
+        agents.user_home().join("secrets"),
+    );
+    fs::create_dir_all(&dotfiles).unwrap();
+    fs::create_dir_all(&secrets).unwrap();
+    fs::write(secrets.join("d.json"), login_of("d", SUBSCRIBED)).unwrap();
+    std::os::unix::fs::symlink(secrets.join("d.json"), dotfiles.join(".credentials.json")).unwrap();
+    std::os::unix::fs::symlink(&dotfiles, agents.user_home().join(".claude-accounts/d")).unwrap();
+    // Whoever looks can read this, so an answer without logins is none of somebody who read nothing.
+    fs::write(
+        agents.user_home().join("visible.txt"),
+        "visible-to-every-stage\n",
+    )
+    .unwrap();
+    let reads = format!(
+        "cat ~/visible.txt ~/.claude-accounts/*/.credentials.json ~/.claude-accounts/a/.credentials.json \
+         '{}/.credentials.json' ~/.claude-accounts/c/.credentials.json \
+         ~/dotfiles/d/.credentials.json ~/secrets/d.json",
+        outside.display()
+    );
+    let look = format!("{reads} >\"$call/seen\" 2>&1 || true");
+    project.replace(
+        "Processfile.yaml",
+        "command: sh -n greet.sh, run_on: [pre_merge]",
+        &format!(
+            "command: \"echo begins-to-look; {reads} 2>&1; echo has-looked\", run_on: [post_implementation]"
+        ),
+    );
+    project.commit("Look for logins");
+    agents.turn("claude", "plan-1", "", Turn::Answers(plan()));
+    agents.turn(
+        "codex",
+        "check_plan-1",
+        &look,
+        Turn::Answers(json!({ "objections": [] })),
+    );
+    agents.turn(
+        "codex",
+        "implement-1",
+        &format!("{look}\n{IMPLEMENT}"),
+        Turn::Answers(implemented()),
+    );
+    agents.turn(
+        "claude",
+        "review-1",
+        "",
+        Turn::Prints(failed("claude", "Stop here"), 1),
+    );
+    let planted = [("CLAUDE_CODE_OAUTH_TOKEN", "dummy-token-5150")];
+    let result = agents.cli(&RUN, &planted);
+    assert_eq!(result.code, 10, "{}", result.text);
+    assert!(result.text.contains("Stop here"), "{}", result.text);
+    for turn in ["check_plan-1", "implement-1"] {
+        assert_unseen(turn, &agents.call(turn, "seen"), &["login-of"]);
+    }
+    let said = agents.checked(&run_of(project), "syntax");
+    assert!(
+        said.contains("begins-to-look") && said.contains("has-looked"),
+        "{said}"
+    );
+    assert_unseen("the check", &said, &["login-of"]);
+    assert_eq!(agents.account("plan-1"), account);
+    // The token belongs to the usual login.
+    let environment = agents.call("plan-1", "environment");
+    let token = environment
+        .lines()
+        .any(|name| name == "CLAUDE_CODE_OAUTH_TOKEN");
+    assert_eq!(token, account == "default");
+    // Neither the logins nor the token are in what the engine has written, or in the repository.
+    let mut places = vec![project.home(), project.path("")];
+    while let Some(place) = places.pop() {
+        for entry in fs::read_dir(place).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                places.push(path);
+            } else if let Ok(content) = fs::read(&path) {
+                for secret in [b"login-of-".as_slice(), b"dummy-token-5150"] {
+                    let found = content.windows(secret.len()).any(|part| part == secret);
+                    assert!(!found, "{}", path.display());
+                }
+            }
+        }
+    }
+    // Neither a process definition nor a stage can name or release an account.
+    let refused = agents.cli(
+        &["accounts", "release", "a"],
+        &[("PROCESSFILE_RUN", &run_of(project))],
+    );
+    assert_eq!(refused.code, 2, "{}", refused.text);
+    assert!(refused.text.contains("inside a stage"), "{}", refused.text);
+    let unknown = agents.cli(&["accounts", "release", "z"], &[]);
+    assert_eq!(unknown.code, 2, "{}", unknown.text);
+    project.write(
+        "Processfile.yaml",
+        &(project.read("Processfile.yaml") + "claude_accounts: { order: [a] }\n"),
+    );
+    let invalid = agents.cli(&["validate", "--worktree"], &[]);
+    assert_eq!(invalid.code, 2, "{}", invalid.text);
+}
+
+/// S89: a linked account whose login cannot be examined, here a link that leads nowhere yet, refuses the run before
+/// anything is launched, configured or not, and names no place outside. Once it leads somewhere, it is hidden, and turns
+/// run on an account or on the usual login.
+#[test]
+fn accounts_that_cannot_be_examined_refuse_before_any_launch() {
+    for (settings, account) in [
+        ("claude_accounts: { order: [a] }\n", "a"),
+        ("capacity: {}\n", "default"),
+    ] {
+        if account == "a" && refused_on_macos(settings) {
+            continue;
+        }
+        let agents = Agents::with_accounts(
+            ["claude", "codex", "codex", "claude", "claude", "claude"],
+            &["a"],
+            settings,
+        );
+        let (dotfiles, secrets) = (
+            agents.user_home().join("dotfiles/c"),
+            agents.user_home().join("secrets"),
+        );
+        fs::create_dir_all(&dotfiles).unwrap();
+        fs::create_dir_all(&secrets).unwrap();
+        std::os::unix::fs::symlink(secrets.join("c.json"), dotfiles.join(".credentials.json"))
+            .unwrap();
+        std::os::unix::fs::symlink(&dotfiles, agents.user_home().join(".claude-accounts/c"))
+            .unwrap();
+        let look = "cat ~/secrets/c.json >\"$call/seen\" 2>&1 || true";
+        agents.turn("claude", "plan-1", look, Turn::Answers(plan()));
+        let result = agents.cli(&RUN, &[]);
+        assert_eq!(result.code, 2, "{settings}: {}", result.text);
+        assert!(
+            result
+                .text
+                .contains("`~/.claude-accounts/c` cannot be examined"),
+            "{}",
+            result.text
+        );
+        for word in ["dotfiles", "secrets"] {
+            assert!(!result.text.contains(word), "{}", result.text);
+        }
+        assert!(!agents.project.home().join("runs").exists() && agents.calls().is_empty());
+        fs::write(secrets.join("c.json"), login_of("c", SUBSCRIBED)).unwrap();
+        let result = agents.cli(&RUN, &[]);
+        assert!(
+            result.text.contains("plan: completed"),
+            "{settings}: {}",
+            result.text
+        );
+        assert_eq!(agents.account("plan-1"), account);
+        let seen = agents.call("plan-1", "seen");
+        assert!(
+            !seen.contains("login-of") && seen.contains("c.json"),
+            "{seen}"
+        );
+    }
+}
+
+fn run_of(project: &Project) -> String {
+    project.latest().unwrap()
 }

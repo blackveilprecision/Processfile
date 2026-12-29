@@ -147,6 +147,37 @@ An implementer that is started again finds its files as they were, in the same s
 
 With `focused_rechecks: true` in `settings.yaml`, which is off by default, new runs get focused rechecks: after a correction, review focuses on changed behavior, dependencies and open findings, and a repetition without new grounds is held for your decision (`ReviewerDisagrees`, never delegable) instead of starting a round. `processfile report <run>` shows follow-ups and held repetitions. Remove the key to disable it for later runs. [How it works](docs/review-value.md).
 
+### Several Claude accounts (Linux)
+
+Claude Code turns can use one of several logins of yours, in an order that you give, or always the same one. Only `settings.yaml` in the directory of the runs can say so. No repository, process definition or stage can.
+
+**Before you list an account**, make sure yourself that its turns are charged to its subscription allowance, and that overage, usage credits and any paid API or billing fallback are disabled for it. Do not list an account for which you cannot confirm this. The login check cannot establish any of it: it only refuses logins that are paid for by use. Processfile notices overage only after a turn, which may then already have been charged.
+
+Log in to each account in a directory of its own below `~/.claude-accounts`, and name the directories:
+
+```sh
+CLAUDE_CONFIG_DIR=~/.claude-accounts/main claude auth login
+CLAUDE_CONFIG_DIR=~/.claude-accounts/spare claude auth login
+```
+
+```yaml
+claude_accounts:
+  order: [main, spare]   # each is the login in ~/.claude-accounts/<name>
+  pin: main              # optional: only this one, and never another
+```
+
+Neither a directory there nor its `.credentials.json` may be a link, and an account with one is refused. Do not copy one login into two directories: that cannot be noticed. The variable `CLAUDE_CODE_OAUTH_TOKEN` is not passed to a turn on an account. macOS is refused, because Claude Code may take its login from the keychain there.
+
+- Each turn uses the first account in `order` that is not held, or only the pinned one. If none can be used, the run waits, and nothing is launched.
+- An account that reaches its usage limit is held on this machine until its reset time, also after a restart. The run pauses as usual, and `resume` continues on the next account. If the reset time cannot be read, the account is held until you release it with `processfile accounts release <name>`. No run continues by itself after that either.
+- A launch that has not begun yet is refused when its account is held or released meanwhile, or when the ledger cannot be read. The run pauses without using a retry. The reason lists what may have happened, because which of these it was is not recorded.
+- If the login check refuses an account, the run is not started, or pauses, and names the account. No other account is tried and nothing is held. That it passes says nothing about how a turn is charged.
+- A session continues only if every agent launch for this work since then used the same account. After a launch on another account, or after a change between one account and none, a new session begins.
+
+To retire an account, remove it from `order`, or remove `claude_accounts` to use only your usual login again. Everything below `~/.claude-accounts` stays hidden from the stages as long as it is there, with one exception: a Claude Code turn sees the one login directory that it uses. That is the account selected for it or, without `claude_accounts`, the usual login if `CLAUDE_CONFIG_DIR` names one there, as described below. The other directories there stay hidden from that turn, and all of them from every other stage. What a link there leads to is hidden as well, also through a linked directory to a linked login. If that cannot be hidden from a stage or examined, for example a link that leads nowhere, nothing starts, configured or not, and the error names only the entry. To retire a login completely, log out there or delete its directory, but never move it elsewhere. If `accounts/ledger.json` in the directory of the runs is damaged, for example with a time that is none, only turns on accounts stop, with an error that names the file.
+
+Without `claude_accounts`, also after you removed it, `CLAUDE_CONFIG_DIR` may name an existing directory directly in `~/.claude-accounts` as your usual login. Only Claude Code turns see that directory, and nothing else there. No hold is recorded or respected for it. It has to be the full path without `..`. A link elsewhere may lead to it, but neither the directory nor its `.credentials.json` may be a link. If it cannot be shown alone, no turn starts, and the error names only the variable and the reason. Only the variable counts: if `~/.claude` is a link to such a directory, set the variable. On macOS this is about files, not about logins in the keychain.
+
 ### Let somebody else approve
 
 You can let somebody else, such as an agent that reviews the result, approve merges in your place. Say so in `settings.yaml` in the directory of the runs, which no repository and no stage can change:
@@ -257,6 +288,7 @@ Older programs refuse settings containing `authorizations` and cannot start stag
 | `processfile defect add <run> --message <text>` | Record a defect that was found after the merge, with `--severity` low, medium, high or critical if it is known |
 | `processfile defect update <run> <number>` | Correct a defect with `--message <text>`, `--severity <level>` or both |
 | `processfile defect list [run]` | List defects of one run or all runs, optionally with `--json` |
+| `processfile accounts release <name>` | Let turns use a [Claude account](#several-claude-accounts-linux) again that is held after a usage limit. No run continues by itself |
 
 `report` marks unfinished durations as incomplete and unreported usage as unknown. Costs are runtime estimates, not charges. It shows whether each completed plan check accepted or rejected the plan and how many objections a rejecting check raised. `report` and the text of `inspect` label each provisional decision about a plan as applying to the latest plan or a superseded one. The latest plan need not have been accepted.
 

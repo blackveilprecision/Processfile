@@ -230,6 +230,29 @@ One candidate throughout. The first failure caused 13 rework launches before the
 
 **Gaps.** The wait comes after wasted work. Exit 126 or 127, signal or timeout already yields no result and `resume` repeats unresolved required checks. Other nonzero exits count as product failures. No prerequisite declaration or probe exists. Even preflight could miss undeclared needs or breakage after a successful probe. Capacity preflight, recovery metrics, restart under the new rule, nested base selection, macOS and distributed behavior remain unverified.
 
+## Claude account selection (part of #70)
+
+**Scope.** One local slice of [usage parity](#parity-evidence) on one machine, on Linux only. A trusted operator may name, in machine settings only, an ordered list of Claude Code logins below `~/.claude-accounts`, or pin one ([§5](../architecture.md#5-runtimes-and-supervision)). Repositories, process definitions and stages cannot. Without the setting nothing changes. Retiring an account or removing the setting is the rollback, and the logins stay hidden from every stage while they are there. One exception keeps the default compatible: without the setting, a Claude Code turn sees the one login directory there that `CLAUDE_CONFIG_DIR` names, if it can be shown alone. Otherwise the turn is refused before launch, naming only the variable and the reason. The [README](../../README.md#several-claude-accounts-linux) describes operation.
+
+**Precondition.** For each listed account the operator has verified that its turns are charged to its subscription allowance, with overage, usage credits and any paid API or billing fallback disabled. The login check does not establish this. Independent verification that a real subscription works this way remains external.
+
+**Behavior.** A turn uses the first account that is not held, or only the pinned one. With none, the run waits for capacity without a launch or charge. A usage limit pauses the run as in S39 and holds that account locally across restarts, until its reset or `processfile accounts release`. A reset that cannot be read is unknown and lasts until release. A pending launch is refused before it begins if its account was held or released since, or the ledger cannot be read. The reason claims none of these in particular. A refused login blocks without a hold or another account. There are no reservations, so concurrent runs may share an account. A session continues only on the account of every agent launch since. Continuing on another account takes a `resume`.
+
+**Not in this slice.** Automatic usage resumption ([owner approval](#guarantees-and-approvals)), distributed recovery, scheduling across hosts and sleep stay in 2.5. macOS is refused.
+
+| ID | Setup | Required observation |
+|---|---|---|
+| S80 | No `claude_accounts`, with a damaged ledger and lock left behind. `CLAUDE_CONFIG_DIR` names a login below `~/.claude-accounts`, never configured or after rollback, or one that cannot be shown alone | Unchanged invocations and outcomes. The ledger is never opened or created. Only Claude Code turns see that login, and no other one there. Refused before launch, naming only the variable and the reason |
+| S81 | Ordered pool, first account reaches its limit, then its hold ends. A reset that is no time | S39 pause with reset time and no retry. `resume` takes the next account in a new session, then the first again. An unreadable reset holds until release |
+| S82 | Strict pin on a held account | Wait naming the pin. No launch, no examination, no fallback |
+| S83 | Every account held, then one released. A limit of a launch selected before a release | Wait with zero launches and unchanged counters. One launch after release. The stale limit records no hold |
+| S84 | Restart and crash before, at and after the binding, and during a launched turn, then rollback | An attempt is collected on its binding without a second launch, and its limit holds that account. A session never continues across accounts. After rollback the usual login is used |
+| S85 | Concurrent runs: a hold before and after a pending launch's claim, a release or an unreadable ledger before it, a reset in the past, a replayed observation after the reset | Refused before the claim with no charge and without claiming a hold, charged after it. A past or replayed reset records nothing |
+| S86 | Selected account paid, missing or linked, or turns paid during a run | Startup refused, or the run blocks, naming the account. No hold, no other account, no status text |
+| S87 | Interrupted turn, then the same account, another account, a pin change, or a change from no account | The session continues only on the same account |
+| S88 | `experiments/allowance.sh` with accounts | Its count equals the launched attempts, interrupted ones included. A wait or a refused claim adds nothing. Each call shows its account |
+| S89 | Checks and Codex roles read account logins and link targets, also of a linked login in a linked directory. A link that cannot be examined. A planted token. Accounts named in the repository or released from a stage | Nothing is readable, also after retirement. Nothing starts, naming only the entry. No login or token in state, logs or output. Both are refused |
+
 ## Parity evidence
 
 Apply every [parity requirement](../work-distributor-assessment.md#parity-requirements) in full on both platforms. All proposed demonstrations remain open. The 2.2 observations establish no parity. Run the macOS suite outside a Processfile check.
@@ -242,7 +265,7 @@ Apply every [parity requirement](../work-distributor-assessment.md#parity-requir
 | 2 Memory pressure | 2.5 | S18, memory-heavy builds and memory kills | S18, memory-heavy builds |
 | 3 Recovery | 2.2, 2.5 | S4–S7, worker restart, kernel ends bubblewrap processes | S4–S7, restart, sleep, detached survivors under sandbox-exec |
 | 4 Follow-ups | 2.5 | Resume session and worktree, cancel (S16b) | Same, report uncertain survivors |
-| 5 Usage | 2.5 | Hold one account, auto-resume on release | Repeat across sleep |
+| 5 Usage | 2.5 | Hold one account, auto-resume on release; local selection slice: S80–S89 | Repeat across sleep |
 | 6 Retention | 2.5 | Recover commits and dirty work after every cleanup path | Repeat including interrupted cleanup |
 | 7 Standalone | 2.6 | Agent and shell progress, history and cost | Repeat without workflow |
 | 8 Completion | 2.2, 2.6 | Replay durable record until acknowledged | Repeat through restart |

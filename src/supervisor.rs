@@ -12,6 +12,7 @@
 //!   is inside, where the file cannot be opened, and has it as its input.
 //! - `exit.json` is written last, when nothing of the command is left.
 
+use crate::accounts;
 use crate::artifact::{Ending, Execution, Log};
 use crate::boundary::{self, Boundary};
 use crate::fault;
@@ -188,6 +189,17 @@ pub fn progress(directory: &Path) -> Progress {
     }
 }
 
+/// Whether the place of a launch was created, by a gate that decides at that moment (§5).
+#[derive(Debug)]
+pub enum Gated {
+    /// Nothing was created, and nothing is launched.
+    Refused,
+    /// It was, and the request is written before this lock is given up.
+    Created(File),
+    /// An earlier process created it.
+    Exists,
+}
+
 /// Runs the command to its end, or waits for the end of what an earlier engine launched for it. A command is only ever
 /// launched once: by whoever creates its directory.
 ///
@@ -202,29 +214,69 @@ pub fn run(
     recovered: &mut Vec<String>,
 ) -> Result<Outcome, Failure> {
     match fs::create_dir(directory) {
-        Ok(()) => {
-            fault::point("execution-created");
-            write_whole(&directory.join("request.json"), request)?;
-            let mut supervisor = Command::new(std::env::current_exe()?)
-                .arg(COMMAND)
-                .arg(directory)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(File::create(directory.join("supervisor.log"))?)
-                // Interrupting the engine from the terminal does not reach it.
-                .process_group(0)
-                .spawn()?;
-            fault::point("execution-launched");
-            wait(directory, standing, || Ok(supervisor.try_wait()?.is_some()))?;
-        }
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-            recovered.push(format!(
-                "collected `{}`, which an earlier process had launched",
-                request.name
-            ));
-        }
+        Ok(()) => begin(directory, request, standing, None)?,
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => collected(request, recovered),
         Err(e) => return Err(e.into()),
     }
+    collect(directory, request, standing, ignored, recovered)
+}
+
+/// The same, but the gate creates the directory, or refuses to.
+pub fn run_gated(
+    directory: &Path,
+    request: &Request,
+    standing: &dyn Fn() -> Result<Standing, Failure>,
+    ignored: Option<u32>,
+    recovered: &mut Vec<String>,
+    gate: &dyn Fn(&Path) -> Result<Gated, Failure>,
+) -> Result<Outcome, Failure> {
+    match gate(directory)? {
+        Gated::Refused => return Ok(Outcome::Forestalled),
+        Gated::Created(lock) => begin(directory, request, standing, Some(lock))?,
+        Gated::Exists => collected(request, recovered),
+    }
+    collect(directory, request, standing, ignored, recovered)
+}
+
+fn collected(request: &Request, recovered: &mut Vec<String>) {
+    recovered.push(format!(
+        "collected `{}`, which an earlier process had launched",
+        request.name
+    ));
+}
+
+/// Launches the supervisor in the new directory, and waits for it. A lock that the creator holds is given up once the request
+/// is written.
+fn begin(
+    directory: &Path,
+    request: &Request,
+    standing: &dyn Fn() -> Result<Standing, Failure>,
+    lock: Option<File>,
+) -> Result<(), Failure> {
+    fault::point("execution-created");
+    write_whole(&directory.join("request.json"), request)?;
+    drop(lock);
+    let mut supervisor = Command::new(std::env::current_exe()?)
+        .arg(COMMAND)
+        .arg(directory)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(File::create(directory.join("supervisor.log"))?)
+        // Interrupting the engine from the terminal does not reach it.
+        .process_group(0)
+        .spawn()?;
+    fault::point("execution-launched");
+    wait(directory, standing, || Ok(supervisor.try_wait()?.is_some()))
+}
+
+/// Waits until nothing of the command runs any more, and says what came of it.
+fn collect(
+    directory: &Path,
+    request: &Request,
+    standing: &dyn Fn() -> Result<Standing, Failure>,
+    ignored: Option<u32>,
+    recovered: &mut Vec<String>,
+) -> Result<Outcome, Failure> {
     let exit = settle(directory, standing, ignored, recovered)?;
     fault::point("execution-ended");
     let log = |name: &str, captured: Captured| -> Result<Log, Failure> {
@@ -341,11 +393,24 @@ pub fn supervise(directory: &Path) -> Result<(), Failure> {
     let lock = File::create(directory.join("lock"))?;
     lock.lock()?;
     fault::point("supervisor-locked");
-    if directory.join("forestalled").try_exists()? {
+    let withdrawn = directory.join("forestalled");
+    if withdrawn.try_exists()? {
         return Err("reservation withdrawn".into());
     }
+    // A launch bound to an account begins only if that is not held now. Whatever cannot be read keeps it from beginning.
+    let ledger = match directory.join(accounts::BINDING).try_exists()? {
+        false => None,
+        true => match admitted(directory) {
+            Ok(Some(ledger)) => Some(ledger),
+            Ok(None) | Err(_) => {
+                write_whole(&withdrawn, &true)?;
+                return Err("reservation withdrawn".into());
+            }
+        },
+    };
     // Fails if another supervisor was here before, whatever became of it.
     let claim = File::create_new(directory.join("child"))?;
+    drop(ledger);
     fault::point("supervisor-claimed");
     let request: Request = serde_json::from_slice(&fs::read(directory.join("request.json"))?)?;
     let exit = match launch(directory, &request, claim) {
@@ -354,6 +419,13 @@ pub fn supervise(directory: &Path) -> Result<(), Failure> {
     };
     fault::point("supervisor-ended");
     write_whole(&directory.join("exit.json"), &exit)
+}
+
+/// The lock of the ledger, if the account of the launch may be used now.
+fn admitted(directory: &Path) -> Result<Option<File>, Failure> {
+    let binding = accounts::binding(directory)?.ok_or("the binding is gone")?;
+    let ledger = accounts::locked(&binding.state)?;
+    Ok(accounts::claimable(&binding, accounts::now())?.then_some(ledger))
 }
 
 type Logs = [(Arc<Mutex<Capture>>, mpsc::Receiver<()>); 2];
@@ -1060,6 +1132,66 @@ mod tests {
         }
         assert!(!dir.join("child").exists());
         assert!(!dir.join("ran").exists());
+    }
+
+    #[test]
+    fn gate_that_refuses_creates_nothing_and_one_that_finds_the_place_collects() {
+        let temp = tempfile::tempdir().unwrap();
+        let place = temp.path().join("check");
+        let request = request(temp.path());
+        let run = |gated: fn() -> Gated, recovered: &mut Vec<String>| {
+            run_gated(&place, &request, &wanted, None, recovered, &|_| Ok(gated()))
+        };
+        let outcome = run(|| Gated::Refused, &mut Vec::new()).unwrap();
+        assert!(matches!(outcome, Outcome::Forestalled), "{outcome:?}");
+        assert!(!place.exists());
+        fs::create_dir(&place).unwrap();
+        write_whole(&place.join("request.json"), &request).unwrap();
+        let mut recovered = Vec::new();
+        let outcome = run(|| Gated::Exists, &mut recovered).unwrap();
+        assert!(matches!(outcome, Outcome::NeverBegan), "{outcome:?}");
+        assert!(recovered[0].starts_with("collected"), "{recovered:?}");
+        assert!(!temp.path().join("ran").exists());
+    }
+
+    #[test]
+    fn launch_on_a_held_account_does_not_begin() {
+        let state = tempfile::tempdir().unwrap();
+        let binding = accounts::Binding {
+            alias: "a".into(),
+            generation: 0,
+            continues: None,
+            state: state.path().into(),
+        };
+        for damage in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let place = temp.path().join("check");
+            fs::create_dir(&place).unwrap();
+            write_whole(&place.join(accounts::BINDING), &binding).unwrap();
+            let request = request(temp.path());
+            write_whole(&place.join("request.json"), &request).unwrap();
+            match damage {
+                false => accounts::hold(state.path(), &binding, None, 0).unwrap(),
+                true => fs::write(state.path().join("accounts/ledger.json"), "{").unwrap(),
+            }
+            assert!(supervise(&place).is_err());
+            assert!(place.join("forestalled").exists());
+            assert!(!place.join("child").exists());
+            let outcome = run(&place, &request, &wanted, None, &mut Vec::new()).unwrap();
+            assert!(matches!(outcome, Outcome::Forestalled), "{outcome:?}");
+            assert!(!temp.path().join("ran").exists());
+        }
+        // Without a binding, nobody looks at the ledger.
+        let temp = tempfile::tempdir().unwrap();
+        let place = temp.path().join("check");
+        let request = Request {
+            directory: temp.path().into(),
+            ..request(temp.path())
+        };
+        let outcome = run(&place, &request, &wanted, None, &mut Vec::new()).unwrap();
+        assert!(!matches!(outcome, Outcome::Forestalled), "{outcome:?}");
+        assert!(!place.join("forestalled").exists());
+        assert!(!temp.path().join("accounts").exists());
     }
 
     #[test]

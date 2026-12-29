@@ -93,6 +93,7 @@ impl Home {
             writable: vec![check.clone()],
             readable: Vec::new(),
             agent,
+            account: None,
         };
         Boundary::new(&stage, variables)
     }
@@ -109,6 +110,34 @@ impl Home {
         script: &str,
     ) -> String {
         let boundary = self.boundary(agent, variables).unwrap();
+        self.within(&boundary, variables, script)
+    }
+
+    /// The same for a turn of Claude Code on this account, or for another stage without one.
+    fn on_account(
+        &self,
+        agent: Option<RuntimeKind>,
+        account: Option<&str>,
+        variables: &Variables,
+    ) -> Result<Boundary, String> {
+        let check = self.path("state/runs/one/check");
+        let login = account.map(|name| {
+            let login = self.path(".claude-accounts").join(name);
+            login.canonicalize().unwrap()
+        });
+        let stage = Stage {
+            state: &self.path("state"),
+            checkouts: vec![self.path("dev/project")],
+            workspace: &check,
+            writable: vec![check.clone()],
+            readable: Vec::new(),
+            agent,
+            account: login.as_deref(),
+        };
+        Boundary::new(&stage, variables)
+    }
+
+    fn within(&self, boundary: &Boundary, variables: &Variables, script: &str) -> String {
         boundary.try_out().unwrap();
         let mut command = Command::new(&boundary.prefix[0]);
         command.args(&boundary.prefix[1..]).args(["sh", "-c"]);
@@ -217,6 +246,7 @@ fn checkouts_and_state_are_safe_wherever_they_are() {
         writable: vec![path("state/runs/one")],
         readable: Vec::new(),
         agent: None,
+        account: None,
     };
     let mut variables = home.variables();
     variables.insert("TMPDIR".into(), directory.path().to_str().unwrap().into());
@@ -264,6 +294,7 @@ fn checkouts_and_state_are_safe_wherever_they_are() {
             writable: Vec::new(),
             readable: Vec::new(),
             agent: None,
+            account: None,
         };
         let refused = Boundary::new(&stage, &home.variables()).unwrap_err();
         assert!(refused.contains("contains the home directory"), "{refused}");
@@ -729,4 +760,581 @@ fn processes_in_groups_of_their_own_end_with_the_command() {
         std::thread::sleep(Duration::from_secs(1));
         assert!(!project.path("../survived").exists(), "{how}");
     });
+}
+
+/// Two accounts, each with a login that says whose it is, and the settings that name them.
+fn accounts(home: &Home, settings: &str) {
+    for name in ["a", "b"] {
+        home.write(
+            &format!(".claude-accounts/{name}/.credentials.json"),
+            &format!("login of {name}\n"),
+        );
+        home.write(&format!(".claude-accounts/{name}/settings.json"), "{}\n");
+    }
+    home.write(&format!("state/{SETTINGS}"), settings);
+}
+
+/// On macOS, settings with a pool refuse every stage, because of the keychain. Shows that, and says whether it is so here.
+fn refused_on_macos(home: &Home, settings: &str) -> bool {
+    if !cfg!(target_os = "macos") || !settings.contains("claude_accounts") {
+        return false;
+    }
+    for agent in [None, Some(Mock), Some(Codex), Some(ClaudeCode)] {
+        let refused = home.on_account(agent, None, &home.variables()).unwrap_err();
+        assert!(
+            refused.contains("claude_accounts is not supported on macOS"),
+            "{agent:?}: {refused}"
+        );
+    }
+    true
+}
+
+/// What a stage sees of both logins, after something that every stage can read. Only with that has it looked at all.
+const LOGINS: &str = "cat ~/Documents/notes.txt; \
+    for name in a b; do cat ~/.claude-accounts/$name/.credentials.json; done 2>/dev/null; true";
+const LOOKED: &str = "# content of Documents/notes.txt\n";
+
+/// S80: without the setting, the login directory that the environment names may be in the place of all accounts.
+#[test]
+fn usual_login_among_the_accounts_is_seen_by_turns_of_claude_code_alone() {
+    let home = Home::new();
+    accounts(&home, "");
+    linked_logins(&home);
+    let via = home.path("via");
+    std::os::unix::fs::symlink(home.path(".claude-accounts/a"), &via).unwrap();
+    let script = format!(
+        "{LOGINS}; {LINKED}
+         echo \"entries: $(ls ~/.claude-accounts 2>/dev/null | tr '\\n' ' ')\"
+         cat ~/.claude-accounts/b/settings.json && echo read b
+         cat \"$CLAUDE_CONFIG_DIR/.credentials.json\" && echo read by the variable
+         echo new > ~/.claude-accounts/a/new && echo wrote a/new
+         echo changed > ~/.claude-accounts/a/settings.json && echo wrote a/settings
+         echo new > ~/.claude-accounts/new && echo wrote new
+         rm -rf ~/.claude-accounts/b; true"
+    );
+    for settings in [None, Some("capacity: {}\n")] {
+        let file = home.path(&format!("state/{SETTINGS}"));
+        match settings {
+            None => fs::remove_file(&file).unwrap(),
+            Some(settings) => fs::write(&file, settings).unwrap(),
+        }
+        for named in [home.path(".claude-accounts/a"), via.clone()] {
+            let mut variables = home.variables();
+            let named = named.to_str().unwrap();
+            variables.insert("CLAUDE_CONFIG_DIR".into(), named.into());
+            for agent in [None, Some(Mock), Some(Codex), Some(ClaudeCode)] {
+                let own = agent == Some(ClaudeCode);
+                let boundary = home.boundary(agent, &variables).unwrap();
+                // The call stays as it was.
+                assert!(!boundary.environment.contains_key("CLAUDE_CONFIG_DIR"));
+                let said = home.within(&boundary, &variables, &script);
+                for (expected, seen) in [
+                    (LOOKED, true),
+                    ("login of a\n", own),
+                    ("read by the variable", own),
+                    ("wrote a/new", own),
+                    ("wrote a/settings", false),
+                    ("login of b", false),
+                    ("read b\n", false),
+                    ("login of c", false),
+                    ("login of g", false),
+                    ("wrote new", false),
+                    ("content of .claude/.credentials.json", false),
+                ] {
+                    assert_eq!(
+                        said.contains(expected),
+                        seen,
+                        "{named} {agent:?}: {expected}: {said}"
+                    );
+                }
+                let entries = said.lines().find(|line| line.starts_with("entries:"));
+                let entries = entries.unwrap().trim_end();
+                assert!(["entries:", "entries: a"].contains(&entries), "{entries}");
+            }
+        }
+    }
+    let read = |file: &str| fs::read_to_string(home.path(".claude-accounts").join(file)).unwrap();
+    assert_eq!(read("b/.credentials.json"), "login of b\n");
+    assert_eq!(read("a/settings.json"), "{}\n");
+    assert!(!home.path(".claude-accounts/new").exists());
+    // With the setting, the variable shows nothing there.
+    let pool = "claude_accounts: { order: [a, b] }\n";
+    accounts(&home, pool);
+    if refused_on_macos(&home, pool) {
+        return;
+    }
+    let mut variables = home.variables();
+    variables.insert("CLAUDE_CONFIG_DIR".into(), via.to_str().unwrap().into());
+    let said = home.shell_with(Some(ClaudeCode), &variables, LOGINS);
+    assert!(
+        said.contains(LOOKED) && !said.contains("login of"),
+        "{said}"
+    );
+}
+
+#[test]
+fn usual_login_that_cannot_be_shown_alone_is_refused_naming_only_the_variable() {
+    let cases: [Refusal; 10] = [
+        (".claude-accounts", &[], "names the place of all accounts"),
+        (".claude-accounts/a/deeper", &[], "no directory directly in"),
+        (".claude-accounts/none", &[], "does not exist"),
+        (".claude-accounts/file", &[], "names no directory"),
+        (".claude-accounts/b/../a", &[], "without `..`"),
+        (
+            ".claude-accounts/l",
+            &[(".claude-accounts/a", ".claude-accounts/l")],
+            "a link in the place",
+        ),
+        (
+            "via",
+            &[
+                (".claude-accounts/a", ".claude-accounts/l"),
+                (".claude-accounts/l", "via"),
+            ],
+            "a link in the place",
+        ),
+        (
+            ".claude-accounts/out",
+            &[("dotfiles", ".claude-accounts/out")],
+            "a link in the place",
+        ),
+        (
+            ".claude-accounts/m",
+            &[("secrets/m.json", ".claude-accounts/m/.credentials.json")],
+            "no file of its own",
+        ),
+        (
+            ".claude-accounts/a",
+            &[("state/accounts", ".claude-accounts")],
+            "another protected place",
+        ),
+    ];
+    for (named, links, reason) in cases {
+        let home = Home::new();
+        accounts(&home, "");
+        home.write(".claude-accounts/a/deeper/file", "");
+        home.write(".claude-accounts/file", "");
+        home.write("secrets/m.json", "login of m\n");
+        home.write("state/accounts/a/.credentials.json", "login of a\n");
+        for directory in [".claude-accounts/m", "dotfiles"] {
+            fs::create_dir_all(home.path(directory)).unwrap();
+        }
+        let mut moved = false;
+        for (target, link) in links {
+            if *link == ".claude-accounts" {
+                fs::remove_dir_all(home.path(link)).unwrap();
+                moved = true;
+            }
+            std::os::unix::fs::symlink(home.path(target), home.path(link)).unwrap();
+        }
+        let mut variables = home.variables();
+        let value = home.path(named).to_str().unwrap().to_string();
+        variables.insert("CLAUDE_CONFIG_DIR".into(), value);
+        let refused = home.boundary(Some(ClaudeCode), &variables).unwrap_err();
+        assert!(
+            refused.starts_with("`CLAUDE_CONFIG_DIR` ") && refused.contains(reason),
+            "{named}: {refused}"
+        );
+        assert!(!refused.contains('/'), "{named}: {refused}");
+        for agent in [None, Some(Codex)] {
+            let boundary = home.boundary(agent, &variables);
+            // The place of all accounts is within the state, so nothing at all starts.
+            if moved {
+                assert!(boundary.unwrap_err().contains("links are not supported"));
+                continue;
+            }
+            let script = format!("{LOGINS}; cat ~/secrets/m.json 2>/dev/null; true");
+            let said = home.within(&boundary.unwrap(), &variables, &script);
+            assert!(said.contains(LOOKED), "{named} {agent:?}: {said}");
+            for login in ["login of a", "login of b"] {
+                assert!(!said.contains(login), "{named} {agent:?}: {said}");
+            }
+            // It is a login only where a link of an account leads to it.
+            let linked = reason.contains("file of its own");
+            assert_eq!(said.contains("login of m"), !linked, "{named}: {said}");
+        }
+    }
+}
+
+#[test]
+fn turn_on_an_account_sees_only_its_own_login() {
+    let home = Home::new();
+    let pool = "claude_accounts: { order: [a, b] }\n";
+    accounts(&home, pool);
+    if refused_on_macos(&home, pool) {
+        return;
+    }
+    let mut variables = home.variables();
+    variables.insert("CLAUDE_CODE_OAUTH_TOKEN".into(), "planted-token".into());
+    let boundary = home
+        .on_account(Some(ClaudeCode), Some("a"), &variables)
+        .unwrap();
+    assert!(
+        boundary
+            .withheld
+            .iter()
+            .all(|name| !boundary.environment.contains_key(name))
+    );
+    let script = r#"
+        cd ~/.claude-accounts
+        cat a/.credentials.json
+        echo new > a/new && echo wrote a/new
+        echo changed > a/settings.json && echo wrote a/settings.json
+        cat b/.credentials.json && echo read b
+        echo "b has $(ls -A b | wc -l) files"
+        echo new > new && echo wrote new
+        cat ~/.claude/.credentials.json
+        echo "directory $CLAUDE_CONFIG_DIR"
+        echo "token ${CLAUDE_CODE_OAUTH_TOKEN-unset}"
+        true"#;
+    let said = home.within(&boundary, &variables, script);
+    let own = home.path(".claude-accounts/a").canonicalize().unwrap();
+    for (expected, seen) in [
+        ("login of a\n", true),
+        ("wrote a/new", true),
+        ("wrote a/settings.json", false),
+        ("login of b", false),
+        ("read b", false),
+        ("b has 0 files", true),
+        ("wrote new\n", false),
+        ("content of .claude/.credentials.json", false),
+        (&format!("directory {}\n", own.display()), true),
+        ("token unset", true),
+    ] {
+        assert_eq!(said.contains(expected), seen, "{expected}: {said}");
+    }
+    assert_eq!(
+        fs::read_to_string(home.path(".claude-accounts/a/settings.json")).unwrap(),
+        "{}\n"
+    );
+}
+
+/// The engine itself may have been started with any of them as its login directory.
+#[test]
+fn own_login_is_seen_whatever_the_engine_was_started_with() {
+    let home = Home::new();
+    let pool = "claude_accounts: { order: [a, b] }\n";
+    accounts(&home, pool);
+    if refused_on_macos(&home, pool) {
+        return;
+    }
+    let via = home.path("via");
+    std::os::unix::fs::symlink(home.path(".claude-accounts/a"), &via).unwrap();
+    home.write(".elsewhere/.credentials.json", "login of elsewhere\n");
+    let text = |path: PathBuf| path.to_str().unwrap().to_string();
+    let script = "cat ~/.claude-accounts/a/.credentials.json ~/.claude/.credentials.json \"$0\"/.credentials.json \
+                  ~/.claude-accounts/b/.credentials.json 2>/dev/null; true";
+    for (moved, unseen) in [
+        (text(home.path(".claude-accounts/a")), None),
+        (text(via), None),
+        (text(home.path(".elsewhere")), Some("login of elsewhere")),
+        (text(home.path(".claude-accounts/b")), Some("login of b")),
+    ] {
+        let mut variables = home.variables();
+        variables.insert("CLAUDE_CONFIG_DIR".into(), moved.clone());
+        let boundary = home
+            .on_account(Some(ClaudeCode), Some("a"), &variables)
+            .unwrap();
+        let said = home.within(&boundary, &variables, &script.replace("\"$0\"", &moved));
+        assert!(said.contains("login of a\n"), "{moved}: {said}");
+        assert!(
+            !said.contains("content of .claude/.credentials"),
+            "{moved}: {said}"
+        );
+        if let Some(unseen) = unseen {
+            assert!(!said.contains(unseen), "{moved}: {said}");
+        }
+    }
+}
+
+#[test]
+fn no_other_stage_sees_a_login_of_an_account_configured_or_not() {
+    let home = Home::new();
+    let outside = home.directory.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join(".credentials.json"), "login of c\n").unwrap();
+    fs::write(home.directory.path().join("secret"), "login of d\n").unwrap();
+    fs::create_dir_all(home.path(".claude-accounts/d")).unwrap();
+    std::os::unix::fs::symlink(&outside, home.path(".claude-accounts/c")).unwrap();
+    std::os::unix::fs::symlink(
+        home.directory.path().join("secret"),
+        home.path(".claude-accounts/d/.credentials.json"),
+    )
+    .unwrap();
+    let script = format!(
+        "{LOGINS}; cat '{}' '{}' 2>/dev/null; true",
+        outside.join(".credentials.json").display(),
+        home.directory.path().join("secret").display()
+    );
+    for settings in [
+        "claude_accounts: { order: [a, b] }\n",
+        "claude_accounts: { order: [a] }\n",
+        "capacity: {}\n",
+        "",
+    ] {
+        accounts(&home, settings);
+        if settings.is_empty() {
+            fs::remove_file(home.path(&format!("state/{SETTINGS}"))).unwrap();
+        }
+        if refused_on_macos(&home, settings) {
+            continue;
+        }
+        let variables = home.variables();
+        for (agent, account) in [
+            (None, None),
+            (Some(Codex), None),
+            (Some(Mock), None),
+            (Some(ClaudeCode), None),
+            (Some(ClaudeCode), Some("a")),
+        ] {
+            if account.is_some() && !settings.contains("claude_accounts") {
+                continue;
+            }
+            let boundary = home.on_account(agent, account, &variables).unwrap();
+            let said = home.within(&boundary, &variables, &script);
+            assert!(said.contains(LOOKED), "{settings} {agent:?}: {said}");
+            for login in ["a", "b", "c", "d"] {
+                let seen = said.contains(&format!("login of {login}"));
+                assert_eq!(
+                    seen,
+                    account == Some(login),
+                    "{settings} {agent:?}: {login}: {said}"
+                );
+            }
+        }
+    }
+}
+
+/// A linked account whose login is a link again, as a manager of dotfiles lays them out, also through more links.
+fn linked_logins(home: &Home) {
+    home.write("secrets/c.json", "login of c\n");
+    home.write("secrets/g.json", "login of g\n");
+    fs::create_dir_all(home.path("dotfiles/claude-c")).unwrap();
+    fs::create_dir_all(home.path("dotfiles/claude-g")).unwrap();
+    let link = |target: &str, link: &str| {
+        std::os::unix::fs::symlink(home.path(target), home.path(link)).unwrap()
+    };
+    link("secrets/c.json", "dotfiles/claude-c/.credentials.json");
+    link(
+        ".claude-accounts/../dotfiles/claude-c",
+        ".claude-accounts/c",
+    );
+    link("secrets/g.json", "secrets/g-again.json");
+    link(
+        "secrets/g-again.json",
+        "dotfiles/claude-g/.credentials.json",
+    );
+    link("dotfiles/claude-g", "dotfiles/g-again");
+    link("dotfiles/g-again", ".claude-accounts/g");
+}
+
+/// Wherever a stage looks for them.
+const LINKED: &str = "cat ~/.claude-accounts/c/.credentials.json ~/.claude-accounts/g/.credentials.json \
+                      ~/dotfiles/*/.credentials.json ~/dotfiles/g-again/.credentials.json ~/secrets/* 2>/dev/null; \
+                      cat ~/.claude/.credentials.json 2>/dev/null; true";
+
+#[test]
+fn no_check_or_agent_sees_a_login_behind_a_linked_account_and_a_linked_login() {
+    let home = Home::new();
+    for settings in ["claude_accounts: { order: [a, b] }\n", ""] {
+        accounts(&home, settings);
+        if settings.is_empty() {
+            fs::remove_file(home.path(&format!("state/{SETTINGS}"))).unwrap();
+        }
+        if !home.path("secrets").exists() {
+            linked_logins(&home);
+        }
+        if refused_on_macos(&home, settings) {
+            continue;
+        }
+        let variables = home.variables();
+        for (agent, account) in [
+            (None, None),
+            (Some(Codex), None),
+            (Some(Mock), None),
+            (Some(ClaudeCode), None),
+            (Some(ClaudeCode), Some("a")),
+        ] {
+            if account.is_some() && settings.is_empty() {
+                continue;
+            }
+            let boundary = home.on_account(agent, account, &variables).unwrap();
+            let said = home.within(&boundary, &variables, &format!("{LOGINS}; {LINKED}"));
+            assert!(said.contains(LOOKED), "{settings} {agent:?}: {said}");
+            for login in ["c", "g"] {
+                assert!(
+                    !said.contains(&format!("login of {login}")),
+                    "{settings} {agent:?}: {said}"
+                );
+            }
+            assert_eq!(
+                said.contains("login of a"),
+                account.is_some(),
+                "{agent:?}: {said}"
+            );
+            // The usual login is still that of Claude Code without an account, and only of it.
+            let direct = agent == Some(ClaudeCode) && account.is_none();
+            assert_eq!(
+                said.contains("content of .claude/.credentials.json"),
+                direct,
+                "{settings} {agent:?}: {said}"
+            );
+        }
+    }
+}
+
+/// The entry that is refused, its links, each a target and the link, and why.
+type Refusal<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a str);
+
+#[test]
+fn accounts_that_cannot_be_examined_or_hidden_refuse_every_stage_before_it_begins() {
+    let refusals: [Refusal; 5] = [
+        // A linked account whose login leads to the stage's own.
+        (
+            "c",
+            &[
+                ("dotfiles/claude-c", ".claude-accounts/c"),
+                (
+                    ".claude/.credentials.json",
+                    "dotfiles/claude-c/.credentials.json",
+                ),
+            ],
+            "leads to a place that cannot be hidden",
+        ),
+        // A login that leads nowhere yet.
+        (
+            "c",
+            &[
+                ("dotfiles/claude-c", ".claude-accounts/c"),
+                ("secrets/none.json", "dotfiles/claude-c/.credentials.json"),
+            ],
+            "cannot be examined",
+        ),
+        // Links that lead in circles.
+        (
+            "h",
+            &[(".claude-accounts/h", ".claude-accounts/h")],
+            "cannot be examined",
+        ),
+        (
+            "",
+            &[("secrets/none", ".claude-accounts")],
+            "cannot be examined",
+        ),
+        (
+            "",
+            &[("", ".claude-accounts")],
+            "leads to a place that cannot be hidden",
+        ),
+    ];
+    // Configured or not.
+    let settings = ["claude_accounts: { order: [a] }\n", "capacity: {}\n"];
+    let refusals = refusals.iter().flat_map(|r| settings.map(|s| (*r, s)));
+    for ((name, links, reason), settings) in refusals {
+        let home = Home::new();
+        fs::create_dir_all(home.path("dotfiles/claude-c")).unwrap();
+        fs::create_dir_all(home.path("secrets")).unwrap();
+        accounts(&home, settings);
+        for (target, link) in links {
+            if *link == ".claude-accounts" {
+                fs::remove_dir_all(home.path(link)).ok();
+            }
+            std::os::unix::fs::symlink(home.path(target), home.path(link)).unwrap();
+        }
+        if refused_on_macos(&home, settings) {
+            continue;
+        }
+        let shown = match name {
+            "" => "`~/.claude-accounts`".to_string(),
+            name => format!("`~/.claude-accounts/{name}`"),
+        };
+        for agent in [None, Some(Codex), Some(Mock), Some(ClaudeCode)] {
+            let refused = home.on_account(agent, None, &home.variables());
+            // The usual login is only the stage's own for Claude Code, and hidden from every other stage.
+            if reason.contains("hidden") && name == "c" && agent != Some(ClaudeCode) {
+                let boundary = refused.unwrap();
+                let said = home.within(&boundary, &home.variables(), LINKED);
+                assert!(
+                    !said.contains("content of .claude/.credentials.json"),
+                    "{agent:?}: {said}"
+                );
+                continue;
+            }
+            let refused = refused.unwrap_err();
+            assert!(
+                refused.contains(&format!("{shown} {reason}"))
+                    && refused.contains("links are not supported"),
+                "{links:?} {agent:?}: {refused}"
+            );
+            // It names no place outside, and nothing of what is there.
+            for word in ["dotfiles", "secrets", ".claude/", "the home"] {
+                assert!(!refused.contains(word), "{links:?} {agent:?}: {refused}");
+            }
+        }
+    }
+}
+
+#[test]
+fn link_out_of_the_accounts_that_cannot_be_hidden_refuses_every_stage() {
+    // The links are there configured or not.
+    let settings = ["claude_accounts: { order: [a] }\n", ""];
+    let targets = ["", "state", ".claude"];
+    let cases = targets.iter().flat_map(|t| settings.map(|s| (*t, s)));
+    for (target, settings) in cases {
+        let home = Home::new();
+        accounts(&home, settings);
+        if settings.is_empty() {
+            fs::remove_file(home.path(&format!("state/{SETTINGS}"))).unwrap();
+        }
+        std::os::unix::fs::symlink(home.path(target), home.path(".claude-accounts/e")).unwrap();
+        if refused_on_macos(&home, settings) {
+            continue;
+        }
+        for agent in [None, Some(Codex), Some(ClaudeCode)] {
+            let refused = home.on_account(agent, None, &home.variables());
+            // The usual login directory is only the stage's own for Claude Code.
+            if target == ".claude" && agent != Some(ClaudeCode) {
+                assert!(refused.is_ok(), "{target} {agent:?}");
+                continue;
+            }
+            let refused = refused.unwrap_err();
+            assert!(
+                refused.contains("`~/.claude-accounts/e` leads to")
+                    && refused.contains("links are not supported"),
+                "{target} {agent:?}: {refused}"
+            );
+        }
+    }
+}
+
+/// `bwrap` can only cover what is there, so without the place of all accounts its rules are those of before. Those of
+/// `sandbox-exec` are about paths, so they always name it, and also hide what appears there later.
+#[test]
+fn place_of_the_accounts_is_hidden_as_soon_as_the_system_can() {
+    let home = Home::new();
+    let variables = home.variables();
+    let named = |boundary: &Boundary| {
+        let mut words = boundary.prefix.iter();
+        words.any(|word| word.contains(".claude-accounts"))
+    };
+    let unseen = |boundary: &Boundary| {
+        let said = home.within(boundary, &variables, LOGINS);
+        assert!(
+            said.contains(LOOKED) && !said.contains("login of"),
+            "{said}"
+        );
+    };
+    for agent in [None, Some(ClaudeCode), Some(Codex)] {
+        let before = home.boundary(agent, &variables).unwrap();
+        let macos = cfg!(target_os = "macos");
+        assert_eq!(named(&before), macos, "{agent:?}: {:?}", before.prefix);
+        accounts(&home, "");
+        if macos {
+            unseen(&before);
+        }
+        let boundary = home.boundary(agent, &variables).unwrap();
+        assert!(named(&boundary), "{agent:?}: {:?}", boundary.prefix);
+        unseen(&boundary);
+        fs::remove_dir_all(home.path(".claude-accounts")).unwrap();
+    }
 }

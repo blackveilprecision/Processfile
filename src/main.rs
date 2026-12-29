@@ -1,6 +1,7 @@
 mod report;
 
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use processfile::accounts;
 use processfile::config;
 use processfile::diagnostics;
 use processfile::engine::{Action, Event, Refused, Run, Status};
@@ -8,6 +9,7 @@ use processfile::executor;
 use processfile::git::{self, Definition, Failure, Git};
 use processfile::model::{Digest, Severity, Stage};
 use processfile::runtime;
+use processfile::settings::{SETTINGS, Settings};
 use processfile::store::{Delivery, Error, FeedbackKind, Store};
 use processfile::supervisor;
 use std::io::{self, Read, Write};
@@ -117,6 +119,11 @@ enum Command {
         #[command(subcommand)]
         command: DefectCommand,
     },
+    /// Manage the Claude accounts that the settings of this machine name
+    Accounts {
+        #[command(subcommand)]
+        command: AccountsCommand,
+    },
     #[command(name = supervisor::COMMAND, hide = true)]
     Supervise { directory: PathBuf },
     #[command(name = supervisor::LAUNCH, hide = true)]
@@ -188,6 +195,12 @@ enum DefectCommand {
         #[arg(long)]
         severity: Option<Severity>,
     },
+}
+
+#[derive(Subcommand)]
+enum AccountsCommand {
+    /// Forget the usage hold of an account, so that the next turn may use it. No run continues by itself
+    Release { alias: String },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -372,6 +385,9 @@ fn execute(command: Command) -> Result<u8, Trouble> {
             } => update_defect(&run, number, message.as_deref(), severity),
             DefectCommand::List { run, json } => list_defects(run, json),
         },
+        Command::Accounts {
+            command: AccountsCommand::Release { alias },
+        } => release_account(&alias),
         Command::Supervise { directory } => {
             supervisor::supervise(&directory)?;
             Ok(0)
@@ -779,6 +795,21 @@ fn add_defect(run: &str, message: &str, severity: Option<Severity>) -> Result<u8
     println!(
         "Defect {} of run {run} is recorded, which was merged as {}. See `processfile inspect {run}`",
         defect.number, defect.merge_commit
+    );
+    Ok(0)
+}
+
+fn release_account(alias: &str) -> Result<u8, Trouble> {
+    outside_of_stages()?;
+    let home = home()?;
+    let accounts = Settings::read(&home).map_err(Invalid)?.claude_accounts;
+    if !accounts.is_some_and(|accounts| accounts.order.iter().any(|name| name == alias)) {
+        let message = format!("`{alias}` is not among the claude_accounts in {SETTINGS}");
+        return Err(Invalid(message).into());
+    }
+    accounts::release(&home, alias)?;
+    println!(
+        "Claude account `{alias}` may be used again. No run continues by itself: `processfile resume <run>` one that waits"
     );
     Ok(0)
 }
