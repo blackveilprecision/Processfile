@@ -400,3 +400,65 @@ No matched comparison has run. The current CLIs have earlier observations from [
 | Claude Agent SDK (#56) | An explicitly selected CLI. Path and version unknown | Unknown | First-party subscription authentication, overage rejected and unused. Allowance accounting unknown | No plan-window telemetry exposed. Tokens unknown | Unknown | Unknown |
 
 The evaluation ends when each of #55–57 has reported its results or why it cannot, the results are independently reviewed and recorded here, and each candidate has a decision: keep the current adapter, or propose separately tracked implementation and activation.
+
+## Future targets (#76)
+
+This section is part of [#76](https://github.com/blackveilprecision/Processfile/issues/76) under [#11](https://github.com/blackveilprecision/Processfile/issues/11). It describes approved FUTURE targets only, adds no syntax or runtime behavior and states no present guarantee. It changes no [delivery sequence](#delivery-sequence), acceptance scenario, [guarantee or approval](#guarantees-and-approvals) or [open decision](#open-decisions), and grants no migration, deployment, permission or WD retirement. The applicable rules keep their precedence, and version 1 behavior holds until approved changes are made. Where a target changes behavior, a guarantee, a trust boundary, a responsibility or a contract, it is recorded first in the architecture, as [above](#guarantees-and-approvals). The subjects listed there still need separate owner approval, and these targets grant none of them. #69 and #70 appear here only as priorities.
+
+### Interfaces
+
+The targets preserve Rust, deterministic local operation ([§2](../architecture.md#2-components)), definitions from trusted base snapshots, supervision ([§5](../architecture.md#5-runtimes-and-supervision)), isolation ([§6](../architecture.md#6-workspaces)), independent review ([§7](../architecture.md#7-review-tests-and-verdict)) and validation ([§9](../architecture.md#9-validation)), exact approvals ([§10](../architecture.md#10-approval)) and durable evidence ([§12](../architecture.md#12-persistence-and-recovery)). The workflow describes how evidence is produced. It never decides which obligations are enforced.
+
+| Interface | Owns | Never decides |
+|---|---|---|
+| Workflow | A typed, declarative definition from the trusted base: dependencies, conditional transitions, reusable subworkflows, bounded loops and parallel branches. Validation rejects impossible graphs before any dispatch, such as a loop without a bound, an unreachable or unsatisfiable obligation or unbounded parallelism | Obligations, acceptance of evidence or authorization |
+| Policy and evidence | Independent of the workflow and within authority granted outside the repository: which obligations apply and which evidence is acceptable. The owner keeps spending beyond approval, permanent destruction of production data and changes to the overall project scope. Stricter profiles are permitted. The owner decisions of [§10](../architecture.md#10-approval) and the reserved gates listed after S30 stay in force, so this list is a minimum and replaces nothing | Which steps run, or in which order |
+| Scheduler preflight | Before each start, checks resources, the sandbox, an eligible account and the minimum remaining budget at every level of the hierarchy. A failed check waits with a recorded reason instead of starting | Obligations, verdicts or approvals |
+| Worker | One isolated worker contract for local and remote hosts, returning every [required return](#disposable-comparison) | Whether a result is accepted |
+| Durable state and evidence | A record from which every decision can be explained and recovered | Anything beyond what it records |
+| Control API and CLI | One set of operations for people and tools. The CLI adds no authority | Anything the caller has no authority for |
+
+Syntax, field names and wire formats are not defined here.
+
+### Execution behaviors
+
+- Recovery is event-driven and needs no manual command or relay.
+- Cumulative actual starts count retries and splits. Neither resets a limit.
+- Disputes are executable where a reliable rule exists, and otherwise follow [§8](../architecture.md#8-disputes-research-and-decisions).
+- Checks are focused, without weakening what [routine runs](#routine-runs-without-owner-prompts) require after the base moves.
+- An integration queue predicts conflicts between candidates before they are integrated.
+- Evidence is reused only when it is exactly valid for its inputs ([§1](../architecture.md#1-central-idea-obligations-and-evidence)).
+- Publication is atomic. Partial records never count.
+
+### Priorities
+
+1. Native F1 [#73](https://github.com/blackveilprecision/Processfile/issues/73), then F2 [#74](https://github.com/blackveilprecision/Processfile/issues/74), then F3 [#75](https://github.com/blackveilprecision/Processfile/issues/75), each gated on independent acceptance on both platforms as in [native delivery dependencies](#native-delivery-dependencies). Then scheduling (2.4).
+2. In parallel:
+   - [#69](https://github.com/blackveilprecision/Processfile/issues/69) enforcement, including an unexpected refresh that launches a planner
+   - [#70](https://github.com/blackveilprecision/Processfile/issues/70)/[#72](https://github.com/blackveilprecision/Processfile/issues/72) selection
+   - recovery, [#71](https://github.com/blackveilprecision/Processfile/issues/71) before [#60](https://github.com/blackveilprecision/Processfile/issues/60) and [#62](https://github.com/blackveilprecision/Processfile/issues/62)
+   - unified policy [#63](https://github.com/blackveilprecision/Processfile/issues/63)–[#68](https://github.com/blackveilprecision/Processfile/issues/68)
+   - continuation [#44](https://github.com/blackveilprecision/Processfile/issues/44)–[#46](https://github.com/blackveilprecision/Processfile/issues/46) and [#51](https://github.com/blackveilprecision/Processfile/issues/51)–[#52](https://github.com/blackveilprecision/Processfile/issues/52)
+3. The independent work streams continue, including the [provider comparison](#harness-evaluation-54).
+4. WD keeps serving until [parity](#parity-evidence) and a separate, explicit owner approval of its retirement.
+
+### Unattended demonstration
+
+This section only defines the demonstration. It is carried out in the separate execution follow-up, [#77](https://github.com/blackveilprecision/Processfile/issues/77), where its results are recorded. Further feature expansion waits for the independent acceptance of #77. Roadmap tracking is handled separately.
+
+**Dependencies.** The applicable native execution (F1–F3, scheduling), policy and recovery work listed in [priorities](#priorities).
+
+**Setup.** Reproducible, with pinned revisions, disposable repositories and fixtures, and recorded settings. Several repositories on several hosts run unattended. The demonstration injects an infrastructure failure, an exhausted quota, a conflicting change and a rejected plan.
+
+**Required outcomes.**
+- Eligible work completes with zero routine owner interventions, counted as in [measuring](#measuring).
+- Unrelated work progresses.
+- Reserved decisions are held for the owner.
+- No work or decision is duplicated or lost.
+- The evidence for every result can be audited.
+
+**Negative controls.** One for each reserved decision and each injected fault: a reserved decision is not taken, a rejected plan is not implemented, a stale or duplicate result is not accepted, an exhausted quota is not bypassed, and a conflicting change is not merged without fresh review and checks.
+
+**Metrics.** Verified throughput, effort, waits by queue class ([measuring](#measuring)), infrastructure failures, cumulative actual starts and escaped defects. Each is reported with its limits. Missing evidence is reported as unknown, never as success.
+
+This documentation is no proof of a successful demonstration.
