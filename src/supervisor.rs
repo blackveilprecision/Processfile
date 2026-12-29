@@ -71,9 +71,18 @@ pub struct Request {
     /// Variables that the command does not get.
     #[serde(default)]
     pub withheld: BTreeSet<String>,
+    /// Only for disposable fixtures: this program itself signals nothing (see `observing`). A supervisor that exits at the
+    /// limit can still end a job whose boundary dies with its parent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub observe_only: bool,
 }
 
 impl Request {
+    /// Whether this execution is only observed. Without the feature `faults`, the field has no effect.
+    fn observing(&self) -> bool {
+        cfg!(feature = "faults") && self.observe_only
+    }
+
     pub fn confine(&mut self, boundary: Boundary) {
         self.boundary = boundary.prefix;
         self.withheld = boundary.withheld;
@@ -277,7 +286,7 @@ fn collect(
     ignored: Option<u32>,
     recovered: &mut Vec<String>,
 ) -> Result<Outcome, Failure> {
-    let exit = settle(directory, standing, ignored, recovered)?;
+    let exit = settle(directory, standing, ignored, request.observing(), recovered)?;
     fault::point("execution-ended");
     let log = |name: &str, captured: Captured| -> Result<Log, Failure> {
         let file = match &request.output {
@@ -349,6 +358,7 @@ fn settle(
     directory: &Path,
     standing: &dyn Fn() -> Result<Standing, Failure>,
     ignored: Option<u32>,
+    observing: bool,
     recovered: &mut Vec<String>,
 ) -> Result<Exit, Failure> {
     let lock = File::create(directory.join("lock"))?;
@@ -371,7 +381,11 @@ fn settle(
     let exit = match File::create_new(directory.join("child")) {
         Ok(_) => Exit::NeverBegan,
         Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-            recovered.extend(stop_survivors(directory, ignored)?);
+            recovered.extend(clear(
+                observing,
+                || observe_survivors(directory, PATIENCE),
+                || stop_survivors(directory, ignored),
+            )?);
             Exit::Ended {
                 code: None,
                 ending: Ending::Unseen,
@@ -559,15 +573,30 @@ fn watch(
             thread::sleep(pace(begin));
             continue;
         };
-        // As long as the processes have their parents, they show whose they are.
-        family.look()?;
-        signal(group, "KILL")?;
-        child.wait()?;
-        break ending;
+        // Observing only, as for a disposable fixture, signals nothing at the limit or for a cancellation, and says nothing
+        // about the lifecycle: this supervisor exits without a result. That can end a job whose boundary dies with it.
+        break clear(
+            request.observing(),
+            || Err(Occupied { group }.into()),
+            || -> Result<Ending, Failure> {
+                // As long as the processes have their parents, they show whose they are.
+                family.look()?;
+                signal(group, "KILL")?;
+                child.wait()?;
+                Ok(ending)
+            },
+        )?;
     };
     // Nothing that it left behind may write into the workspace any more. Until that is shown, it has not ended.
-    family.stop()?;
-    stop(group)?;
+    let family = std::cell::RefCell::new(family);
+    clear(
+        request.observing(),
+        || linger(group, &mut family.borrow_mut(), PATIENCE),
+        || {
+            family.borrow_mut().stop()?;
+            stop(group)
+        },
+    )?;
     let milliseconds = begin.elapsed().as_millis() as u64;
     let record = fs::read_to_string(directory.join("within")).unwrap_or_default();
     let mut notes = record.lines().rev();
@@ -669,6 +698,59 @@ fn capture(
         let _ = ended.send(());
     });
     Ok((log, end))
+}
+
+/// Either only observes or stops. In observe-only mode this program itself signals nothing.
+fn clear<T>(observing: bool, observe: impl FnOnce() -> T, stop: impl FnOnce() -> T) -> T {
+    if observing { observe() } else { stop() }
+}
+
+/// Whether any process of a group still lives, without sending it anything.
+fn present(group: u32) -> Result<bool, Failure> {
+    let output = Command::new("ps")
+        .args(["-A", "-o", "pgid=,stat="])
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .output()?;
+    if !output.status.success() {
+        return Err(NO_PS.into());
+    }
+    let output = String::from_utf8_lossy(&output.stdout);
+    Ok(output
+        .lines()
+        .filter_map(|line| line.trim().split_once(' '))
+        .filter(|(of, _)| *of == group.to_string())
+        .any(|(_, state)| !state.trim().starts_with('Z')))
+}
+
+/// Waits until nothing of a group, and on macOS of its family, is left. Nothing is signalled.
+fn linger(group: u32, family: &mut Family, patience: Duration) -> Result<(), Failure> {
+    let begin = Instant::now();
+    while present(group)? || !family.look()?.is_empty() {
+        if begin.elapsed() > patience {
+            return Err(Occupied { group }.into());
+        }
+        thread::sleep(pace(begin));
+    }
+    Ok(())
+}
+
+/// What `stop_survivors` does for an execution that is only observed: it waits, and signals nothing.
+fn observe_survivors(directory: &Path, patience: Duration) -> Result<Option<String>, Failure> {
+    let Some(launched) = launched(directory)? else {
+        return Ok(None);
+    };
+    let group = launched.group;
+    let begin = Instant::now();
+    while present(group)? {
+        if begin.elapsed() > patience {
+            return Err(Occupied { group }.into());
+        }
+        thread::sleep(pace(begin));
+    }
+    Ok(Some(format!(
+        "observed that process group {group} had ended; nothing was signalled"
+    )))
 }
 
 /// Kills a process group and waits until it is gone. The caller knows that it is ours.
@@ -962,6 +1044,7 @@ mod tests {
             output: None,
             boundary: Vec::new(),
             withheld: BTreeSet::new(),
+            observe_only: false,
         }
     }
 
@@ -1056,6 +1139,102 @@ mod tests {
             let _ = process.kill();
             process.wait().unwrap();
         }
+    }
+
+    #[test]
+    fn clear_runs_only_the_chosen_action() {
+        use std::cell::Cell;
+        for observing in [true, false] {
+            let (observed, stopped) = (Cell::new(0u32), Cell::new(0u32));
+            let came = clear(
+                observing,
+                || {
+                    observed.set(observed.get() + 1);
+                    "observed"
+                },
+                || {
+                    stopped.set(stopped.get() + 1);
+                    "stopped"
+                },
+            );
+            let expected = if observing {
+                (1, 0, "observed")
+            } else {
+                (0, 1, "stopped")
+            };
+            assert_eq!((observed.get(), stopped.get(), came), expected);
+        }
+    }
+
+    // Neither of the next two signals anything, not even after a failed assertion: their processes end by themselves.
+    #[cfg(feature = "faults")]
+    #[test]
+    fn observing_leaves_a_lingering_group_alone() {
+        let mut process = Command::new("sleep")
+            .arg("1")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let group = process.id();
+        let lingering = linger(group, &mut Family::of(group), Duration::from_millis(300));
+        assert!(lingering.unwrap_err().is::<Occupied>());
+        assert!(process.try_wait().unwrap().is_none());
+        process.wait().unwrap();
+        linger(group, &mut Family::of(group), Duration::from_millis(300)).unwrap();
+    }
+
+    #[cfg(feature = "faults")]
+    #[test]
+    fn observed_recovery_never_signals() {
+        // It has to outlast the first `run`, which observes for up to `PATIENCE`. A zombie does not count as present, so a
+        // shorter one would count as gone during that wait, and that `run` would then give `Ran` instead of `Occupied`.
+        let mut process = Command::new("sleep")
+            .arg("10")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let group = process.id();
+        let directory = tempfile::tempdir().unwrap();
+        let place = directory.path();
+        let launched = Launched {
+            supervisor: 0,
+            group,
+            started: super::started(group).unwrap(),
+            boot: super::boot(),
+        };
+        fs::write(place.join("child"), serde_json::to_vec(&launched).unwrap()).unwrap();
+        fs::write(place.join("stdout"), "half").unwrap();
+        let request = Request {
+            observe_only: true,
+            ..request(place)
+        };
+        let mut recovered = Vec::new();
+        let outcome = run(place, &request, &wanted, None, &mut recovered);
+        assert!(outcome.unwrap_err().is::<Occupied>());
+        assert!(process.try_wait().unwrap().is_none());
+        assert!(!place.join("exit.json").exists());
+        process.wait().unwrap();
+        let outcome = run(place, &request, &wanted, None, &mut recovered).unwrap();
+        let Outcome::Ran(execution) = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!((execution.code, execution.ending), (None, Ending::Unseen));
+        assert!(
+            recovered
+                .iter()
+                .any(|done| done.contains("nothing was signalled")),
+            "{recovered:?}"
+        );
+    }
+
+    #[test]
+    fn observe_only_is_not_written_by_default() {
+        let directory = tempfile::tempdir().unwrap();
+        let written = serde_json::to_value(request(directory.path())).unwrap();
+        assert!(written.get("observe_only").is_none(), "{written}");
+        let read: Request = serde_json::from_value(written.clone()).unwrap();
+        assert!(!read.observe_only);
+        assert_eq!(serde_json::to_value(&read).unwrap(), written);
     }
 
     #[test]

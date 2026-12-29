@@ -808,6 +808,7 @@ impl Executor<'_> {
             output: None,
             boundary: Vec::new(),
             withheld: BTreeSet::new(),
+            observe_only: false,
         }
     }
 
@@ -1238,6 +1239,7 @@ impl Executor<'_> {
             output: invocation.output,
             boundary: Vec::new(),
             withheld: BTreeSet::new(),
+            observe_only: false,
         };
         let bound = login.as_deref().zip(account.as_ref());
         let execution = match self.execute(directory, request, Some(kind), bound)? {

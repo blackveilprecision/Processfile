@@ -16,6 +16,8 @@ pub mod briefing;
 pub mod cli;
 pub mod config;
 pub mod diagnostics;
+#[cfg(feature = "faults")]
+pub mod disposable;
 pub mod engine;
 pub mod evidence;
 pub mod executor;

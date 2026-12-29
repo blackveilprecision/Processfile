@@ -5,6 +5,7 @@ edition = "2024"
 description = "Development Process as Code"
 repository = "https://github.com/blackveilprecision/Processfile"
 publish = false
+default-run = "processfile"
 
 [dependencies]
 clap = { version = "4.6", features = ["derive"] }
@@ -18,12 +19,26 @@ serde_json = "1"
 sha2 = "0.11"
 tempfile = "3"
 
+[[bin]]
+name = "processfile"
+path = "src/main.rs"
+
+# The fixed worker of the disposable fixture of F1 (`src/disposable.rs`).
+[[bin]]
+name = "f1-probe"
+path = "src/bin/f1-probe.rs"
+required-features = ["faults"]
+
 [[test]]
 name = "recovery"
 required-features = ["faults"]
 
 [[test]]
 name = "refresh"
+required-features = ["faults"]
+
+[[test]]
+name = "disposable"
 required-features = ["faults"]
 
 [features]

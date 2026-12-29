@@ -62,7 +62,7 @@ Before WD can be retired, Processfile must demonstrate:
 4. Follow-up turns that resume the session and worktree, and cancellation whose termination is confirmed or explicitly uncertain.
 5. Usage-limit holds per account, with automatic resumption.
 6. No lost commits or uncommitted work on any cleanup path.
-7. Standalone agent tasks and shell commands, without a development workflow, on macOS and Linux, with progress, history and cost.
+7. Standalone agent tasks and shell commands, without a development workflow, on macOS and Linux, with progress, history and cost. Native workers are [for Linux only](milestones/2-distributed-execution.md#native-delivery-dependencies), so macOS submits and follows them.
 8. Durable completion records, delivered until acknowledged.
 9. Machine drain and pause, install, update, database backup, and a tested migration that can be rolled back.
 

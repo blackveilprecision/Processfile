@@ -125,13 +125,27 @@ These follow-ups belong to [#50](https://github.com/blackveilprecision/Processfi
 
 ### Native delivery dependencies
 
-Conditional on approval and limited to disposable fixtures. Each foundation depends on the one before. No real task runs natively until all three pass on both platforms and pass independent review.
+**Owner decision: native workers run on Linux only.** A native worker executes a dispatched job inside the F1 boundary. The coordinator, the client and all checks and runs that need no native worker stay supported on macOS as well as Linux, including local runs with their [boundary](../architecture.md#6-workspaces). A native worker refuses every other platform before it prepares anything. A job that needs a macOS worker waits with that reason as a capability constraint. It is never moved to an unverified boundary.
+
+Conditional on approval and limited to disposable fixtures. Each foundation depends on the one before. No real task runs natively until all three pass on Linux and pass independent review. What F2 and F3 require of a coordinator or client is shown on both platforms.
 
 | Foundation | Gap from 2.2 | Exit evidence |
 |---|---|---|
-| F1 Isolation and termination | Neighbouring markers exposed, test write allowed | Separately reviewed boundary. Repeat S8 marker and termination checks |
+| F1 Isolation and termination, Linux workers | Neighbouring markers exposed, test write allowed | Separately reviewed boundary. Repeat S8 marker checks, and show termination after cancellation, timeout, restart and supervisor loss |
 | F2 Complete artifact return | Local transfer only | S3–S4 across separate stores. Verify every [required return](#disposable-comparison) by digest or commit, including retained commits and uncommitted work |
 | F3 Ownership and recovery | No full coordinator recovery, replacement enforcement unknown, incomplete write blocked replay | S5–S7 and S23 across separate stores. Resolve ownership and termination before retry, and reconcile retained receipts and incomplete writes |
+
+**F1 fixture.** Linux only. Elsewhere its controller refuses, and its worker tests are not built. `tests/disposable.rs` (feature `faults`) runs disposable jobs: the trusted driver, the real supervisor and the fixed compiled probe `f1-probe`, with no shell inside the boundary. The boundary denies file system access by default, and that is all the denial that is claimed. It grants exact files only: the two executables, their listed loader and libraries, the controls, scratch and `/dev/null`. There is no `/proc`, no other host root and no home. Markers for state, a sibling job, a dummy secret, a place outside scratch and the synthetic home are paired with controls that have their own bytes. A `/dev/shm` neighbour, when it can be created, is only checked to be absent inside and unchanged outside. It has no paired positive control. `/dev` is a read-only tmpfs that holds the null device and nothing else. The job must have its own PID and IPC namespaces: a boundary without `--unshare-pid` or `--unshare-ipc` is refused. IPC separation is checked in the arguments, not probed. As in the engine's boundary, `--die-with-parent` is intended to have the kernel end the job with its supervisor. The driver validates the probe's outcomes and the host state before it releases the job, and again after the exit, when the output must be exactly what was validated and that the release was seen. It first identifies the controller, its supervisor and the job as one chain of only children. Inherited descriptors, an unresolvable `HOME`, a grant that touches it or the account home looked up from the passwd entry, a root that is not private or was used before, a fixture file with a second hard link, and a boundary that its independent check rejects are all refused before anything starts. An outcome is never replaced, and nothing is written through an invalid root. A run with another program as its boundary never counts as a result. For the isolation tests the supervisor runs in an observe-only mode that exists only with `faults`, in which the program itself signals nothing. At the limit the supervisor exits, which can end the job through `--die-with-parent`. The disposition is always held. Runtime prerequisites: `/usr/bin/bwrap`, `/usr/bin/ldd`, `/usr/bin/getent`, `/bin/sh`, `ps`, glibc, and procfs with `children` and readable `ns/pid` on the host; for one test, `/bin/bash`. Descriptors and environment are observed from the host. The supervisor removes every variable that the controller had by name before it launches the job, except the two that the job gets. `bwrap --clearenv` then clears the rest and `bwrap` adds `PWD`. The fixed probe never uses the network. Network isolation is neither claimed nor tested: the job shares the host's network, including its abstract Unix sockets. The fixture is not accepted for real use.
+
+**F1 lifecycle.** `tests/disposable/lifecycle.rs` runs the same job and controls with the supervisor enforcing. The probe then also works: it and a second worker in a process group of its own each write a moving heartbeat and answer the driver's writes.
+
+- **Before a fault** the driver identifies controller, supervisor and every process of the job by parent, group, start time and program, sees both heartbeats move and both workers answer, and holds the job's PID namespace open. It computes whom a signal to the job's group would reach, without signalling, and refuses anything but the identified processes. Driver and driver's group are excluded. Every controller has a group of its own.
+- **Faults.** Cancellation beside a second running job, which must go on unchanged. Timeout. Controller killed, then the job collected by another controller, which launches nothing, and either cancelled or ended by its release. In the second case the other controller starts only after the driver has seen the exit record and the end of every identified process of the job. Supervisor killed while the controller is shown to be stopped, so that it stays an identified zombie until the controller resumes, reaps it and recovers. Nobody waits for the job's end before that recovery.
+- **Proof of termination** is only what the driver sees passively: every identified process of the job terminated, a zombie or reaped, not merely stopped, and nobody left in the held namespace. A process whose namespace cannot be read counts against the proof, unless it is older than the job or in no nested namespace. A release, or an end that could be the workers' own time limit, proves nothing. The driver ends no worker, so there is no rescue that could be mistaken for a proof.
+- **Outputs** (outcome, exit record, transcript) are checked separately and never count as proof. Afterwards the driver writes once more, and any other change in scratch or controls is a late write.
+- **Uncertain work.** With a forged record that names a stranger's group, the stranger is not signalled, there is no exit record or success, and the evidence is held. A used root is neither launched nor collected again.
+
+**F1 gaps.** After supervisor loss, termination is observed only together with the recovery. Whether the kernel, as `--die-with-parent` intends, or the recovery ended a process is not told apart. A lost controller together with a lost supervisor, repeated faults, sleep, a restart of the computer and memory kills are not exercised. A PID namespace nested in the job's is not recognized by the scan, only covered by the kernel's end of the outer one. A new process in a nested PID namespace whose namespace cannot be read, of any user, makes a run fail. Late writes are watched for one second, in scratch and controls. Uncertain work is shown with a forged record, not with a process that cannot be killed. F1 is not accepted before independent review and an independent run on Linux.
 
 F3 covers single jobs. Queue recovery and the remaining recovery scenarios stay in 2.5. Disk admission, absent natively, stays in 2.4 (S22).
 
@@ -170,7 +184,7 @@ Use disposable work throughout. Record failures and gaps on both routes in 2.2.
 | S5 | Late reply after new request or ownership change | Stale reply has no authority | 2.2 |
 | S6 | Lose worker before delivery | No pass. Recover or retry within limits only after resolving ownership and termination. Silence proves nothing. | 2.2 |
 | S7 | Lose worker after delivery before acknowledgment, restart coordinator | Redelivery has one effect | 2.2 |
-| S8 | Probe isolation on each platform | Other runs, state and hidden secrets inaccessible, unauthorized writes refused or detected. Record differences. | 2.2 |
+| S8 | Probe isolation on each platform in 2.2. For native workers (F1), on Linux only | Other runs, state and hidden secrets inaccessible, unauthorized writes refused or detected. Record differences. A native worker refuses any other platform before it starts anything. | 2.2, F1 |
 | S9 | Switch back mid-task | No lost or duplicated work or decisions | 2.2, 2.6 |
 | S10 | Dispatch while several independent delegates have eligible grants. Restart or duplicate delivery during dispatch, decision and resumption | Only the operator-selected reviewer receives one dispatch for the wait and records directly with the grant-specific decision identifier. After reviewer exit, verify one correctly attributed decision and one eligible continuation without duplicate work. On failure, silence or material disagreement, leave the wait for a person without dispatching another delegate. | 2.3 |
 | S11 | Replay a stale identifier, change candidate, fail a check, withdraw the grant before recording, require a person or pause before continuation | Each blocks unauthorized progress | 2.3 |
@@ -184,7 +198,7 @@ Use disposable work throughout. Record failures and gaps on both routes in 2.2.
 | S18 | Apply memory pressure | Recover without duplicate effects or false pass | 2.5 |
 | S19 | Make a required check's external configuration read-only so it exits nonzero, then repair it. Exercise restart, real assertion failure, mixed outcomes, inconclusive and imitated signals and changed inputs. | Report cause and launch counts. A recognized setup failure alone launches no planner or implementer. Recheck the same candidate after repair, then require review and all gates. Preserve real failures, evidence and retry limits. Candidate content cannot authorize a pass or skip. | #60–#62, distributed in 2.5 |
 | S20 | Move target during nested checks | Trace selected base through every worker check, refresh stale evidence under §11 | 2.5 |
-| S21 | Exercise full matrix | Pass every referenced requirement on both platforms | 2.6–2.7 |
+| S21 | Exercise full matrix | Pass every cell of the [parity evidence](#parity-evidence): workers on Linux, coordinator and client on both platforms | 2.6–2.7 |
 | S22 | Disk admission and cleanup. Concurrent jobs fit separately but exceed available disk together. | Queue or reroute the second job. Recheck after release, cancellation or worker loss. Classify justified waits as expected. Measure peak incremental and retained bytes by filesystem. Allow for remaining growth of concurrent jobs without counting bytes already written twice. Preserve headroom for completion records and recovery. Record free space before and after automatic cache cleanup, credit only measured reclamation and report persistent pressure. Preserve active builds, source changes, required outputs and review evidence. | 2.2, 2.4 |
 | S23 | Exhaust disk during completion | Require durable, atomic publication of results. Missing, empty, truncated or invalid records cannot indicate success. Recover or report a lost attempt without wedging the queue, duplicating work or accepting incomplete evidence. Verify unrelated eligible work continues. | 2.2, 2.5 |
 | S24 | Replay [#48](https://github.com/blackveilprecision/Processfile/issues/48) with a stale wait that needed a personal `pre_merge` repeat, then a conflict after target movement. Exercise both delegated and personal waits. | Refresh without `repeat`, `resume`, `decide` or relay. Conflict resolved, checks and review fresh, new identifier, old one refused, no approval created. Personal wait stays personal. | #51 |
@@ -255,21 +269,23 @@ One candidate throughout. The first failure caused 13 rework launches before the
 
 ## Parity evidence
 
-Apply every [parity requirement](../work-distributor-assessment.md#parity-requirements) in full on both platforms. All proposed demonstrations remain open. The 2.2 observations establish no parity. Run the macOS suite outside a Processfile check.
+Apply every [parity requirement](../work-distributor-assessment.md#parity-requirements) in full, with workers on Linux, and coordinator and client on both platforms ([owner decision](#native-delivery-dependencies)). All proposed demonstrations remain open. The 2.2 observations establish no parity. Run the macOS suite outside a Processfile check.
 
-| Requirement | Increment | Linux | macOS |
+In the macOS column, jobs run on Linux workers. What WD runs on macOS workers has no native replacement. Name that work and settle where it goes before WD is retired.
+
+| Requirement | Increment | Linux: coordinator, client and worker | macOS: coordinator and client |
 |---|---|---|---|
 | 1 Queue | 2.4 | S12–S13, S15, S17, persisted priorities, wait reasons, no starvation | Same |
 | 1 Queue recovery | 2.5 | Restart and verify queue, priorities and wait reasons survive | Same |
-| 2 Limits | 2.4 | S14, match capabilities and enforce per-machine limits | Same |
-| 2 Memory pressure | 2.5 | S18, memory-heavy builds and memory kills | S18, memory-heavy builds |
-| 3 Recovery | 2.2, 2.5 | S4–S7, worker restart, kernel ends bubblewrap processes | S4–S7, restart, sleep, detached survivors under sandbox-exec |
-| 4 Follow-ups | 2.5 | Resume session and worktree, cancel (S16b) | Same, report uncertain survivors |
-| 5 Usage | 2.5 | Hold one account, auto-resume on release; local selection slice: S80–S89 | Repeat across sleep |
-| 6 Retention | 2.5 | Recover commits and dirty work after every cleanup path | Repeat including interrupted cleanup |
-| 7 Standalone | 2.6 | Agent and shell progress, history and cost | Repeat without workflow |
+| 2 Limits | 2.4 | S14, match capabilities and enforce per-machine limits | Coordinator matches capabilities and limits of Linux workers, and never places a job on macOS |
+| 2 Memory pressure | 2.5 | S18, memory-heavy builds and memory kills | None, worker only |
+| 3 Recovery | 2.2, 2.5 | S4–S7, worker restart, kernel ends bubblewrap processes | S4–S7 as coordinator, restart, sleep |
+| 4 Follow-ups | 2.5 | Resume session and worktree, cancel (S16b) | Request both from a Linux worker, report uncertain survivors there |
+| 5 Usage | 2.5 | Hold one account, auto-resume on release; local selection slice: S80–S89 | Repeat as coordinator across sleep |
+| 6 Retention | 2.5 | Recover commits and dirty work after every cleanup path | Repeat for returned work, including interrupted cleanup |
+| 7 Standalone | 2.6 | Agent and shell progress, history and cost | Submit and follow without workflow |
 | 8 Completion | 2.2, 2.6 | Replay durable record until acknowledged | Repeat through restart |
-| 9 Operations | 2.6 | Drain, pause, install, update, verify backup, migrate and reverse (S9) | Repeat full sequence |
+| 9 Operations | 2.6 | Drain, pause, install, update, verify backup, migrate and reverse (S9) | Repeat for coordinator and client |
 
 Also require S10–S11 for delegated review and S20 for validation.
 
@@ -317,7 +333,8 @@ The owner chose native execution. These decisions remain open.
 |---|---|
 | Routine eligibility rubric | Collecting a comparable baseline |
 | Retain overlap or stay serial based on safety and measurements | Adopting overlap after evaluation |
-| Native boundary, transport, delivery and ownership | F1–F3, then 2.4 |
+| Native boundary, transport, delivery and ownership, for [Linux workers](#native-delivery-dependencies) | F1–F3, then 2.4 |
+| Where work that needs a macOS worker goes | Any WD retirement |
 | Target adoption | Concluding 2.7 |
 | WD retirement, only at parity | Any retirement |
 

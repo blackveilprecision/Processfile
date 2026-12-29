@@ -137,6 +137,18 @@ enum Command {
         #[arg(trailing_var_arg = true)]
         command: Vec<String>,
     },
+    /// The controller of the disposable fixture of F1 (`processfile::disposable`).
+    #[cfg(feature = "faults")]
+    #[command(name = "__disposable", hide = true)]
+    Disposable {
+        root: PathBuf,
+        /// What sets up the boundary instead of the usual program. It has to be in the `bin` of the root.
+        #[arg(long)]
+        boundary: Option<PathBuf>,
+        /// Collect the job that an earlier controller launched. Nothing is launched
+        #[arg(long)]
+        collect: bool,
+    },
     #[command(name = runtime::COMMAND, hide = true)]
     Mock {
         script: PathBuf,
@@ -282,7 +294,7 @@ fn main() -> ExitCode {
             | Command::Launch { .. }
             | Command::Within { .. }
             | Command::Mock { .. }
-    );
+    ) || disposable(&command);
     let code = match execute(command) {
         Ok(code) => code,
         Err(Trouble::Invalid(message)) => {
@@ -298,6 +310,16 @@ fn main() -> ExitCode {
         observe(&arguments, None, Some(code));
     }
     ExitCode::from(code)
+}
+
+/// Whether it is the controller of the disposable fixture, which is internal as well.
+fn disposable(command: &Command) -> bool {
+    #[cfg(feature = "faults")]
+    if let Command::Disposable { .. } = command {
+        return true;
+    }
+    let _ = command;
+    false
 }
 
 /// For later improvement of the command line. Whether it works makes no difference to the command.
@@ -402,6 +424,15 @@ fn execute(command: Command) -> Result<u8, Trouble> {
             command,
         } => {
             supervisor::within(&command, input.as_deref(), output.as_deref())?;
+            Ok(0)
+        }
+        #[cfg(feature = "faults")]
+        Command::Disposable {
+            root,
+            boundary,
+            collect,
+        } => {
+            processfile::disposable::control(&root, boundary.as_deref(), collect)?;
             Ok(0)
         }
         Command::Mock {
