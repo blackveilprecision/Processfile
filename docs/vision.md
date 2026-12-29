@@ -64,6 +64,20 @@ We accept occasional rework in exchange for progress, but never failed validatio
 
 **Experimentation.** Workflows, agents, models and prompts can be compared on the same tasks from the same revisions, with repeated trials and stated uncertainty. "No clear difference" is a valid result.
 
+## Approved future direction
+
+This section describes an approved, incremental FUTURE target. It is no syntax, runtime feature or present guarantee. The [architecture](architecture.md), the applicable rules in their present order of precedence and version 1 behavior apply until approved changes are made.
+
+**What stays.** Processfile remains written in Rust and keeps deterministic local operation, definitions from trusted base snapshots, supervision, durable evidence, independent review and validation, and exact approvals, as in the [guiding principles](#guiding-principles).
+
+**Workflow apart from obligations.** A workflow describes how evidence is produced: which steps run, in which order and with which participants. Policy decides, within authority granted from outside the repository, which obligations apply and which evidence is acceptable. A lighter workflow waives nothing. The owner keeps at least decisions on spending beyond approval, permanent destruction of production data and changes to the overall project scope. Stricter profiles, such as the Restricted and Isolated profiles above, are permitted.
+
+**Small interfaces.** Workflow, policy and evidence, scheduling, workers, durable state, and control through an API and the CLI are separate, each with a narrow responsibility, so that each can change without weakening the others.
+
+**Aim.** Unattended, verified progress across several repositories and hosts, with reserved decisions held for the owner and unrelated work moving on. A reproducible demonstration has to show this; documentation cannot assert it. The [milestone 2 brief](milestones/2-distributed-execution.md#future-targets-76) defines the interfaces, the order of delivery and the demonstration.
+
+**Work Distributor** keeps serving as described in [Relationship to Work Distributor](#relationship-to-work-distributor).
+
 ## Milestones
 
 **1a, 1b and 1c: v0.1.** A complete local workflow, first with a [deterministic mock runtime](milestones/1a-mock-workflow.md), then with [real agents](milestones/1b-real-agents.md), then [refined over about five real changes](milestones/1c-operational-refinement.md).
